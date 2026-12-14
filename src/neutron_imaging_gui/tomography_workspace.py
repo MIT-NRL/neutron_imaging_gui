@@ -253,6 +253,8 @@ class TomographyWorkspace(QtWidgets.QWidget):
         self.dataset_summary.setReadOnly(True)
         self.dataset_summary.setMaximumHeight(150)
         self.angle_plot = pg.PlotWidget()
+        from .view_navigation import install_view_all
+        install_view_all(self.angle_plot)
         self.angle_plot.setMaximumHeight(130)
         self.angle_plot.setLabel("left", "Angle", units="deg")
         self.angle_plot.setLabel("bottom", "Projection index")
@@ -365,6 +367,8 @@ class TomographyWorkspace(QtWidgets.QWidget):
         self.preparation_summary.setReadOnly(True)
         self.preparation_summary.setMaximumHeight(110)
         self.dose_plot = pg.PlotWidget()
+        from .view_navigation import install_view_all
+        install_view_all(self.dose_plot)
         self.dose_plot.setMaximumHeight(140)
         self.dose_plot.setLabel("left", "Mean ROI transmission")
         self.dose_plot.setLabel("bottom", "Projection index")
@@ -656,8 +660,13 @@ class TomographyWorkspace(QtWidgets.QWidget):
 
     def _scan_dataset(self):
         spec = self._input_spec()
-        mode = str(self.angle_mode_combo.currentData())
-        self._start_job("scan", lambda **_kwargs: inspect_dataset(spec, angle_mode=mode, manual_start=self.angle_start_spin.value(), manual_stop=self.angle_stop_spin.value(), manual_endpoint=self.angle_endpoint_check.isChecked()))
+        settings = {
+            "angle_mode": str(self.angle_mode_combo.currentData()),
+            "manual_start": self.angle_start_spin.value(),
+            "manual_stop": self.angle_stop_spin.value(),
+            "manual_endpoint": self.angle_endpoint_check.isChecked(),
+        }
+        self._start_job("scan", lambda **_kwargs: inspect_dataset(spec, **settings))
 
     def _preview_raw_file(self, path):
         try:
@@ -723,9 +732,14 @@ class TomographyWorkspace(QtWidgets.QWidget):
         if not text:
             return []
         points = []
-        for pair in text.split(";"):
-            y, x = (float(value.strip()) for value in pair.split(",", 1))
-            points.append([y, x])
+        try:
+            for pair in text.split(";"):
+                y, x = (float(value.strip()) for value in pair.split(",", 1))
+                points.append([y, x])
+        except ValueError as exc:
+            if not self.white_align_check.isChecked():
+                return []
+            raise ValueError("Enter white alignment points as y,x pairs separated by semicolons.") from exc
         return points
 
     def _preparation_settings(self):
@@ -738,7 +752,11 @@ class TomographyWorkspace(QtWidgets.QWidget):
     def _prepare(self):
         if self._manifest is None:
             return
-        settings = self._preparation_settings()
+        try:
+            settings = self._preparation_settings()
+        except ValueError as exc:
+            self.status_label.setText(f"Invalid preparation settings: {exc}")
+            return
         self._start_job("prepare", lambda **kwargs: prepare_tomography(self._manifest, settings, **kwargs))
 
     def _geometry_settings(self):
@@ -799,14 +817,30 @@ class TomographyWorkspace(QtWidgets.QWidget):
             return
         backend, method = str(self.backend_combo.currentData()), str(self.method_combo.currentData())
         name = self.trial_name_edit.text().strip() or None
+        settings = {
+            "name": name,
+            "method": method,
+            "slice_index": self.trial_slice_spin.value(),
+            "num_iter": self.iterations_spin.value(),
+        }
+        prepared, geometry = self._prepared, self._geometry
         if backend == "leap":
-            if self._geometry is None:
+            if geometry is None:
                 QtWidgets.QMessageBox.warning(self, "Geometry required", "Estimate or apply LEAP geometry first.")
                 return
-            self._start_job("trial", lambda **_kwargs: run_leap_trial(self._prepared, self._geometry, method=method, slice_index=self.trial_slice_spin.value(), chunk_size=self.trial_chunk_spin.value(), pad_each=self.trial_pad_spin.value(), num_iter=self.iterations_spin.value(), preconditioner=self.preconditioner_combo.currentText(), regularization=self._trial_regularization(), name=name))
+            settings.update(
+                chunk_size=self.trial_chunk_spin.value(),
+                pad_each=self.trial_pad_spin.value(),
+                preconditioner=self.preconditioner_combo.currentText(),
+                regularization=self._trial_regularization(),
+            )
+            self._start_job("trial", lambda **_kwargs: run_leap_trial(prepared, geometry, **settings))
         else:
-            center = None if self.auto_center_check.isChecked() else self.center_spin.value()
-            self._start_job("trial", lambda **_kwargs: run_tomopy_trial(self._prepared, method=method, slice_index=self.trial_slice_spin.value(), center=center, num_iter=self.iterations_spin.value(), ncore=self.cores_spin.value(), name=name))
+            settings.update(
+                center=None if self.auto_center_check.isChecked() else self.center_spin.value(),
+                ncore=self.cores_spin.value(),
+            )
+            self._start_job("trial", lambda **_kwargs: run_tomopy_trial(prepared, **settings))
 
     def _show_trial(self, row):
         if not 0 <= row < len(self._trials):
@@ -1040,7 +1074,15 @@ class TomographyWorkspace(QtWidgets.QWidget):
             QtWidgets.QMessageBox.critical(self, "Cannot start tomography operation", str(exc))
 
     def _busy_changed(self, busy):
-        self.cancel_button.setEnabled(busy)
+        self.pages.setEnabled(not busy)
+        self.crop_roi.setEnabled(not busy)
+        self.dose_roi.setEnabled(not busy)
+        full = busy and self._full_progress_timer.isActive()
+        self.cancel_button.setEnabled(busy and not full)
+        self.cancel_button.setToolTip(
+            "The classic volume backend runs to completion. The scientific workspace supports job cancellation and resume."
+            if full else ""
+        )
         self.busyChanged.emit(bool(busy))
         self._update_actions()
 

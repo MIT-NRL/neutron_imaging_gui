@@ -13,16 +13,21 @@ requires-python = ">=3.10"
 dependencies = [
     "matplotlib",
     "numpy",
+    "opencv-python-headless",
     "pyqtgraph",
     "qtpy",
     "threadpoolctl",
     "tifffile",
-    "neutron-imaging-tools",
+    "neutron-imaging-tools[workflow]>=0.2.6",
 ]
 
 [project.optional-dependencies]
-dev = ["ruff"]
+dev = ["pytest", "ruff"]
+desktop = ["PyQt5>=5.15"]
 tomography = ["tomopy"]
+stripe-gpu = ["neutron-imaging-tools[stripe-gpu]"]
+denoise-gpu = ["neutron-imaging-tools[denoise-gpu]"]
+volume-export = ["h5py", "imagecodecs"]
 
 [project.scripts]
 neutron-imaging-gui = "neutron_imaging_gui.__main__:main"
@@ -34,6 +39,9 @@ Issues = "https://github.com/MIT-NRL/neutron_imaging_gui/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+neutron_imaging_gui = ["assets/*.svg"]
 
 [tool.ruff]
 line-length = 100

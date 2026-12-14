@@ -1,0 +1,360 @@
+"""Display-only intensity controls for side-by-side scientific comparisons."""
+
+from __future__ import annotations
+
+import numpy as np
+from qtpy import QtCore, QtGui, QtWidgets
+
+from .workspace_widgets import COLORS
+
+
+_OUTLIER_COLORS = [COLORS[name] for name in ("canvas", "amber", "blue", "violet")]
+_OUTLIER_LOOKUP = np.array(
+    [QtGui.QColor(color).getRgb()[:3] for color in _OUTLIER_COLORS], dtype=np.uint8,
+)
+
+
+def _statistics(array, difference=False):
+    # Sample finite pixels across the field. Sample changed pixels separately
+    # so sparse replacements survive the percentile calculation.
+    samples = []
+    minimum, maximum = np.inf, -np.inf
+    for rows in np.array_split(array, max(1, (array.size + 131071) // 131072)):
+        if not rows.size:
+            continue
+        valid = rows[np.isfinite(rows)]
+        if valid.size:
+            minimum = min(minimum, float(valid.min()))
+            maximum = max(maximum, float(valid.max()))
+        if difference:
+            valid = np.abs(valid[valid != 0])
+        step = max(1, (array.size + 199999) // 200000)
+        if valid.size:
+            samples.append(valid[::step])
+    values = np.concatenate(samples) if samples else np.empty(0)
+    if not np.isfinite(minimum):
+        minimum, maximum = 0.0, 1.0
+    return minimum, maximum, values
+
+
+def increasing_levels(low, high):
+    if high > low:
+        return float(low), float(high)
+    pad = max(abs(low) * 0.01, 1e-7)
+    return float(low - pad), float(high + pad)
+
+
+class DisplaySlider(QtWidgets.QSlider):
+    """Horizontal slider with its exact value shown as a tooltip."""
+
+    def __init__(self, name, steps, *, compact=False):
+        super().__init__(QtCore.Qt.Horizontal)
+        self.setRange(0, steps)
+        self.setFixedHeight(18)
+        self.setMaximumWidth(96)
+        self.setMinimumWidth(34 if compact else 96)
+        self.setAccessibleName(name)
+        self.setPageStep(steps // 20)
+
+    def show_value(self, text):
+        self.setToolTip(text)
+        if self.isSliderDown():
+            QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(0, -28)), text, self)
+
+
+class ComparisonDisplay(QtWidgets.QWidget):
+    """Compact linked display controls for before/after/difference canvases.
+
+    Image row: colormap · Lo · Hi · γ · Raw · Reset. Lo/Hi are percentiles of
+    each image by default, so one setting suits counts and transmission
+    alike; **Raw** switches them to intensity units, linked across like-unit
+    images. Difference row: diverging colormap · ± span (percentile of the
+    absolute changes, or raw with **Raw**) · **Stretch** (asinh contrast for
+    sparse changes). Hover or drag a slider to read its exact value. Nothing
+    here alters scientific arrays.
+    """
+
+    _SLIDER_STEPS = 1000
+    _DEFAULT_PERCENTILES = (1.0, 99.0)
+    _DEFAULT_SPAN_PERCENTILE = 90.0
+    _GAMMA_RANGE = (0.1, 5.0)
+
+    def __init__(self, *, image_controls=True):
+        super().__init__()
+        self.image_controls = image_controls
+        self.canvases = ()
+        self.ranges = None
+        self._samples = []
+        self.diff_values = np.empty(0)
+        self.diff_full = 1.0
+        self.comparable = True
+        self.outlier_view = False
+        self.units = ""
+        self.percentiles = list(self._DEFAULT_PERCENTILES)
+        self.raw_levels = None
+        self.gamma = 1.0
+        self.span_percentile = self._DEFAULT_SPAN_PERCENTILE
+        self.raw_span = None
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+
+        def line(title):
+            widget = QtWidgets.QWidget()
+            box = QtWidgets.QHBoxLayout(widget)
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSpacing(4)
+            caption = QtWidgets.QLabel(title)
+            caption.setFixedWidth(62)
+            box.addWidget(caption)
+            layout.addWidget(widget)
+            return widget, box
+
+        def colormap(box, title, maps):
+            combo = QtWidgets.QComboBox()
+            combo.addItems(maps)
+            combo.setAccessibleName(title + " colormap")
+            combo.setFixedWidth(104)
+            combo.currentIndexChanged.connect(self._apply)
+            box.addWidget(combo)
+            return combo
+
+        def slider(box, caption, key):
+            label = QtWidgets.QLabel(caption)
+            label.setProperty("muted", True)
+            box.addWidget(label)
+            control = DisplaySlider(f"Display {key}", self._SLIDER_STEPS)
+            control.valueChanged.connect(lambda _v, k=key: self._slider_moved(k))
+            box.addWidget(control)
+            return control
+
+        image_row, images = line("Images")
+        image_row.setVisible(image_controls)
+        self.cmap = colormap(images, "Images", ["gray", "viridis", "magma", "cividis"])
+        self.sliders = {key: slider(images, caption, key)
+                        for key, caption in (("low", "Lo"), ("high", "Hi"), ("gamma", "γ"))}
+        self.raw_toggle = QtWidgets.QCheckBox("Raw")
+        self.raw_toggle.setToolTip(
+            "Slide in image intensity units instead of percentiles. Percentiles adapt to each "
+            "image; raw values are linked across like-unit images."
+        )
+        self.raw_toggle.toggled.connect(self._raw_toggled)
+        images.addWidget(self.raw_toggle)
+        self.reset_button = QtWidgets.QToolButton()
+        self.reset_button.setText("Reset")
+        self.reset_button.setToolTip("Restore 1–99 percentile levels, gamma 1, default difference span, and fit view")
+        self.reset_button.clicked.connect(self.reset)
+        images.addWidget(self.reset_button)
+        images.addStretch()
+
+        self.diff_row, diff = line("Difference")
+        self.diff_cmap = colormap(diff, "Difference", ["coolwarm", "seismic", "bwr", "gray"])
+        self.sliders["span"] = slider(diff, "±", "span")
+        self.stretch = QtWidgets.QCheckBox("Stretch")
+        self.stretch.setChecked(True)
+        self.stretch.setToolTip(
+            "Symmetric asinh contrast: small and sparse changes stay visible next to large ones. "
+            "Clear for a linear scale."
+        )
+        self.stretch.toggled.connect(self._apply)
+        diff.addWidget(self.stretch)
+        diff.addStretch()
+        self.outlier_legend, legend = line("Outliers")
+
+        def swatch(color, name):
+            entry = QtWidgets.QLabel(f'<span style="color: {color}">■</span> {name}')
+            legend.addWidget(entry)
+            return entry
+
+        swatch(_OUTLIER_COLORS[1], "Bright")
+        swatch(_OUTLIER_COLORS[2], "Dark")
+        self.mixed_outliers = swatch(_OUTLIER_COLORS[3], "Both in block")
+        self.mixed_outliers.setToolTip("This display block contains bright and dark replacements.")
+        legend.addStretch()
+        self.outlier_legend.hide()
+        self._sync_sliders()
+
+    # -- slider mapping -----------------------------------------------------------
+    def _fraction(self, key):
+        return self.sliders[key].value() / self._SLIDER_STEPS
+
+    def _set_fraction(self, key, fraction):
+        control = self.sliders[key]
+        with QtCore.QSignalBlocker(control):
+            control.setValue(int(round(min(1.0, max(0.0, fraction)) * self._SLIDER_STEPS)))
+
+    def _raw_bounds(self):
+        if not self.ranges:
+            return 0.0, 1.0
+        return (min(r[1][0] for r in self.ranges), max(r[1][1] for r in self.ranges))
+
+    def _gamma_to_fraction(self, gamma):
+        low, high = np.log(self._GAMMA_RANGE)
+        return float((np.log(gamma) - low) / (high - low))
+
+    def _fraction_to_gamma(self, fraction):
+        low, high = np.log(self._GAMMA_RANGE)
+        return float(np.exp(low + fraction * (high - low)))
+
+    def _percentile_levels(self, group):
+        sample = self._samples[group] if group < len(self._samples) else np.empty(0)
+        if not sample.size:
+            return self.ranges[group][1] if self.ranges else (0.0, 1.0)
+        return increasing_levels(*np.percentile(sample, self.percentiles))
+
+    def _span_limit(self):
+        if self.raw_toggle.isChecked() and self.raw_span is not None:
+            return self.raw_span
+        if not self.diff_values.size:
+            return self.diff_full
+        return float(np.percentile(self.diff_values, self.span_percentile)) or self.diff_full
+
+    def _sync_sliders(self):
+        """Move handles to the current state and refresh their value tooltips."""
+        raw = self.raw_toggle.isChecked()
+        lo, hi = self._raw_bounds()
+        span = (hi - lo) or 1.0
+        for index, key in enumerate(("low", "high")):
+            if raw and self.raw_levels is not None:
+                value = self.raw_levels[index]
+                self._set_fraction(key, (value - lo) / span)
+                text = f"{value:.5g} {self.units}".strip()
+            else:
+                self._set_fraction(key, self.percentiles[index] / 100)
+                text = f"{self.percentiles[index]:.1f} percentile"
+            self.sliders[key].show_value(("Low" if key == "low" else "High") + ": " + text)
+        self._set_fraction("gamma", self._gamma_to_fraction(self.gamma))
+        self.sliders["gamma"].show_value(f"Gamma: {self.gamma:.2f}")
+        if raw and self.raw_span is not None:
+            self._set_fraction("span", self.raw_span / (self.diff_full or 1.0))
+        else:
+            self._set_fraction("span", self.span_percentile / 100)
+        self.sliders["span"].show_value(
+            f"Difference ± {self._span_limit():.4g} {self.units}".strip()
+            + ("" if raw else f" ({self.span_percentile:.1f} percentile of |change|)")
+        )
+
+    def _slider_moved(self, key):
+        raw = self.raw_toggle.isChecked()
+        if key == "gamma":
+            self.gamma = self._fraction_to_gamma(self._fraction("gamma"))
+        elif key == "span":
+            fraction = max(1 / self._SLIDER_STEPS, self._fraction("span"))
+            if raw:
+                self.raw_span = fraction * (self.diff_full or 1.0)
+            else:
+                self.span_percentile = 100 * fraction
+        else:
+            low, high = self.sliders["low"].value(), self.sliders["high"].value()
+            if low >= high:  # Keep the handles ordered by pushing the other one.
+                if key == "low":
+                    low = max(0, high - 1)
+                    high = low + 1
+                else:
+                    high = min(self._SLIDER_STEPS, low + 1)
+                    low = high - 1
+            fractions = (low / self._SLIDER_STEPS, high / self._SLIDER_STEPS)
+            if raw:
+                lo, hi = self._raw_bounds()
+                self.raw_levels = tuple(lo + f * (hi - lo) for f in fractions)
+            else:
+                self.percentiles = [100 * f for f in fractions]
+        self._sync_sliders()
+        self._apply()
+
+    def _raw_toggled(self, checked):
+        if checked:
+            if self.raw_levels is None:
+                self.raw_levels = self._percentile_levels(0)
+            if self.raw_span is None:
+                self.raw_span = self._span_limit()
+        self._sync_sliders()
+        self._apply()
+
+    def reset(self):
+        """Return to default percentile levels, linear gamma and fitted views."""
+        self.percentiles = list(self._DEFAULT_PERCENTILES)
+        self.gamma = 1.0
+        self.span_percentile = self._DEFAULT_SPAN_PERCENTILE
+        self.raw_levels = self.raw_span = None
+        for toggle, value in ((self.raw_toggle, False), (self.stretch, True)):
+            with QtCore.QSignalBlocker(toggle):
+                toggle.setChecked(value)
+        for canvas in self.canvases:
+            if canvas.image is not None:
+                canvas.fit()
+        self._sync_sliders()
+        self._apply()
+
+    # -- images ---------------------------------------------------------------------
+    def set_images(self, canvases, left, right, diff, *, titles, comparable=True, units="",
+                   outlier_map=None):
+        self.canvases = tuple(canvases)
+        self.comparable = comparable
+        self.units = units
+        self.outlier_view = outlier_map is not None
+        self.outlier_legend.setVisible(self.outlier_view)
+        if self.outlier_view:
+            self.mixed_outliers.setVisible(bool(np.any(outlier_map == 3)))
+        stats = [_statistics(array) for array in (left, right)]
+        groups = [stats, stats] if comparable else [[s] for s in stats]
+        self.ranges, self._samples = [], []
+        for group in groups:
+            low = min(s[0] for s in group)
+            high = max(s[1] for s in group)
+            sample = np.concatenate([s[2] for s in group])
+            robust = np.percentile(sample, [1, 99]) if sample.size else (low, high)
+            self.ranges.append((increasing_levels(*robust), increasing_levels(low, high)))
+            self._samples.append(sample)
+        if self.raw_levels is not None:
+            lo, hi = self._raw_bounds()
+            # Raw limits outside the new images' range fall back to percentiles.
+            if not (lo <= self.raw_levels[0] < self.raw_levels[1] <= hi):
+                self.raw_levels = self._percentile_levels(0)
+        self.diff_values, self.diff_full = np.empty(0), 1.0
+        if comparable and not self.outlier_view:
+            low, high, values = _statistics(diff, difference=True)
+            self.diff_values = values
+            self.diff_full = max(abs(low), abs(high)) or 1.0
+            if self.raw_span is not None and not 0 < self.raw_span <= self.diff_full:
+                self.raw_span = self._span_limit()
+        for i, (canvas, array, title) in enumerate(zip(self.canvases, (left, right), titles)):
+            canvas.set_image(array, title=title, levels=self.ranges[i][0])
+        delta = self.canvases[2]
+        if self.outlier_view:
+            delta.set_image(outlier_map, title="Replaced pixels", levels=(0, 3),
+                            lookup_table=_OUTLIER_LOOKUP)
+        else:
+            delta.set_image(diff if comparable else None, title=titles[2], levels=(-1, 1))
+        delta.setVisible(comparable)
+        self._sync_sliders()
+        self._apply()
+
+    def _apply(self, *_):
+        self.diff_row.setVisible(self.comparable and not self.outlier_view)
+        if self.ranges is None:
+            return
+        if self.raw_toggle.isChecked() and self.raw_levels is not None:
+            # Raw limits are in one unit; incomparable images keep their own.
+            ranges = ([self.raw_levels] * len(self.ranges) if self.comparable
+                      else [self.raw_levels, self._percentile_levels(1)])
+        else:
+            ranges = [self._percentile_levels(i) for i in range(len(self.ranges))]
+        if self.image_controls:
+            for canvas, limits in zip(self.canvases, ranges):
+                canvas.set_display(colormap=self.cmap.currentText(), levels=limits, gamma=self.gamma)
+        if (self.comparable and not self.outlier_view and len(self.canvases) > 2
+                and self.canvases[2].image is not None):
+            limit = self._span_limit()
+            self.canvases[2].set_display(colormap=self.diff_cmap.currentText(),
+                                         levels=(-limit, limit),
+                                         signed_asinh=self.stretch.isChecked())
+
+    def clear(self):
+        for canvas in self.canvases:
+            canvas.set_image(None)
+        self.ranges = None
+        self._samples = []
+        self.diff_values = np.empty(0)
+        self.outlier_view = False
+        self.outlier_legend.hide()

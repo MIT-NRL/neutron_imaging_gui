@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
@@ -85,6 +86,29 @@ class ExportingTests(unittest.TestCase):
         self.assertEqual(manifest["timing"]["processing_elapsed_seconds"], 3.25)
         self.assertEqual(manifest["products"]["sample"]["source_filenames"], ["sample_0000.tif"])
         self.assertTrue(manifest["software"]["neutron_imaging_tools"])
+        self.assertTrue(manifest["processing"]["dark_correction_applied"])
+
+    def test_omitted_dark_is_recorded_without_exporting_a_synthetic_acquisition(self):
+        result = self._result()
+        result.config = replace(result.config, dark_files=())
+        output = self.root / "no-dark"
+        exported = export_reduction_batch(
+            result, output, categories=("background", "transmission"),
+        )
+        self.assertEqual(
+            {path.name for path in exported["files"]},
+            {"reference_white.tif", "sample_transmission.tif"},
+        )
+        manifest = json.loads((output / "metadata.json").read_text())
+        self.assertEqual(manifest["inputs"]["dark"], [])
+        self.assertEqual(manifest["processing"]["dark_files"], [])
+        self.assertFalse(manifest["processing"]["dark_correction_applied"])
+        self.assertEqual(manifest["processing"]["normalization_formula"], "sample / white")
+        self.assertEqual(manifest["timing"]["input_file_count"], 2)
+        with tifffile.TiffFile(output / "transmission" / "sample_transmission.tif") as tif:
+            embedded = json.loads(tif.pages[0].description)
+        self.assertFalse(embedded["processing"]["dark_correction_applied"])
+        self.assertEqual(embedded["source_inputs"]["dark"], [])
 
     def test_crop_tiff_metadata_json_and_png_exports(self):
         result = self._result()
@@ -166,6 +190,53 @@ class ExportingTests(unittest.TestCase):
                 categories=("background",),
                 overwrite=False,
             )
+
+    def test_sanitized_and_case_insensitive_collisions_fail_before_any_write(self):
+        for names in (("sample/a", "sample_a"), ("Sample", "sample")):
+            result = self._result()
+            product = result.products["sample"]
+            result.products = {name: replace(product, name=name) for name in names}
+            output = self.root / "collision"
+            with self.subTest(names=names), self.assertRaisesRegex(ValueError, "colliding"):
+                export_reduction_batch(result, output, categories=("transmission",), overwrite=True)
+            self.assertFalse(output.exists())
+
+    def test_export_cannot_overwrite_an_acquired_input_even_when_enabled(self):
+        result = self._result()
+        raw = self.root / "sample_transmission.tif"
+        tifffile.imwrite(raw, np.ones((6, 8), dtype=np.uint16))
+        result.config = replace(result.config, sample_files=(str(raw),))
+        before = raw.read_bytes()
+        with self.assertRaisesRegex(ValueError, "input acquisition"):
+            export_reduction_batch(result, self.root, categories=("transmission",),
+                                   use_subfolders=False, overwrite=True)
+        self.assertEqual(raw.read_bytes(), before)
+
+    def test_large_provenance_keeps_all_sources_and_tiff_metadata_lists(self):
+        result = self._result()
+        paths = tuple(self._source_tiff(f"sample_{i:04d}.tif", 50, "1 s") for i in range(70))
+        result.config = replace(result.config, sample_files=paths)
+        result.products["sample"].files = paths
+        manifest = build_export_manifest(result)
+        self.assertEqual(len(manifest["inputs"]["samples"]), 70)
+        self.assertEqual(len(manifest["processing"]["sample_files"]), 70)
+        exported = export_reduction_batch(result, self.root / "many", categories=("transmission",))
+        with tifffile.TiffFile(exported["files"][0]) as tif:
+            metadata = json.loads(tif.pages[0].description)
+        self.assertEqual(len(metadata["source_inputs"]["sample"]), 70)
+        self.assertEqual(len(json.loads(exported["metadata"].read_text())["inputs"]["samples"]), 70)
+
+    def test_missing_input_metadata_reports_error_without_losing_path(self):
+        metadata = read_tiff_metadata(self.root / "missing.tif")
+        self.assertEqual(metadata["filename"], "missing.tif")
+        self.assertIn("metadata_error", metadata)
+
+    def test_tiff_json_escapes_unicode_without_losing_original_names(self):
+        path = self.root / "échantillon.tif"
+        metadata = {"product": "échantillon_日本", "software": {}}
+        write_tiff(path, np.ones((2, 3)), metadata)
+        with tifffile.TiffFile(path) as tif:
+            self.assertEqual(json.loads(tif.pages[0].description)["product"], metadata["product"])
 
 
 if __name__ == "__main__":

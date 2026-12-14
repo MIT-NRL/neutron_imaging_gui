@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import tifffile
@@ -98,6 +99,40 @@ class TomographyGuiTests(unittest.TestCase):
         self.assertEqual(window.tomography.stripe_small_spin.value(), 31)
         window.close()
         self.app.processEvents()
+
+    def test_classic_scan_and_trial_freeze_form_values_before_worker_runs(self):
+        window = MainWindow()
+        workspace = window.tomography
+        try:
+            workspace.angle_mode_combo.setCurrentIndex(workspace.angle_mode_combo.findData("manual"))
+            workspace.angle_start_spin.setValue(15)
+            with mock.patch.object(TomographyWorkspace, "_start_job") as start:
+                workspace._scan_dataset()
+            workspace.angle_start_spin.setValue(25)
+            with mock.patch("neutron_imaging_gui.tomography_workspace.inspect_dataset") as inspect:
+                start.call_args.args[1]()
+                self.assertEqual(inspect.call_args.kwargs["manual_start"], 15)
+
+            workspace._prepared = object()
+            workspace.backend_combo.setCurrentIndex(workspace.backend_combo.findData("tomopy"))
+            workspace.iterations_spin.setValue(7)
+            with mock.patch.object(TomographyWorkspace, "_start_job") as start:
+                workspace._run_trial()
+            workspace.iterations_spin.setValue(9)
+            with mock.patch("neutron_imaging_gui.tomography_workspace.run_tomopy_trial") as trial:
+                start.call_args.args[1]()
+                self.assertEqual(trial.call_args.kwargs["num_iter"], 7)
+            workspace._busy_changed(True)
+            self.assertFalse(workspace.pages.isEnabled())
+            self.assertTrue(workspace.cancel_button.isEnabled())
+            workspace._full_progress_timer.start()
+            workspace._busy_changed(True)
+            self.assertFalse(workspace.cancel_button.isEnabled())
+            workspace._busy_changed(False)
+            self.assertTrue(workspace.pages.isEnabled())
+        finally:
+            window.close()
+            self.app.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
 
     def test_tomography_background_runner_progress_and_shared_busy_state(self):
         window = MainWindow()

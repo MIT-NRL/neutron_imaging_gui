@@ -1,0 +1,164 @@
+{
+  "Clean": {
+    "Uncorrected": {
+      "fbp_rmse": 0.0,
+      "radial_profile_rms": 0.0
+    },
+    "Vo 21/7": {
+      "fbp_rmse": 0.0002698993839260434,
+      "radial_profile_rms": 0.00022398145891170895
+    },
+    "Vo 61/21": {
+      "fbp_rmse": 0.0022355730922363573,
+      "radial_profile_rms": 0.0007008164961217086
+    },
+    "Streak": {
+      "fbp_rmse": 0.00044645019630117365,
+      "radial_profile_rms": 0.00013323907422582845
+    },
+    "Multiscale": {
+      "fbp_rmse": 0.000272466718116947,
+      "radial_profile_rms": 0.0003220844044201664
+    },
+    "Vo 21/7 \u2192 Streak": {
+      "fbp_rmse": 0.0004833826385909302,
+      "radial_profile_rms": 0.0001780248302794193
+    },
+    "Streak \u2192 Vo 21/7": {
+      "fbp_rmse": 0.0016758574215747766,
+      "radial_profile_rms": 0.00031565824341033477
+    },
+    "Vo 21/7 \u2192 Multiscale": {
+      "fbp_rmse": 0.0003553479424103109,
+      "radial_profile_rms": 0.0002789354041256247
+    },
+    "Multiscale \u2192 Vo 21/7": {
+      "fbp_rmse": 0.0003876971865482116,
+      "radial_profile_rms": 0.0002816061634882713
+    },
+    "Vo 61/21 \u2192 Streak": {
+      "fbp_rmse": 0.0022394422894933346,
+      "radial_profile_rms": 0.0006546626138882419
+    },
+    "Streak \u2192 Vo 61/21": {
+      "fbp_rmse": 0.0021630393085155636,
+      "radial_profile_rms": 0.0006292651143104547
+    },
+    "Vo 61/21 \u2192 Multiscale": {
+      "fbp_rmse": 0.0022535676186755593,
+      "radial_profile_rms": 0.0007069669766813612
+    },
+    "Multiscale \u2192 Vo 61/21": {
+      "fbp_rmse": 0.002265704403723756,
+      "radial_profile_rms": 0.0006752412854674481
+    }
+  },
+  "Stripes": {
+    "Uncorrected": {
+      "fbp_rmse": 0.0007247587404882539,
+      "radial_profile_rms": 0.00044942123435539016
+    },
+    "Vo 21/7": {
+      "fbp_rmse": 0.0008141031405677546,
+      "radial_profile_rms": 0.00023577472441260763
+    },
+    "Vo 61/21": {
+      "fbp_rmse": 0.0022402272277594307,
+      "radial_profile_rms": 0.0007140938961564995
+    },
+    "Streak": {
+      "fbp_rmse": 0.0004656549625970512,
+      "radial_profile_rms": 0.00015156817629177784
+    },
+    "Multiscale": {
+      "fbp_rmse": 0.0004741191172017848,
+      "radial_profile_rms": 0.0003838492940417217
+    },
+    "Vo 21/7 \u2192 Streak": {
+      "fbp_rmse": 0.0008499216440870228,
+      "radial_profile_rms": 0.00020089787927767802
+    },
+    "Streak \u2192 Vo 21/7": {
+      "fbp_rmse": 0.001231413914433238,
+      "radial_profile_rms": 0.0002551783683664829
+    },
+    "Vo 21/7 \u2192 Multiscale": {
+      "fbp_rmse": 0.0008433373362208549,
+      "radial_profile_rms": 0.0002759311021520542
+    },
+    "Multiscale \u2192 Vo 21/7": {
+      "fbp_rmse": 0.00041567281655950893,
+      "radial_profile_rms": 0.00025513817914431513
+    },
+    "Vo 61/21 \u2192 Streak": {
+      "fbp_rmse": 0.002239920606796214,
+      "radial_profile_rms": 0.0006632236719389421
+    },
+    "Streak \u2192 Vo 61/21": {
+      "fbp_rmse": 0.0021634599841326716,
+      "radial_profile_rms": 0.000653164818594364
+    },
+    "Vo 61/21 \u2192 Multiscale": {
+      "fbp_rmse": 0.0022582197472614846,
+      "radial_profile_rms": 0.0007143408655132799
+    },
+    "Multiscale \u2192 Vo 61/21": {
+      "fbp_rmse": 0.002268573753742366,
+      "radial_profile_rms": 0.0006913254326234689
+    }
+  },
+  "Stripes + shot noise": {
+    "Uncorrected": {
+      "fbp_rmse": 0.0011530820443822949,
+      "radial_profile_rms": 0.0004868963985929937
+    },
+    "Vo 21/7": {
+      "fbp_rmse": 0.0009401399228326553,
+      "radial_profile_rms": 0.00022949754951780553
+    },
+    "Vo 61/21": {
+      "fbp_rmse": 0.0011693881121573116,
+      "radial_profile_rms": 0.0006733955693930962
+    },
+    "Streak": {
+      "fbp_rmse": 0.0005257013844292593,
+      "radial_profile_rms": 0.00013608328521936083
+    },
+    "Multiscale": {
+      "fbp_rmse": 0.0010253551873168928,
+      "radial_profile_rms": 0.0003678580923187732
+    },
+    "Vo 21/7 \u2192 Streak": {
+      "fbp_rmse": 0.000565395735460823,
+      "radial_profile_rms": 0.0002127540888282209
+    },
+    "Streak \u2192 Vo 21/7": {
+      "fbp_rmse": 0.001082347939787366,
+      "radial_profile_rms": 0.00027590044739374156
+    },
+    "Vo 21/7 \u2192 Multiscale": {
+      "fbp_rmse": 0.000987613286861371,
+      "radial_profile_rms": 0.00030363060350840855
+    },
+    "Multiscale \u2192 Vo 21/7": {
+      "fbp_rmse": 0.0009659587484775686,
+      "radial_profile_rms": 0.0002911962859045392
+    },
+    "Vo 61/21 \u2192 Streak": {
+      "fbp_rmse": 0.0011523092276681669,
+      "radial_profile_rms": 0.0007604184795662876
+    },
+    "Streak \u2192 Vo 61/21": {
+      "fbp_rmse": 0.002211154733186862,
+      "radial_profile_rms": 0.0006854378754053775
+    },
+    "Vo 61/21 \u2192 Multiscale": {
+      "fbp_rmse": 0.0011640212191098734,
+      "radial_profile_rms": 0.0005932419578722922
+    },
+    "Multiscale \u2192 Vo 61/21": {
+      "fbp_rmse": 0.0011584785003430126,
+      "radial_profile_rms": 0.0006463223072399536
+    }
+  }
+}

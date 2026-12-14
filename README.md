@@ -1,7 +1,170 @@
 # Neutron Imaging GUI
 
-A standalone Qt application for basic neutron radiography reduction. The first
-workflow supports:
+A Qt application for neutron radiography and tomography. The new default is a
+fully dark, resizable workspace with a project browser, contextual settings,
+image comparisons, geometry trials, orthogonal volume views, and a jobs drawer.
+The geometry view shows **top, middle, and bottom slices together**, with editable
+depths and linked display levels/zoom.
+
+For a source install, clone [NeutronImagingTools](https://github.com/MIT-NRL/NeutronImagingTools)
+alongside this repository. Use the matching backend checkout for the workflow
+and progress APIs. In an environment with Qt already installed, omit the
+`desktop` extra.
+
+```bash
+python -m pip install -e '../NeutronImagingTools[workflow]' -e '.[desktop]'
+```
+
+Run it from this checkout:
+
+```bash
+python run_gui.py
+```
+
+In the current cluster environment, Qt and the existing imaging dependencies are
+available in the `tomopy` environment:
+
+```bash
+conda run --no-capture-output -n tomopy python run_gui.py
+```
+
+The workspace starts empty and runs processing when requested. Radiography
+can merge and filter sample TIFFs alone, normalize with white fields, or apply
+both white and dark corrections. **Merged counts only** skips normalization even
+when references are loaded. Radiography keeps results in memory by default.
+For small inputs, reopening a saved workspace verifies and reprocesses the
+original TIFFs. Select **Keep latest result on disk for reopening** to save a
+lossless copy independent of the raw files.
+MAD adaptive is the default merge. Tomography
+supports lossless Zarr v3 stages, advanced preprocessing, measured center/roll,
+actual top/middle/bottom reconstruction trials, and LEAP volume jobs locally or
+through Slurm. Prepare includes reference merge choices and independent outlier
+filters on raw projections plus merged white/dark references, and normalized transmission. Raw filtering defaults to the NIT kernel 5/auto sigma 8; normalized filtering
+retains kernel 3/auto sigma 5. Saved explicit settings are preserved. An open-beam dose ROI can
+be selected before the first preparation. `--demo` opens the synthetic design
+demonstration.
+
+Dataset **Continue** opens **Preprocessing**. Each tab has a read-only sample check and a local action to save the stage for the next tab. Normalize shows a projection. Dose and stripe comparisons default to one detector row across all selected angles. A successful step enables **Next** and later tabs can reuse its compressed checkpoints. The **Summary** tab shows included steps and lets you prepare all selected projections locally or submit a cluster job. After completion the storage controls can
+retain the final transmission and clear earlier checkpoints. New datasets default to stripe removal **None**.
+[Selected-row iPod comparison](docs/research/ipod-stripe-preview.md)
+Choose **Local / Cluster** in **Preprocessing**, and use **View → Resource budget…** for shared
+CPU/memory/GPU settings. Previews use this CPU budget for independent views
+and detector rows, subject to available memory. Local work uses
+working-memory preflight; this is not a hard OS RAM or GPU VRAM cap.
+In **Preprocessing → Stripes**, choose **Vo · combined (GPU)** for CUDA ring removal.
+A local preview or run needs CuPy and a visible NVIDIA GPU. A **Cluster**
+preparation with this method requests at least one GPU and uses CuPy from
+the configured cluster Python environment. See the [iPod timings and output
+comparison](docs/stripe-removal-options.md#november-30-ipod-validation).
+
+See the [real workflow guide](docs/real-workflows.md) and
+[layout guide](docs/gui-preview.md). The [processing procedure](docs/processing-procedure.md)
+explains stage order; [stripe-removal options](docs/stripe-removal-options.md)
+compares the available methods.
+The [workflow audit](docs/workflow-audit.md) records verification and open decisions. The [operator walkthrough](docs/gui-operator-walkthrough.md) tracks reproducible GUI issues from a tiny TIFF dataset.
+The [illustrated tomography validation](docs/tomography-validation.md) compares
+known phantom geometry, tilt correction, reconstruction methods and binned iPod
+results, and records GPU memory planning, real Slurm submission and restart checks.
+Native iPod preparation passed its former calibration failure after replacing
+only nonfinite transmission from finite local neighbors.
+See the workflow guide for scope and reproducibility.
+
+Radiography **Process → Radiography denoising** offers generic CPU/GPU BM3D,
+non-local means, BayesShrink wavelets, total variation and bilateral filtering.
+The original transmission is preserved, with denoised and signed difference
+views/exports; attenuation uses the denoised result when enabled. Dose correction
+can be enabled before the first reduction: draw its ROI on raw native frames and
+browse all exposures to confirm open beam. Raw outlier defaults are kernel5/
+auto8σ; normalized outliers independently use kernel3/auto5σ.
+See [radiography denoising](docs/radiography-denoising.md).
+Radiography uses **Dataset → Process → Review → Export**. **Process** has tabs
+for Crop, Merge, Raw outliers, Normalize, Dose, Outliers on transmission,
+Denoise, Attenuation, and Summary. **Test step** and **Process step** work on
+the selected sample group. Compare a step's input and output or compare its last
+two tests from the same input. **Summary → Test current settings** saves a
+numbered full-reduction result for one complete sample group.
+**Compare saved variants…** shows any two tests and their signed difference when
+they share the sample and detector crop. Use the selected variant's settings to
+process all groups. In Review, each image has its own sample and product selector
+and comparable images share the percentile or raw intensity controls.
+**Analyze and export…** measures an ROI profile and exports figures (PNG, PDF,
+SVG), raw TIFF or profile CSV. The batch export remains available.
+See [radiography workflow](docs/radiography-workflow.md).
+All 45 uploaded iPod radiography TIFFs passed cropped native-resolution reduction,
+dose correction, TV denoising and a lossless checkpoint round trip in 72 seconds;
+the open-beam ROI median transmission was 1.00023. This is an execution check,
+not a recommended crop or optimal denoising setting for future datasets.
+Local run data defaults to `runs/`; both `runs/` and optional generated
+`artifacts/` are ignored by Git and are not needed to use this checkout.
+In **Tomography → Dataset**, use **Estimate checkpoint storage…** to see the sizes
+of projection stages, restart slabs, and the assembled volume before running.
+Returning to earlier preparation settings reuses their run directory.
+Use **File → Open workspace** or `--project workspace.nig.json` to restore your
+workflow and its saved results. The workspace file points to checkpoints on disk,
+including saved Prepare stages, geometry previews, trials and reconstructed
+volumes. With **Keep latest result on disk for reopening** enabled, saving the
+workspace preserves that reduction under `reductions/saved/`, so a later
+reduction can update the latest cache while earlier workspaces retain their
+results. Keep the referenced run folders available when reopening.
+Geometry optionally offers a [tested learned center picker](docs/research/tested-tomography-methods.md).
+TomoCuPy volume execution still needs an adapter.
+
+In **Tomography → Run**, choose **Local** or **Cluster**. The cluster form
+lists Slurm partitions and allowed GPU types. With multiple allowed types,
+it submits the type with the earliest estimated Slurm start. It estimates peak RAM from the
+prepared dimensions, padded slab size, and reconstruction method. Use
+**Select output crop…** to set the saved XY bounds and the depth controls to set Z.
+New workspaces default to **Local**. For **Cluster**, ensure the compute node
+can read the TIFFs, Python environment and recipe, and write to the run folder.
+The status bar tracks the selected active job without opening the Jobs drawer.
+The percentage estimates overall work across stages and slices. LEAP reports
+the current iteration within each slab. The GUI reads progress twice a second,
+so short iterations can pass between updates. Open **Jobs / Activity** to
+inspect saved slices as slabs finish.
+Completed reconstructions, crops, and filtered volumes each save as a single
+`.zarr.zip` with independently readable compressed chunks. Preparation caches
+and resumable reconstruction slabs use sharded Zarr directories. Workspaces
+can open saved volumes in either format.
+
+In **Postprocessing → View**, the axial, coronal, and sagittal views share percentile or raw
+display levels, gamma, and colormap. The axial slider moves Z, the coronal slider
+moves Y, and the sagittal slider moves X. Hover over a slider to highlight its
+crosshair lines in the other views. The lines follow the drag, and releasing the
+slider loads the slice in the background. **Drag crosshairs** also lets you move
+the lines directly. **Tilt about X** resamples the views when the volume fits the
+interactive read budget. **Denoise** offers Gaussian, median, CPU BM3D, and total
+variation filters. **Ring Removal** corrects radial rings in the reconstructed
+slices. **Preview slice** shows the source, filtered slice, and signed difference
+with linked zoom. **Save derived volume** applies the filter one axial slice at a
+time and adds a checkpoint under **Reconstructions**. **Crop** saves a Z/Y/X box,
+and **Compare** aligns the overlapping axial slices of saved volumes.
+In **Analyze**, choose **Axial (Z)**, **Coronal (Y)**, **Sagittal (X)**, or
+**Oblique** to select the analysis plane. Use **Use viewer crosshair** to start
+from the point marked in the volume viewer. Oblique X and Y tilt controls rotate
+the section through the selected pivot in physical space. Draw an ROI to
+measure a profile, export the section or ROI, or compute a Z projection from an
+axial ROI.
+
+The shared radiography and tomography figure export dialog previews the output
+and shows the estimated size and file count. It supports PNG, PDF, and SVG
+figures with colormap, intensity range, colorbar, axis labels, ticks, and DPI
+controls. **Export → Export volume** opens a preview and format dialog for
+a single OME-TIFF, plain multi-page TIFF, or HDF5 file. All volume
+formats carry voxel sizes and reconstruction provenance. OME-TIFF embeds
+standard X, Y, and Z physical pixel sizes, and HDF5 stores the chunked
+`/volume` dataset with spacing attributes. Lossless compression options
+depend on the selected format. Install the `volume-export` extra for HDF5
+and TIFF LZW support when `h5py` and `imagecodecs` are absent.
+
+For Dragonfly's native Image Loader, choose TIFF with no compression or LZW.
+Confirm the three voxel sizes in Image Settings using the micrometer values
+shown in the volume export dialog. The Dragonfly Bio-Formats add-on reads OME physical
+sizes, and generic HDF5 requires a compatible importer.
+[Dragonfly formats](https://www.theobjects.com/dragonfly/dfhelp/2024-1/Content/Key%20Features/Supported%20File%20Formats.htm)
+· [Bio-Formats add-on](https://imagefly.app/dragonfly-prototype-apps/bioformatsloader-plugin/en/)
+
+The existing processing interface remains available through **File → Classic
+processing**, or `python run_gui.py --classic`. That workflow supports:
 
 - selecting white-field, dark-field, and sample TIFF images;
 - grouping repeated sample exposures by filename;
@@ -40,7 +203,7 @@ defaults to four processes; native worker threads are limited to avoid CPU
 oversubscription. The progress bar and lower processing log track individual file
 loads as well as each merge, gamma-filter, transmission, and attenuation stage.
 
-## Tomography workspace
+## Classic tomography processing
 
 The top-level **Tomography** tab provides a separate preparation and
 reconstruction-testing workflow. It accepts either a dataset directory with
@@ -66,6 +229,19 @@ ROIs and crops, geometry, the promoted reconstruction trial, and full-volume
 chunk/export parameters. Importing a recipe restores controls but never loads
 data or starts processing automatically.
 
+## Research and development
+
+The [tomography research notes](docs/research/README.md) compare reconstruction
+backends, preprocessing and ring-removal methods, tilt/rotation-center algorithms,
+and an evaluation plan for reconstruction quality. The real workflow guide records
+what is implemented and tested today. The [workflow audit](docs/workflow-audit.md)
+records verified cases, correctness fixes, and remaining limits.
+They distinguish upstream capabilities from features implemented in this GUI.
+
+The [dark workspace design candidates](docs/design/2026-11-11-dark-workspace/README.md)
+show proposed radiography, preprocessing, geometry/trials, and reconstruction/jobs
+layouts for review before GUI implementation.
+
 ## Development launch
 
 From this checkout, using the beamline environment:
@@ -77,15 +253,16 @@ conda run -n bluesky-server python run_gui.py
 Or install it in editable mode and use the console command:
 
 ```bash
-python -m pip install -e .
+python -m pip install -e '../NeutronImagingTools[workflow]' -e .
 neutron-imaging-gui
 ```
 
 ## Conda package
 
 The repository includes a `noarch: python` recipe in `conda.recipe`. The GUI
-depends on `neutron-imaging-tools >=0.2.5`, which is not currently available on
-conda-forge. NIT is published in the `seanfayfar` Anaconda.org channel.
+requires `neutron-imaging-tools >=0.2.6`. Build the matching backend recipe
+first if this version is unavailable in your channels and include the local
+build channel with `-c local`.
 
 Build the GUI without automatically uploading:
 
@@ -132,6 +309,8 @@ conda create -n neutron-imaging-gui \
 TomoPy and LEAP are optional reconstruction backends and are intentionally not
 installed by the base GUI package. Install TomoPy separately for CPU tomography
 trials; install LEAP in a suitable GPU environment for LEAP reconstruction.
+For the CUDA 12 stripe backend, install the GUI with `pip install -e '.[stripe-gpu]'`
+using an updated NeutronImagingTools checkout or release with the same extra.
 
 ## Filename grouping
 
@@ -139,3 +318,7 @@ Sample files ending in an underscore and an integer are treated as repeated
 exposures. For example, `sample_ab12cd34_0000.tif` and
 `sample_ab12cd34_0001.tif` become one result named `sample_ab12cd34`. Files
 without an integer suffix form their own result.
+
+See [detector crop controls](docs/detector-crop.md) for image-based tomography cropping and dose ROI coordinates.
+
+See [white-field alignment](docs/white-field-alignment.md) for optional scintillator defect alignment during tomography preparation.

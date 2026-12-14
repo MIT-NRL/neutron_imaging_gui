@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from copy import deepcopy
 from datetime import datetime, timezone
 import importlib.metadata
 import json
@@ -49,6 +50,27 @@ def safe_name(value: str) -> str:
     return cleaned.strip("_") or "image"
 
 
+def protect_input_files(destinations, source_groups):
+    """Reject acquisition paths and filesystem aliases before writing any output."""
+    targets = {Path(path).expanduser().resolve() for path in destinations}
+    sources = {Path(path).expanduser().resolve() for group in source_groups for path in group}
+    message = "Export destination would overwrite an input acquisition."
+    if targets & sources:
+        raise ValueError(message)
+    linked = set()
+    for target in targets:
+        if target.exists():
+            stat = target.stat()
+            if stat.st_nlink > 1:
+                linked.add((stat.st_dev, stat.st_ino))
+    if linked:
+        for source in sources:
+            if source.exists():
+                stat = source.stat()
+                if (stat.st_dev, stat.st_ino) in linked:
+                    raise ValueError(message)
+
+
 def crop_image(image, bounds=None):
     array = np.asarray(image)
     if bounds is None:
@@ -79,11 +101,11 @@ def _json_safe(value: Any, *, max_items=64):
     if isinstance(value, dict):
         return {str(key): _json_safe(item, max_items=max_items) for key, item in value.items()}
     if isinstance(value, (tuple, list)):
-        if len(value) > max_items:
+        if max_items is not None and len(value) > max_items:
             return {"item_count": len(value), "preview": [_json_safe(v) for v in value[:8]]}
         return [_json_safe(item, max_items=max_items) for item in value]
     if isinstance(value, np.ndarray):
-        if value.size > max_items:
+        if max_items is not None and value.size > max_items:
             return {"shape": list(value.shape), "dtype": str(value.dtype)}
         return _json_safe(value.tolist(), max_items=max_items)
     return str(value)
@@ -149,16 +171,16 @@ def _exposure_from_mapping(value):
 
 def read_tiff_metadata(path) -> dict[str, Any]:
     source = Path(path).expanduser().resolve()
-    stat = source.stat()
     metadata: dict[str, Any] = {
         "filename": source.name,
         "path": str(source),
-        "size_bytes": int(stat.st_size),
-        "modified_utc": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
         "exposure_seconds": None,
         "tiff_tags": {},
     }
     try:
+        stat = source.stat()
+        metadata["size_bytes"] = int(stat.st_size)
+        metadata["modified_utc"] = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
         with tifffile.TiffFile(source) as tif:
             page = tif.pages[0]
             metadata["shape"] = list(page.shape)
@@ -197,10 +219,14 @@ def _package_version(distribution: str, fallback="unknown") -> str:
 
 
 def build_export_manifest(result) -> dict[str, Any]:
+    from neutron_imaging_tools.normalization import NORMALIZATION_POLICY
+
+    if result.source_manifest is not None:
+        return deepcopy(result.source_manifest)
     config = result.config
     file_groups = {
-        "white": tuple(config.white_files),
-        "dark": tuple(config.dark_files),
+        "white": tuple(config.white_files) if config.normalize else (),
+        "dark": tuple(config.dark_files) if config.normalize else (),
         "samples": tuple(config.sample_files),
     }
     input_metadata = {
@@ -230,7 +256,32 @@ def build_export_manifest(result) -> dict[str, Any]:
             "total_known_exposure_seconds": float(sum(known_exposures)),
             "input_file_count": sum(len(entries) for entries in input_metadata.values()),
         },
-        "processing": _json_safe(asdict(config)),
+        "processing": {
+            **_json_safe(asdict(config), max_items=None),
+            "dark_correction_applied": result.dark_correction_applied,
+            "unused_reference_files": ([] if config.normalize
+                                       else list(config.white_files) + list(config.dark_files)),
+            "normalization_formula": None if not config.normalize else (
+                "(sample - dark) / (white - dark)"
+                if result.dark_correction_applied
+                else "sample / white"
+            ),
+            "dose_formula": (
+                "dose_scale = statistic(sample - dark) / statistic(white - dark); "
+                "transmission = ((sample - dark) / dose_scale) / (white - dark)"
+                if config.dose_normalization else None
+            ),
+            "invalid_pixel_policy": "nonfinite input or white minus dark <= 0 produces NaN, then local median repair from original finite neighbors" if config.normalize else None,
+            "normalization_policy": dict(NORMALIZATION_POLICY) if config.normalize else None,
+            "attenuation_formula": "-log(max(denoised_transmission if denoising enabled else transmission, attenuation_clip_min))" if config.calculate_attenuation else None,
+            "attenuation_input": None if not config.calculate_attenuation else "denoised_transmission" if config.denoise_method != "none" else "transmission",
+            "denoising_stage": "after_normalized_outliers_before_attenuation" if config.denoise_method != "none" else None,
+            "denoising_difference_definition": "denoised_transmission - transmission" if config.denoise_method != "none" else None,
+            "reference_spatial_denoising": False,
+            "raw_filter_stage": "after_combine",
+            "raw_filter_shared_scope": "one exposure group or reference stack",
+            "normalized_filter_stage": "after_normalization_and_dose_before_attenuation" if config.normalize else None,
+        },
         "inputs": input_metadata,
         "products": {
             name: {
@@ -238,13 +289,16 @@ def build_export_manifest(result) -> dict[str, Any]:
                     str(Path(path).expanduser().resolve()) for path in product.files
                 ],
                 "source_filenames": [Path(path).name for path in product.files],
+                "dose_roi_used_native": _json_safe((product.normalization_diagnostics or {}).get("dose_roi_used_native")),
                 "dose_scale": _json_safe(product.dose_scale),
+                "normalization_diagnostics": _json_safe(product.normalization_diagnostics, max_items=None),
+                "denoising_diagnostics": _json_safe(product.denoising_diagnostics, max_items=None),
                 "shape": list(product.combined.shape),
             }
             for name, product in result.products.items()
         },
     }
-    return _json_safe(manifest)
+    return _json_safe(manifest, max_items=None)
 
 
 def image_export_metadata(manifest, product_name, image, *, crop_bounds=None):
@@ -274,6 +328,8 @@ def image_export_metadata(manifest, product_name, image, *, crop_bounds=None):
                 f"{group_name}_combined",
                 f"{group_name}_transmission",
                 f"{group_name}_attenuation",
+                f"{group_name}_denoised_transmission",
+                f"{group_name}_denoising_difference",
             }:
                 sample_paths = set(group.get("source_files", []))
                 relevant_sources["sample"] = [
@@ -287,8 +343,14 @@ def image_export_metadata(manifest, product_name, image, *, crop_bounds=None):
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "product": str(product_name),
         "shape": list(np.asarray(image).shape),
-        "dtype": str(np.asarray(image).dtype),
+        "dtype": "float32",
         "crop": list(crop_bounds) if crop_bounds is not None else None,
+        "export_crop": list(crop_bounds) if crop_bounds is not None else None,
+        "source_crop": manifest.get("processing", {}).get("crop"),
+        "native_pixel_origin_xy": [
+            (manifest.get("processing", {}).get("crop") or [0, 0, 0, 0])[2] + (max(0, crop_bounds[0]) if crop_bounds else 0),
+            (manifest.get("processing", {}).get("crop") or [0, 0, 0, 0])[0] + (max(0, crop_bounds[1]) if crop_bounds else 0),
+        ],
         "software": manifest.get("software", {}),
         "timing": manifest.get("timing", {}),
         "processing": manifest.get("processing", {}),
@@ -302,7 +364,7 @@ def write_json(path, payload) -> None:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(
-        json.dumps(_json_safe(payload), indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        json.dumps(_json_safe(payload, max_items=None), indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
 
@@ -310,7 +372,8 @@ def write_json(path, payload) -> None:
 def write_tiff(path, image, metadata=None) -> None:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    description = json.dumps(_json_safe(metadata), ensure_ascii=False) if metadata else None
+    # TIFF ImageDescription is ASCII; JSON escapes preserve Unicode paths/names.
+    description = json.dumps(_json_safe(metadata, max_items=None), ensure_ascii=True) if metadata else None
     software = None
     if metadata:
         versions = metadata.get("software", {})
@@ -348,24 +411,47 @@ def write_png(
         imsave(destination, array, cmap=cmap, vmin=vmin, vmax=vmax, origin="upper")
         return
 
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
-
     height, width = array.shape
     figure_width = max(4.0, min(14.0, width / float(dpi)))
     figure_height = max(3.0, min(12.0, height / float(dpi)))
-    figure = Figure(figsize=(figure_width, figure_height), dpi=dpi)
-    FigureCanvasAgg(figure)
-    populate_styled_figure(
-        figure,
+    write_styled_figure(
+        destination,
         array,
+        figure_size=(figure_width, figure_height),
+        dpi=dpi,
         cmap=cmap,
         levels=levels,
         colorbar=colorbar,
         title=title,
     )
-    figure.savefig(destination, dpi=dpi)
-    figure.clear()
+
+
+def write_styled_figure(path, image, *, figure_size, dpi, **appearance):
+    """Save a styled image or image and profile as PNG, PDF or SVG."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    figure = Figure(figsize=figure_size, dpi=dpi)
+    FigureCanvasAgg(figure)
+    try:
+        populate_styled_figure(figure, image, **appearance)
+        figure.savefig(destination, dpi=dpi)
+    finally:
+        figure.clear()
+
+
+def plot_roi_trace(axes, profile, units, *, show_axis_labels=True, show_ticks=True):
+    axes.plot(profile.coordinates, profile.values, color="#006979")
+    axes.set_title(f"{profile.statistic.capitalize()} ROI profile along {profile.axis}")
+    if show_axis_labels:
+        axes.set_xlabel(f"{profile.axis} ({profile.coordinate_units})")
+        axes.set_ylabel(units)
+    if not show_ticks:
+        axes.set_xticks([])
+        axes.set_yticks([])
+    axes.grid(alpha=0.22)
 
 
 def populate_styled_figure(
@@ -377,31 +463,51 @@ def populate_styled_figure(
     colorbar=True,
     title="",
     extent=None,
+    gamma=1.0,
+    show_axis_labels=True,
+    show_ticks=True,
+    coordinate_labels=("X pixel", "Y pixel"),
+    colorbar_label="Intensity",
+    profile=None,
 ):
     """Populate a Matplotlib figure using the same layout as styled exports."""
+    from matplotlib.colors import PowerNorm
+    from matplotlib.patches import Rectangle
     from mpl_toolkits.axes_grid1 import make_axes_locatable
 
-    array = np.asarray(image, dtype=np.float32)
+    array = np.asarray(image)
     vmin, vmax = levels if levels is not None else (None, None)
     figure.clear()
-    axes = figure.add_subplot(111)
+    if profile is None:
+        axes = figure.add_subplot(111)
+    else:
+        axes, trace = figure.subplots(2, 1, gridspec_kw={"height_ratios": (3, 1)})
+        plot_roi_trace(trace, profile, colorbar_label, show_axis_labels=show_axis_labels,
+                       show_ticks=show_ticks)
+        if profile.roi_extent is not None:
+            left, right, bottom, top = profile.roi_extent
+            axes.add_patch(Rectangle((left, top), right - left, bottom - top,
+                                     fill=False, linestyle="--", edgecolor="#46b5c1"))
     artist = axes.imshow(
         array,
         cmap=cmap,
-        vmin=vmin,
-        vmax=vmax,
+        norm=PowerNorm(1 / gamma, vmin, vmax),
         origin="upper",
         extent=extent,
     )
-    axes.set_xlabel("X pixel")
-    axes.set_ylabel("Y pixel")
+    if show_axis_labels:
+        axes.set_xlabel(coordinate_labels[0])
+        axes.set_ylabel(coordinate_labels[1])
+    if not show_ticks:
+        axes.set_xticks([])
+        axes.set_yticks([])
     if title:
         axes.set_title(title)
     colorbar_axes = None
     if colorbar:
         divider = make_axes_locatable(axes)
         colorbar_axes = divider.append_axes("right", size="5%", pad=0.08)
-        figure.colorbar(artist, cax=colorbar_axes, label="Intensity")
+        figure.colorbar(artist, cax=colorbar_axes, label=colorbar_label)
     figure.tight_layout(pad=1.0)
     return axes, colorbar_axes
 
@@ -428,20 +534,21 @@ def populate_raster_preview(figure, image, *, cmap="gray", levels=None, extent=N
 def batch_export_items(result, categories):
     selected = set(categories)
     items = []
-    if "background" in selected:
-        items.extend(
-            (
-                ("background", "reference_white.tif", "reference_white", result.white),
-                ("background", "reference_dark.tif", "reference_dark", result.dark),
-            )
+    if "background" in selected and result.white is not None:
+        items.append(
+            ("background", "reference_white.tif", "reference_white", result.white)
         )
+        if result.dark_correction_applied:
+            items.append(
+                ("background", "reference_dark.tif", "reference_dark", result.dark)
+            )
     for name, product in result.products.items():
         filename = safe_name(name)
         if "combined" in selected:
             items.append(
                 ("combined", f"{filename}_combined.tif", f"{name}_combined", product.combined)
             )
-        if "transmission" in selected:
+        if "transmission" in selected and product.transmission is not None:
             items.append(
                 (
                     "transmission",
@@ -459,6 +566,14 @@ def batch_export_items(result, categories):
                     product.attenuation,
                 )
             )
+        if product.denoised_transmission is not None:
+            if "denoised_transmission" in selected:
+                items.append(("denoised_transmission", f"{filename}_denoised_transmission.tif",
+                              f"{name}_denoised_transmission", product.denoised_transmission))
+            if "denoising_difference" in selected:
+                items.append(("denoising_difference", f"{filename}_denoising_difference.tif",
+                              f"{name}_denoising_difference",
+                              product.denoised_transmission - product.transmission))
     return items
 
 
@@ -474,11 +589,24 @@ def export_reduction_batch(
 ):
     root = Path(directory)
     items = batch_export_items(result, categories)
+    if not items:
+        raise ValueError("Select at least one product available in this reduction.")
     destinations = []
     for category, filename, product_name, image in items:
         target_directory = root / category if use_subfolders else root
         destinations.append((target_directory / filename, product_name, image, category))
     metadata_path = root / "metadata.json"
+    # Check the whole plan before writing, including collisions introduced by
+    # filename sanitization and case-insensitive destination filesystems.
+    destination_keys = [str(path.resolve()).casefold() for path, *_ in destinations]
+    if len(set(destination_keys)) != len(destination_keys):
+        raise ValueError("Sample names produce colliding export filenames; rename the sample groups.")
+    planned_paths = [path for path, *_ in destinations]
+    if companion_json:
+        planned_paths.append(metadata_path)
+    protect_input_files(
+        planned_paths, (result.config.white_files, result.config.dark_files, result.config.sample_files)
+    )
     conflicts = [path for path, _name, _image, _category in destinations if path.exists()]
     if companion_json and metadata_path.exists():
         conflicts.append(metadata_path)

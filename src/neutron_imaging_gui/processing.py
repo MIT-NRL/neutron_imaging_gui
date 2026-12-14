@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import concurrent.futures
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import multiprocessing
 import os
 from pathlib import Path
 import queue
 import re
+import shutil
+from tempfile import TemporaryDirectory
 import threading
 import time
 from typing import Callable, Iterable
@@ -22,6 +25,15 @@ import tifffile
 TIFF_SUFFIXES = {".tif", ".tiff"}
 _REPEATED_EXPOSURE = re.compile(r"^(?P<group>.+)_(?P<index>\d+)$")
 _SCAN_UID_SUFFIX = re.compile(r"^(?P<sample>.+)_(?P<uid>[0-9a-fA-F]{8})$")
+
+
+RADIOGRAPHY_OUTPUTS = ("Auto (use selected white fields)", "Merged counts only", "Normalized transmission")
+
+
+def normalize_radiographs(output, white_files):
+    if output not in RADIOGRAPHY_OUTPUTS:
+        raise ValueError(f"Unknown radiography output: {output}")
+    return output == RADIOGRAPHY_OUTPUTS[2] or (output == RADIOGRAPHY_OUTPUTS[0] and bool(white_files))
 
 
 class ProcessingCancelled(RuntimeError):
@@ -40,36 +52,90 @@ class ReductionConfig:
     dose_normalization: bool = False
     dose_roi: tuple[int, int, int, int] | None = None  # x, y, width, height
     dose_rois: dict[str, tuple[int, int, int, int]] | None = None
+    crop: tuple[int, int, int, int] | None = None  # native y0, y1, x0, x1
     dose_statistic: str = "median"
     calculate_attenuation: bool = True
     attenuation_clip_min: float = 1e-6
     use_multiprocessing: bool = False
     process_count: int = 1
+    raw_filter: dict | None = None
+    normalized_filter: dict | None = None
+    reference_params: dict | None = None
+    max_memory_mb: float | None = None
+    denoise_method: str = "none"
+    denoise_params: dict | None = None
+
+    normalize: bool = True
+    merge_all_samples: bool = False
+
+    def sample_groups(self):
+        return group_repeated_files(self.sample_files, combine_scans=self.combine_matching_scans,
+                                    merge_all=self.merge_all_samples)
 
     def validate(self) -> None:
-        if not self.white_files:
+        if self.crop is not None:
+            _validate_crop(self.crop)
+        if self.normalize and not self.white_files:
             raise ValueError("Select at least one white-field image.")
-        if not self.dark_files:
-            raise ValueError("Select at least one dark-field image.")
         if not self.sample_files:
             raise ValueError("Select at least one sample image.")
         if self.merge_method not in {"mad_adaptive", "mad", "median", "mean"}:
             raise ValueError(f"Unsupported merge method: {self.merge_method}")
-        if self.gamma_size < 1 or self.gamma_size % 2 == 0:
-            raise ValueError("Gamma filter size must be a positive odd integer.")
+        if not isinstance(self.gamma_size, (int, np.integer)) or self.gamma_size < 3 or self.gamma_size % 2 == 0:
+            raise ValueError("Gamma filter size must be an odd integer >= 3.")
+        if not self.normalize and (self.dose_normalization or _filter_enabled(self.normalized_filter)
+                                   or self.denoise_method != "none"):
+            raise ValueError("Dose correction and transmission filters require white-field normalization.")
         if self.dose_normalization:
-            if self.dose_roi is None or self.dose_roi[2] <= 0 or self.dose_roi[3] <= 0:
+            if self.dose_roi is None and not self.dose_rois:
                 raise ValueError("Dose normalization requires a non-empty ROI.")
+            if self.dose_roi is not None:
+                _validate_roi(self.dose_roi)
             if self.dose_rois is not None:
                 for name, roi in self.dose_rois.items():
-                    if len(roi) != 4 or roi[2] <= 0 or roi[3] <= 0:
-                        raise ValueError(f"Dose ROI for '{name}' is empty.")
+                    _validate_roi(roi)
+            groups = self.sample_groups()
+            if self.dose_roi is None and any(name not in self.dose_rois for name in groups):
+                raise ValueError("Dose normalization requires an ROI for every sample group.")
         if self.dose_statistic not in {"mean", "median"}:
             raise ValueError("Dose statistic must be mean or median.")
-        if self.attenuation_clip_min <= 0:
+        if not np.isfinite(self.attenuation_clip_min) or self.attenuation_clip_min <= 0:
             raise ValueError("Attenuation clip minimum must be positive.")
-        if self.process_count < 1:
+        if not isinstance(self.process_count, (int, np.integer)) or self.process_count < 1:
             raise ValueError("Process count must be at least one.")
+        if self.max_memory_mb is not None and (
+            not isinstance(self.max_memory_mb, (int, float))
+            or not np.isfinite(self.max_memory_mb) or self.max_memory_mb <= 0
+        ):
+            raise ValueError("Maximum memory must be positive and finite.")
+        for options in (self.raw_filter, self.normalized_filter):
+            _validate_filter_options(options)
+        from neutron_imaging_tools.denoising import validate_denoising
+
+        validate_denoising(self.denoise_method, self.denoise_params)
+        if self.reference_params is not None:
+            if not isinstance(self.reference_params, dict):
+                raise ValueError("Reference merge parameters must be a dictionary.")
+            common = {"local_window", "scale_floor", "local_std_floor", "chunk_rows"}
+            allowed = (common | {"clip_sigma"} if self.merge_method == "mad" else
+                       common | {"bright_clip_sigma", "dark_clip_sigma", "edge_threshold_sigma",
+                                 "instability_ratio", "edge_guard_size", "noise_sample_stride", "noise_factor"}
+                       if self.merge_method == "mad_adaptive" else set())
+            unknown = self.reference_params.keys() - allowed
+            if unknown:
+                raise ValueError(f"Unsupported reference merge parameters: {sorted(unknown)}")
+            for key, value in self.reference_params.items():
+                if key == "noise_factor" and value is None:
+                    continue
+                if key in {"local_window", "edge_guard_size", "noise_sample_stride", "chunk_rows"}:
+                    minimum = 3 if key == "local_window" else 1
+                    valid = isinstance(value, (int, np.integer)) and value >= minimum
+                    if key in {"local_window", "edge_guard_size"}:
+                        valid = valid and value % 2 == 1
+                else:
+                    valid = isinstance(value, (int, float)) and np.isfinite(value) and value > 0
+                if not valid:
+                    raise ValueError(f"Invalid reference merge parameter: {key}")
 
 
 @dataclass
@@ -77,20 +143,30 @@ class ImageProducts:
     name: str
     files: tuple[str, ...]
     combined: np.ndarray
-    transmission: np.ndarray
+    transmission: np.ndarray | None
     attenuation: np.ndarray | None
     dose_scale: float | None = None
+    normalization_diagnostics: dict | None = None
+    denoised_transmission: np.ndarray | None = None
+    denoising_diagnostics: dict | None = None
 
 
 @dataclass
 class ReductionResult:
-    white: np.ndarray
-    dark: np.ndarray
+    white: np.ndarray | None
+    dark: np.ndarray | None
     products: "OrderedDict[str, ImageProducts]" = field(default_factory=OrderedDict)
     config: ReductionConfig | None = None
     processing_elapsed_seconds: float | None = None
     processing_started_utc: str | None = None
     processing_finished_utc: str | None = None
+    source_manifest: dict | None = None
+    replay: dict | None = None
+
+    @property
+    def dark_correction_applied(self) -> bool:
+        """Whether an acquired dark reference was used, rather than internal zeros."""
+        return bool(self.config is not None and self.config.normalize and self.config.dark_files)
 
 
 ProgressCallback = Callable[[str, int, int, str], None]
@@ -110,10 +186,13 @@ def discover_tiffs(paths: Iterable[str | Path]) -> list[str]:
 
 
 def group_repeated_files(
-    paths: Iterable[str | Path], *, combine_scans: bool = False
+    paths: Iterable[str | Path], *, combine_scans: bool = False, merge_all: bool = False
 ) -> "OrderedDict[str, tuple[str, ...]]":
     groups: dict[str, list[str]] = {}
-    for value in sorted((str(Path(p)) for p in paths), key=_natural_key):
+    ordered = sorted((str(Path(p)) for p in paths), key=_natural_key)
+    if merge_all and ordered:
+        return OrderedDict([("merged_sample", tuple(ordered))])
+    for value in ordered:
         path = Path(value)
         match = _REPEATED_EXPOSURE.match(path.stem)
         name = match.group("group") if match else path.stem
@@ -125,14 +204,14 @@ def group_repeated_files(
     return OrderedDict((name, tuple(files)) for name, files in sorted(groups.items()))
 
 
-def load_image(path: str | Path) -> np.ndarray:
-    image = np.asarray(tifffile.imread(str(path)))
-    image = np.squeeze(image)
-    if image.ndim == 3 and image.shape[-1] in (3, 4):
-        image = np.median(image[..., :3], axis=-1)
-    if image.ndim != 2:
-        raise ValueError(f"Expected a 2D TIFF image, got {image.shape} from {path}.")
-    return np.asarray(image, dtype=np.float32)
+def load_image(path: str | Path, crop=None) -> np.ndarray:
+    from neutron_imaging_tools.io import read_tiff_image
+
+    if crop is not None:
+        _validate_crop(crop)
+    return read_tiff_image(path, allow_rgb=True, dtype=np.float32, ncore=1,
+                           **({"crop_region": np.s_[crop[0]:crop[1], crop[2]:crop[3]],
+                               "minimum_shape": (crop[1], crop[3])} if crop is not None else {}))
 
 
 def run_reduction(
@@ -140,18 +219,277 @@ def run_reduction(
     *,
     progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
+    interactive: bool = False,
+    expected_sources: dict | None = None,
 ) -> ReductionResult:
     config.validate()
+    runtime_config = config
+    if not config.normalize:
+        # Keep selected references in the saved configuration for overwrite protection.
+        config = replace(config, calculate_attenuation=False)
+        runtime_config = replace(config, white_files=(), dark_files=())
+    _check_cancelled(cancel_event)
     started_at = datetime.now(timezone.utc)
     started_clock = time.perf_counter()
-    if config.use_multiprocessing and config.process_count > 1:
-        result = _run_reduction_parallel(config, progress=progress, cancel_event=cancel_event)
+    memory_plan = _preflight_reduction_memory(runtime_config, cancel_event, interactive=interactive)
+    replay = None
+    if interactive and memory_plan["small_input"]:
+        from neutron_imaging_tools.workflow import source_identity
+
+        files = (*runtime_config.sample_files, *runtime_config.white_files, *runtime_config.dark_files)
+        if sum(Path(path).stat().st_size for path in files) <= SMALL_INPUT_BYTES:
+            sources = source_identity(files, cancel_event)
+            values = asdict(config)
+            for key in ("sample_files", "white_files", "dark_files"):
+                values[key] = list(values[key])
+            replay = {"config": values, "sources": sources}
+    if expected_sources is not None and (not replay or replay["sources"] != expected_sources):
+        raise ValueError("Source TIFFs changed. Process the dataset again to update the result.")
+    runtime_config = replace(runtime_config, process_count=memory_plan["actual_process_count"])
+    if runtime_config.use_multiprocessing and runtime_config.process_count > 1:
+        result = _run_reduction_parallel(
+            runtime_config, sample_workers=memory_plan["sample_workers"],
+            progress=progress, cancel_event=cancel_event,
+        )
     else:
-        result = _run_reduction_serial(config, progress=progress, cancel_event=cancel_event)
+        result = _run_reduction_serial(runtime_config, progress=progress, cancel_event=cancel_event)
+    if replay is not None:
+        for entry in replay["sources"]["files"]:
+            info = Path(entry["path"]).stat()
+            if (info.st_size, info.st_mtime_ns) != (entry["size"], entry["mtime_ns"]):
+                raise ValueError("A source TIFF changed during reduction. Retry after acquisition.")
+        result.replay = replay
+    result.config = config
     result.processing_elapsed_seconds = float(time.perf_counter() - started_clock)
     result.processing_started_utc = started_at.isoformat()
     result.processing_finished_utc = datetime.now(timezone.utc).isoformat()
+    from .exporting import build_export_manifest
+
+    # Bind provenance to the finished calculation, before files can move or
+    # subsequent UI edits change the acquisition metadata used by an export.
+    result.source_manifest = build_export_manifest(result)
+    result.source_manifest["execution"] = memory_plan
+    roles = "sample_white_dark" if config.normalize else "sample"
+    processing_order = [f"crop_{roles}"] if config.crop is not None else []
+    processing_order.append(f"merge_{roles}")
+    if _raw_filter_enabled(config):
+        processing_order.append(f"filter_merged_{roles}")
+    if config.normalize:
+        processing_order.append("normalize")
+    if _filter_enabled(config.normalized_filter):
+        processing_order.append("filter_normalized")
+    if config.denoise_method != "none":
+        processing_order.append("denoise_transmission")
+    if config.calculate_attenuation:
+        processing_order.append("attenuation")
+    result.source_manifest["processing_order"] = processing_order
     return result
+
+
+class RadiographyRoiPreview:
+    """Normalized, pre-dose transmission of each sample group, for ROI placement.
+
+    Radiography has no rotation, so a dose ROI is checked against each sample
+    group rather than every projection angle. Reference fields are merged once
+    and reused. Coordinates are native detector pixels (the reduction applies
+    the dose ROI in native coordinates, offset by any crop).
+    """
+
+    def __init__(self, config: ReductionConfig, cancel_event=None):
+        config = replace(config, dose_normalization=False, normalized_filter=None,
+                         denoise_method="none", denoise_params=None,
+                         calculate_attenuation=False, use_multiprocessing=False)
+        config.validate()
+        self.config = config
+        self.groups = list(config.sample_groups().items())
+        if not config.normalize:
+            raise ValueError("Dose correction needs normalized transmission: add white fields.")
+        _preflight_reduction_memory(config, cancel_event, preview=True)
+
+        def load(files, stage):
+            stack = _load_stack(files, cancel_event, None, stage, crop=config.crop)
+            return _prepare_stack(stack, config, ncore=config.process_count)
+
+        white = load(config.white_files, "white")
+        dark = load(config.dark_files, "dark") if config.dark_files else np.zeros_like(white)
+        self._refs = (white, dark, *_reference_denominator(white, dark))
+
+    @property
+    def count(self):
+        return len(self.groups)
+
+    def transmission(self, index, cancel_event=None):
+        name, files = self.groups[index]
+        white, dark, denominator, valid = self._refs
+        combined = _prepare_stack(
+            _load_stack(files, cancel_event, None, "samples", crop=self.config.crop), self.config,
+            ncore=self.config.process_count)
+        product = _sample_product(name, files, combined, white, dark, denominator, valid,
+                                  self.config, lambda *_a, **_k: None, cancel_event=cancel_event)
+        return {"image": np.asarray(product.transmission, np.float32), "index": int(index),
+                "count": self.count, "name": name}
+
+
+def _radiography_memory_budget(config):
+    """Return an allocation-aware budget, retaining 20% for the GUI/runtime."""
+    from neutron_imaging_tools.resources import detect_local_limits
+
+    try:
+        limits = detect_local_limits()
+    except RuntimeError:
+        limits = {"memory_bytes": 4 * 1024 ** 3, "allocation_constrained": False}
+    available = limits["memory_bytes"]
+    if config.max_memory_mb is not None:
+        available = min(available, int(config.max_memory_mb * 1024 ** 2))
+    elif not limits.get("allocation_constrained", False):
+        available = min(available, 4 * 1024 ** 3)
+    return int(available * .8)
+
+
+def _source_image_layouts(paths, cancel_event=None):
+    """Inspect dimensions and non-mappable TIFF decoding costs without reading pixels."""
+    shapes = {}
+    decode_peaks = {}
+    expected = None
+    for path in dict.fromkeys(paths):
+        _check_cancelled(cancel_event)
+        with tifffile.TiffFile(path) as tif:
+            series = tif.series[0]
+            shape, axes = tuple(series.shape), series.axes
+            pixels = int(np.prod(shape, dtype=object))
+            itemsize = series.dtype.itemsize
+            # The reader maps contiguous series in native dtype. Its fallback
+            # decodes the entire series before cropping.
+            decode_bytes = 2 * pixels * itemsize if series.dataoffset is None else 0
+            while len(shape) > 2 and shape[0] == 1 and axes[0] not in "YXS":
+                shape, axes = shape[1:], axes[1:]
+            if tif.pages[0].photometric == tifffile.PHOTOMETRIC.RGB and len(shape) == 3 and "S" in axes:
+                sample_axis = axes.index("S")
+                shape = shape[:sample_axis] + shape[sample_axis + 1:]
+                # Channel selection and the median partition materialize full
+                # detector arrays before the spatial crop.
+                decode_bytes += int(np.prod(shape, dtype=object)) * (6 * itemsize + 8)
+        if len(shape) != 2 or min(shape) < 1:
+            raise ValueError(f"Expected a nonempty 2D TIFF image, got {shape} from {path}.")
+        if expected is None:
+            expected = shape
+        elif shape != expected:
+            raise ValueError(f"Image shape mismatch: {shape} versus {expected} for {path}.")
+        shapes[path] = shape
+        decode_peaks[path] = decode_bytes
+    return shapes, decode_peaks, expected
+
+
+# Bound automatic reruns by full detector work, even for highly compressed TIFFs.
+SMALL_INPUT_BYTES = 64 * 1024**2
+SMALL_INPUT_FILES = 128
+
+
+def _preflight_reduction_memory(config, cancel_event=None, *, preview=False,
+                                retained_extra_bytes=0, interactive=False):
+    """Bound in-memory stacks/products from TIFF headers before decoding pixels."""
+    groups = config.sample_groups()
+    file_groups = [files for files in (config.white_files, config.dark_files, *groups.values()) if files]
+    shapes, decode_peaks, expected = _source_image_layouts(
+        (path for files in file_groups for path in files), cancel_event,
+    )
+    if config.crop is not None:
+        y0, y1, x0, x1 = config.crop
+        for path, shape in shapes.items():
+            if y1 > shape[0] or x1 > shape[1]:
+                raise ValueError(f"Detector crop {config.crop} exceeds native image shape {shape} for {path}.")
+        effective_shape = (y1 - y0, x1 - x0)
+    else:
+        effective_shape = expected
+    if config.dose_normalization:
+        for name in groups:
+            selected = (config.dose_rois or {}).get(name, config.dose_roi)
+            _dose_roi_slice(selected, effective_shape, config.crop)
+    image_bytes = int(effective_shape[0]) * int(effective_shape[1]) * np.dtype(np.float32).itemsize
+    retained = image_bytes * (
+        2 * int(config.normalize) + len(groups) * (1 + int(config.normalize) + int(config.calculate_attenuation) + int(config.denoise_method != "none"))
+    )
+    if preview:
+        # White, dark, denominator, validity mask, and current/next transmission.
+        retained = image_bytes * 6
+    retained += retained_extra_bytes
+    # Bound the input stack plus robust merge temporaries and image-sized filter arrays.
+    stack_factor = 4 if _raw_filter_enabled(config) else 3
+    task_peaks = sorted((max(
+        image_bytes * (stack_factor * len(files) + 20),
+        image_bytes * (len(files) + 2) + max(decode_peaks[path] for path in files),
+    ) for files in file_groups), reverse=True)
+    normalization_peak = 8 * image_bytes if config.normalize else 0  # float64 clipping/log temporaries
+    serial_peak = retained + max(task_peaks[0], normalization_peak)
+    budget = _radiography_memory_budget(config)
+    if serial_peak > budget:
+        raise MemoryError(
+            f"Radiography needs an estimated {serial_peak / 1024**3:.2f} GiB, "
+            f"exceeding its {budget / 1024**3:.2f} GiB working budget after a 20% reserve. "
+            "Process smaller batches or use the tomography workflow for projection series. "
+            "Images have not been decoded; no binning was applied."
+        )
+    file_count = sum(map(len, file_groups))
+    small = (file_count <= SMALL_INPUT_FILES
+             and file_count * expected[0] * expected[1] * 4 <= SMALL_INPUT_BYTES)
+    workers = 1
+    if config.use_multiprocessing and not (interactive and small):
+        from neutron_imaging_tools.resources import resolve_local_resources
+
+        limit = resolve_local_resources({"cpus": config.process_count, "memory_gb": 1},
+                                        process_cap=True)
+        workers = min(limit["cpus"], len(task_peaks))
+        if os.name == "nt":
+            workers = min(workers, 61)  # ProcessPoolExecutor's Windows limit.
+    peak = serial_peak
+    while workers > 1:
+        # Spawned scientific runtimes and IPC copies are additional to image
+        # workspaces; completed products remain retained by the parent.
+        peak = retained + max(normalization_peak,
+            sum(task_peaks[:workers]) + workers * (512 * 1024**2 + 2 * image_bytes))
+        if peak <= budget:
+            break
+        workers -= 1
+    if workers == 1:
+        peak = serial_peak
+    sample_workers = 1
+    if workers > 1 and len(groups) > 1 and config.normalize and not config.denoise_method.startswith("bm3d"):
+        # Include normalization repair coordinates and denoising scratch.
+        # Native BM3D owns its own Rayon pool or CUDA workspace.
+        sample_workspace = 40 * image_bytes
+        sample_workers = max(1, min(workers, len(groups), (budget - retained) // sample_workspace))
+        if sample_workers > 1:
+            peak = max(peak, retained + sample_workers * sample_workspace)
+    return {"estimated_peak_memory_bytes": int(peak), "memory_budget_bytes": int(budget),
+            "small_input": bool(small),
+            "actual_process_count": int(workers),
+            "sample_workers": int(sample_workers),
+            "requested_process_count": int(config.process_count if config.use_multiprocessing else 1),
+            "memory_estimate_policy": "TIFF headers; retained products + stack, decode, workspace and IPC peaks; 20% reserve"}
+
+
+def _reduction_step_count(config, groups):
+    merge_steps = 1 + int(_raw_filter_enabled(config))
+    reference_groups = int(bool(config.white_files)) + int(bool(config.dark_files))
+    sample_steps = merge_steps
+    if config.normalize:
+        sample_steps += (1 + int(config.calculate_attenuation)
+                         + int(_filter_enabled(config.normalized_filter))
+                         + int(config.denoise_method != "none"))
+    return (len(config.white_files) + len(config.dark_files) + len(config.sample_files)
+            + reference_groups * merge_steps + len(groups) * sample_steps)
+
+
+def _reference_denominator(white, dark):
+    if white is None:
+        return None, None
+    if white.shape != dark.shape:
+        raise ValueError(f"White and dark shapes differ: {white.shape} and {dark.shape}.")
+    denominator = white - dark
+    valid = np.isfinite(denominator) & (denominator > 0)
+    if not np.any(valid):
+        raise ValueError("White minus dark contains no usable pixels.")
+    return denominator, valid
 
 
 def _run_reduction_serial(
@@ -160,19 +498,8 @@ def _run_reduction_serial(
     progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> ReductionResult:
-    groups = group_repeated_files(
-        config.sample_files,
-        combine_scans=config.combine_matching_scans,
-    )
-    reference_steps = 2 * (1 + int(config.gamma_filter))
-    per_group_steps = 2 + int(config.gamma_filter) + int(config.calculate_attenuation)
-    total = (
-        len(config.white_files)
-        + len(config.dark_files)
-        + len(config.sample_files)
-        + reference_steps
-        + len(groups) * per_group_steps
-    )
+    groups = config.sample_groups()
+    total = _reduction_step_count(config, groups)
     completed = 0
 
     def update(stage: str, message: str, increment: int = 0) -> None:
@@ -182,64 +509,31 @@ def _run_reduction_serial(
         if progress is not None:
             progress(stage, completed, total, message)
 
-    update("white", "Loading white-field images")
-    white_stack = _load_stack(config.white_files, cancel_event, update, "white")
-    white = _prepare_stack(white_stack, config, update, "white", "white field")
+    white = dark = None
+    if config.normalize:
+        white_stack = _load_stack(config.white_files, cancel_event, update, "white", crop=config.crop)
+        white = _prepare_stack(white_stack, config, update, "white", "white field", ncore=1)
+        del white_stack
 
-    update("dark", "Loading dark-field images")
-    dark_stack = _load_stack(config.dark_files, cancel_event, update, "dark")
-    dark = _prepare_stack(dark_stack, config, update, "dark", "dark field")
+        if config.dark_files:
+            dark_stack = _load_stack(config.dark_files, cancel_event, update, "dark", crop=config.crop)
+            dark = _prepare_stack(dark_stack, config, update, "dark", "dark field", ncore=1)
+            del dark_stack
+        else:
+            dark = np.zeros_like(white)
+            update("dark", "Dark correction omitted; normalizing sample / white")
 
-    if white.shape != dark.shape:
-        raise ValueError(f"White and dark shapes differ: {white.shape} and {dark.shape}.")
-    denominator = white - dark
-    valid_denominator = np.isfinite(denominator) & (np.abs(denominator) > np.finfo(np.float32).eps)
-    if not np.any(valid_denominator):
-        raise ValueError("White minus dark contains no usable pixels.")
+    denominator, valid_denominator = _reference_denominator(white, dark)
 
     products: "OrderedDict[str, ImageProducts]" = OrderedDict()
     for group_name, files in groups.items():
         update("samples", f"Loading {group_name}")
-        stack = _load_stack(files, cancel_event, update, "samples")
-        combined = _prepare_stack(stack, config, update, "samples", group_name)
-        if combined.shape != white.shape:
-            raise ValueError(
-                f"Sample group '{group_name}' has shape {combined.shape}; expected {white.shape}."
-            )
-        sample_minus_dark = combined - dark
-        dose_scale = None
-        if config.dose_normalization:
-            selected_roi = config.dose_roi
-            if config.dose_rois:
-                selected_roi = config.dose_rois.get(group_name, selected_roi)
-            roi = _roi_slice(selected_roi, combined.shape)
-            statistic = np.mean if config.dose_statistic == "mean" else np.median
-            sample_dose = float(statistic(sample_minus_dark[roi]))
-            white_dose = float(statistic(denominator[roi]))
-            if not np.isfinite(sample_dose) or not np.isfinite(white_dose) or white_dose == 0:
-                raise ValueError(f"Dose ROI is invalid for sample group '{group_name}'.")
-            dose_scale = sample_dose / white_dose
-            if not np.isfinite(dose_scale) or dose_scale <= 0:
-                raise ValueError(f"Dose scale is not positive for sample group '{group_name}'.")
-            sample_minus_dark = sample_minus_dark / dose_scale
-
-        update("normalize", f"Normalizing {group_name}")
-        transmission = np.full(combined.shape, np.nan, dtype=np.float32)
-        np.divide(sample_minus_dark, denominator, out=transmission, where=valid_denominator)
-        update("normalize", f"Transmission ready for {group_name}", 1)
-        attenuation = None
-        if config.calculate_attenuation:
-            update("attenuation", f"Calculating attenuation for {group_name}")
-            attenuation = -np.log(np.clip(transmission, config.attenuation_clip_min, None))
-            attenuation = np.asarray(attenuation, dtype=np.float32)
-            update("attenuation", f"Attenuation ready for {group_name}", 1)
-        products[group_name] = ImageProducts(
-            name=group_name,
-            files=files,
-            combined=np.asarray(combined, dtype=np.float32),
-            transmission=transmission,
-            attenuation=attenuation,
-            dose_scale=dose_scale,
+        stack = _load_stack(files, cancel_event, update, "samples", crop=config.crop)
+        combined = _prepare_stack(stack, config, update, "samples", group_name, ncore=1)
+        del stack
+        products[group_name] = _sample_product(
+            group_name, files, combined, white, dark, denominator,
+            valid_denominator, config, update, cancel_event=cancel_event, ncore=1,
         )
 
     update("done", f"Finished {len(products)} sample group(s)")
@@ -256,6 +550,9 @@ def _initialize_reduction_process(progress_queue, process_cancel_event) -> None:
     global _PROCESS_PROGRESS_QUEUE, _PROCESS_CANCEL_EVENT, _PROCESS_THREAD_LIMITER
     _PROCESS_PROGRESS_QUEUE = progress_queue
     _PROCESS_CANCEL_EVENT = process_cancel_event
+    from neutron_imaging_tools.resources import resource_environment
+
+    os.environ.update(resource_environment({"cpus": 1}))
     try:
         import cv2
 
@@ -279,30 +576,20 @@ def _process_update(stage: str, message: str, increment: int = 0) -> None:
 def _prepare_files_process(stage: str, label: str, files, config: ReductionConfig):
     """Load and prepare one independent image group inside a child process."""
     _process_update(stage, f"Loading {label}")
-    stack = _load_stack(files, _PROCESS_CANCEL_EVENT, _process_update, stage)
-    return _prepare_stack(stack, config, _process_update, stage, label)
+    stack = _load_stack(files, _PROCESS_CANCEL_EVENT, _process_update, stage, crop=config.crop)
+    return _prepare_stack(stack, config, _process_update, stage, label, ncore=1)
 
 
 def _run_reduction_parallel(
     config: ReductionConfig,
     *,
+    sample_workers: int,
     progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> ReductionResult:
     """Prepare independent image groups in a bounded process pool."""
-    groups = group_repeated_files(
-        config.sample_files,
-        combine_scans=config.combine_matching_scans,
-    )
-    reference_steps = 2 * (1 + int(config.gamma_filter))
-    per_group_steps = 2 + int(config.gamma_filter) + int(config.calculate_attenuation)
-    total = (
-        len(config.white_files)
-        + len(config.dark_files)
-        + len(config.sample_files)
-        + reference_steps
-        + len(groups) * per_group_steps
-    )
+    groups = config.sample_groups()
+    total = _reduction_step_count(config, groups)
     completed = 0
 
     def update(stage: str, message: str, increment: int = 0) -> None:
@@ -313,12 +600,11 @@ def _run_reduction_parallel(
             progress(stage, completed, total, message)
 
     tasks = [
-        ("white", "white field", config.white_files),
-        ("dark", "dark field", config.dark_files),
+        *([("white", "white field", config.white_files)] if config.normalize else []),
+        *([("dark", "dark field", config.dark_files)] if config.dark_files else []),
         *[("samples", name, files) for name, files in groups.items()],
     ]
-    available_cores = os.cpu_count() or 1
-    worker_count = max(1, min(int(config.process_count), available_cores, len(tasks)))
+    worker_count = config.process_count
     update("processes", f"Starting {worker_count} background process(es)")
 
     context = multiprocessing.get_context("spawn")
@@ -331,25 +617,37 @@ def _run_reduction_parallel(
         initializer=_initialize_reduction_process,
         initargs=(process_progress, process_cancel),
     )
-    future_tasks = {
-        executor.submit(_prepare_files_process, stage, label, files, config): (stage, label)
-        for stage, label, files in tasks
-    }
-    pending = set(future_tasks)
+    # Do not pickle the complete acquisition list once per group. Keep at
+    # most one submitted stack per process, including during cancellation.
+    settings = replace(config, sample_files=(), white_files=(), dark_files=(), dose_rois=None)
+    remaining = iter(tasks)
+    pending = {}
+
+    def submit_next():
+        task = next(remaining, None)
+        if task is not None:
+            stage, label, files = task
+            future = executor.submit(_prepare_files_process, stage, label, files, settings)
+            pending[future] = (stage, label)
+
     try:
+        for _ in range(worker_count):
+            submit_next()
         while pending:
             if cancel_event is not None and cancel_event.is_set():
                 process_cancel.set()
             _drain_process_progress(process_progress, update)
             _check_cancelled(cancel_event)
-            done, pending = concurrent.futures.wait(
+            done, _ = concurrent.futures.wait(
                 pending,
                 timeout=0.05,
                 return_when=concurrent.futures.FIRST_COMPLETED,
             )
             for future in done:
-                stage, label = future_tasks[future]
+                stage, label = pending.pop(future)
                 prepared[(stage, label)] = future.result()
+                _check_cancelled(cancel_event)
+                submit_next()
         _drain_process_progress(process_progress, update)
     except BaseException:
         process_cancel.set()
@@ -362,32 +660,47 @@ def _run_reduction_parallel(
         process_progress.close()
         process_progress.join_thread()
 
-    white = np.asarray(prepared[("white", "white field")], dtype=np.float32)
-    dark = np.asarray(prepared[("dark", "dark field")], dtype=np.float32)
-    if white.shape != dark.shape:
-        raise ValueError(f"White and dark shapes differ: {white.shape} and {dark.shape}.")
-    denominator = white - dark
-    valid_denominator = np.isfinite(denominator) & (
-        np.abs(denominator) > np.finfo(np.float32).eps
-    )
-    if not np.any(valid_denominator):
-        raise ValueError("White minus dark contains no usable pixels.")
+    white = prepared.get(("white", "white field"))
+    dark = prepared.get(("dark", "dark field"))
+    if white is not None and dark is None:
+        dark = np.zeros_like(white)
+        update("dark", "Dark correction omitted; normalizing sample / white")
+    denominator, valid_denominator = _reference_denominator(white, dark)
 
-    products: "OrderedDict[str, ImageProducts]" = OrderedDict()
-    for group_name, files in groups.items():
+    from neutron_imaging_tools.workflow_runner import _ordered_parallel
+
+    progress_lock = threading.Lock()
+
+    def report(*args):
+        with progress_lock:
+            update(*args)
+
+    def finish(group_name):
         combined = np.asarray(prepared[("samples", group_name)], dtype=np.float32)
-        products[group_name] = _normalize_product(
+        return _sample_product(
             group_name,
-            files,
+            groups[group_name],
             combined,
             white,
             dark,
             denominator,
             valid_denominator,
             config,
-            update,
+            report,
+            cancel_event=cancel_event, ncore=1 if sample_workers > 1 else config.process_count,
         )
 
+    if sample_workers > 1:
+        update("processes", f"Finishing samples with {sample_workers} workers")
+    from contextlib import nullcontext
+    from threadpoolctl import threadpool_limits
+
+    # Concurrent normalization and denoising already share the CPU budget.
+    with threadpool_limits(limits=1) if sample_workers > 1 else nullcontext():
+        products = OrderedDict(
+            (product.name, product)
+            for product in _ordered_parallel(finish, groups, sample_workers, cancel_event)
+        )
     update("done", f"Finished {len(products)} sample group(s)")
     return ReductionResult(white=white, dark=dark, products=products, config=config)
 
@@ -407,7 +720,7 @@ def _drain_process_progress(progress_queue, update, *, check_cancel=True) -> Non
                 pass
 
 
-def _normalize_product(
+def _sample_product(
     group_name,
     files,
     combined,
@@ -417,7 +730,46 @@ def _normalize_product(
     valid_denominator,
     config,
     update,
+    *, cancel_event=None, ncore=None,
 ):
+    if not config.normalize:
+        return ImageProducts(name=group_name, files=files, combined=combined,
+                             transmission=None, attenuation=None)
+    transmission, dose_scale, normalization_diagnostics = _normalize_sample(
+        group_name, combined, white, dark, denominator, valid_denominator, config, update,
+    )
+    if _filter_enabled(config.normalized_filter):
+        update("normalized_filter", f"Filtering transmission for {group_name}")
+        transmission = _apply_filter(transmission, config.normalized_filter, ncore=ncore)
+        update("normalized_filter", f"Filtered transmission for {group_name}", 1)
+    denoised_transmission = None
+    denoising_diagnostics = None
+    attenuation_input = transmission
+    if config.denoise_method != "none":
+        update("denoise", f"Denoising transmission for {group_name} with {config.denoise_method}")
+        denoised_transmission, denoising_diagnostics = _denoise_transmission(transmission, config, cancel_event)
+        attenuation_input = denoised_transmission
+        update("denoise", f"Denoised transmission for {group_name}", 1)
+    attenuation = None
+    if config.calculate_attenuation:
+        update("attenuation", f"Calculating attenuation for {group_name}")
+        attenuation = _calculate_attenuation(attenuation_input, config.attenuation_clip_min)
+        update("attenuation", f"Attenuation ready for {group_name}", 1)
+    return ImageProducts(
+        name=group_name,
+        files=files,
+        combined=np.asarray(combined, dtype=np.float32),
+        transmission=transmission,
+        attenuation=attenuation,
+        dose_scale=dose_scale,
+        normalization_diagnostics=normalization_diagnostics,
+        denoised_transmission=denoised_transmission,
+        denoising_diagnostics=denoising_diagnostics,
+    )
+
+
+def _normalize_sample(group_name, combined, white, dark, denominator, valid_denominator, config, update):
+    """Apply sample/white calibration, including dose scaling before invalid-pixel handling."""
     if combined.shape != white.shape:
         raise ValueError(
             f"Sample group '{group_name}' has shape {combined.shape}; expected {white.shape}."
@@ -428,88 +780,369 @@ def _normalize_product(
         selected_roi = config.dose_roi
         if config.dose_rois:
             selected_roi = config.dose_rois.get(group_name, selected_roi)
-        roi = _roi_slice(selected_roi, combined.shape)
+        roi = _dose_roi_slice(selected_roi, combined.shape, config.crop)
         statistic = np.mean if config.dose_statistic == "mean" else np.median
-        sample_dose = float(statistic(sample_minus_dark[roi]))
-        white_dose = float(statistic(denominator[roi]))
-        if not np.isfinite(sample_dose) or not np.isfinite(white_dose) or white_dose == 0:
+        # Estimate dose from the same usable detector pixels in both fields.
+        paired_valid = valid_denominator[roi] & np.isfinite(sample_minus_dark[roi])
+        if not np.any(paired_valid):
             raise ValueError(f"Dose ROI is invalid for sample group '{group_name}'.")
+        dose_valid_count = int(np.count_nonzero(paired_valid))
+        sample_dose = float(statistic(sample_minus_dark[roi][paired_valid]))
+        white_dose = float(statistic(denominator[roi][paired_valid]))
         dose_scale = sample_dose / white_dose
         if not np.isfinite(dose_scale) or dose_scale <= 0:
             raise ValueError(f"Dose scale is not positive for sample group '{group_name}'.")
         sample_minus_dark = sample_minus_dark / dose_scale
 
     update("normalize", f"Normalizing {group_name}")
-    transmission = np.full(combined.shape, np.nan, dtype=np.float32)
-    np.divide(sample_minus_dark, denominator, out=transmission, where=valid_denominator)
+    from neutron_imaging_tools.normalization import normalize_for_processing
+
+    transmission, normalization_diagnostics = normalize_for_processing(
+        sample_minus_dark, denominator, return_diagnostics=True,
+    )
+    if config.dose_normalization:
+        origin_y, origin_x = (config.crop[0], config.crop[2]) if config.crop else (0, 0)
+        normalization_diagnostics["dose_roi_valid_pixel_count"] = dose_valid_count
+        normalization_diagnostics["dose_roi_pixel_count"] = int((roi[0].stop - roi[0].start) * (roi[1].stop - roi[1].start))
+        normalization_diagnostics["dose_roi_used_native"] = [
+            roi[1].start + origin_x, roi[0].start + origin_y,
+            roi[1].stop - roi[1].start, roi[0].stop - roi[0].start,
+        ]
     update("normalize", f"Transmission ready for {group_name}", 1)
-    attenuation = None
-    if config.calculate_attenuation:
-        update("attenuation", f"Calculating attenuation for {group_name}")
-        attenuation = -np.log(np.clip(transmission, config.attenuation_clip_min, None))
-        attenuation = np.asarray(attenuation, dtype=np.float32)
-        update("attenuation", f"Attenuation ready for {group_name}", 1)
-    return ImageProducts(
-        name=group_name,
-        files=files,
-        combined=np.asarray(combined, dtype=np.float32),
-        transmission=transmission,
-        attenuation=attenuation,
-        dose_scale=dose_scale,
+    return transmission, dose_scale, normalization_diagnostics
+
+
+def _denoise_transmission(transmission, config, cancel_event):
+    from neutron_imaging_tools.denoising import denoise_image
+
+    return denoise_image(
+        transmission, config.denoise_method, config.denoise_params,
+        return_diagnostics=True, memory_budget_mb=config.max_memory_mb, cancel_event=cancel_event,
     )
 
 
-def _load_stack(files, cancel_event, update, stage):
-    images = []
-    shape = None
-    for file_path in files:
+def _calculate_attenuation(transmission, minimum):
+    attenuation = -np.log(np.clip(transmission.astype(np.float64), minimum, None))
+    return np.asarray(attenuation, dtype=np.float32)
+
+
+def _load_stack(files, cancel_event, update, stage, crop=None):
+    stack = None
+    for index, file_path in enumerate(files):
         _check_cancelled(cancel_event)
-        image = load_image(file_path)
-        if shape is None:
-            shape = image.shape
-        elif image.shape != shape:
-            raise ValueError(f"Image shape mismatch: {image.shape} versus {shape} for {file_path}.")
-        images.append(image)
+        image = load_image(file_path, **({"crop": crop} if crop is not None else {}))
+        if len(files) == 1:
+            if update is not None:
+                update(stage, f"Loaded {Path(file_path).name}", 1)
+            return image[None, ...]
+        if stack is None:
+            stack = np.empty((len(files), *image.shape), dtype=image.dtype)
+        elif image.shape != stack.shape[1:]:
+            raise ValueError(f"Image shape mismatch: {image.shape} versus {stack.shape[1:]} for {file_path}.")
+        stack[index] = image
         if update is not None:
             update(stage, f"Loaded {Path(file_path).name}", 1)
-    return np.stack(images, axis=0)
+    if stack is None:
+        raise ValueError("Cannot load an empty exposure group.")
+    return stack
 
 
-def _prepare_stack(stack, config, update=None, stage="processing", label="image group"):
+def _prepare_stack(stack, config, update=None, stage="processing", label="image group", *, ncore=None):
+    merged = _merge_stack(stack, config, update, stage, label)
+    return _filter_merged(merged, config, update, stage, label, ncore=ncore)
+
+
+def _merge_stack(stack, config, update, stage, label):
     from neutron_imaging_tools.merging import combine_images
 
     if update is not None:
         update(stage, f"Merging {label} with {config.merge_method}")
-    merged = combine_images(stack, method=config.merge_method, axis=0)
+    merged = combine_images(stack, method=config.merge_method, axis=0,
+                            **(config.reference_params or {}))
     merged = np.asarray(merged, dtype=np.float32)
     if update is not None:
         update(stage, f"Merged {label}", 1)
-    if config.gamma_filter:
+    return merged
+
+
+def _filter_merged(merged, config, update, stage, label, *, ncore=None):
+    if _filter_enabled(config.raw_filter):
+        if update is not None:
+            update(stage, f"Filtering merged raw image for {label}")
+        merged = _apply_filter(merged, config.raw_filter, ncore=ncore)
+        if update is not None:
+            update(stage, f"Filtered merged raw image for {label}", 1)
+    if config.raw_filter is None and config.gamma_filter:
         from neutron_imaging_tools.filtering import remove_gammas
 
         if update is not None:
             update(stage, f"Gamma filtering {label}")
+        invalid = ~np.isfinite(merged)
         merged = remove_gammas(
             merged,
             size=config.gamma_size,
             axis=0,
+            ncore=ncore,
             symmetric=True,
             preserve_dtype=False,
         )
+        merged[invalid] = np.nan
         if update is not None:
             update(stage, f"Gamma filtered {label}", 1)
     return np.asarray(merged, dtype=np.float32)
 
 
+def _filter_enabled(options):
+    return options is not None and bool(options.get("enabled", False))
+
+
+def _raw_filter_enabled(config):
+    return config.gamma_filter if config.raw_filter is None else _filter_enabled(config.raw_filter)
+
+
+def _validate_filter_options(options):
+    if options is None:
+        return
+    if not isinstance(options, dict):
+        raise ValueError("Filter settings must be a dictionary.")
+    allowed = {"enabled", "method", "backend", "size", "dif", "threshold", "threshold_mode", "symmetric"}
+    if set(options) - allowed:
+        raise ValueError(f"Unsupported filter settings: {sorted(set(options) - allowed)}")
+    if options.get("method", "median") != "median":
+        raise ValueError("Only selective median outlier filtering is supported.")
+    if not _filter_enabled(options):
+        return
+    size = options.get("size", 5)
+    if not isinstance(size, (int, np.integer)) or size < 3 or size % 2 == 0:
+        raise ValueError("Filter size must be an odd integer >= 3.")
+    backend = options.get("backend", "auto")
+    if backend not in {"auto", "scipy", "opencv", "tomopy"}:
+        raise ValueError("Unsupported filter backend.")
+    if backend == "opencv" and size not in (3, 5):
+        raise ValueError("OpenCV filtering requires size 3 or 5.")
+    dif = options.get("dif", "auto")
+    if dif != "auto" and (not isinstance(dif, (int, float)) or not np.isfinite(dif) or dif <= 0):
+        raise ValueError("Filter difference must be auto or a positive finite value.")
+    threshold = options.get("threshold", 8.0)
+    if not np.isfinite(threshold) or threshold <= 0:
+        raise ValueError("Filter sigma must be positive and finite.")
+    if options.get("threshold_mode", "shared") not in {"shared", "per_image"}:
+        raise ValueError("Filter threshold mode must be shared or per_image.")
+
+
+def _apply_filter(image, options, *, ncore=None):
+    from neutron_imaging_tools.filtering import remove_outliers
+
+    invalid = ~np.isfinite(image)
+    filtered = remove_outliers(
+        image, size=options.get("size", 5), backend=options.get("backend", "auto"),
+        dif=options.get("dif", "auto"), sigma_multiplier=options.get("threshold", 8.0),
+        threshold_mode=options.get("threshold_mode", "shared"),
+        ncore=ncore,
+        symmetric=options.get("symmetric", True), preserve_dtype=False,
+    )
+    filtered[invalid] = np.nan
+    return np.asarray(filtered, dtype=np.float32)
+
+
+def _validate_crop(crop):
+    if len(crop) != 4 or any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) for v in crop):
+        raise ValueError("Detector crop must contain four integer pixel coordinates.")
+    y0, y1, x0, x1 = crop
+    if y0 < 0 or x0 < 0 or y1 <= y0 or x1 <= x0:
+        raise ValueError("Detector crop must have nonnegative origins and positive dimensions.")
+
+
+def _dose_roi_slice(roi, shape, crop=None):
+    if crop is not None and roi is not None:
+        x, y, width, height = roi
+        roi = (x - crop[2], y - crop[0], width, height)
+    return _roi_slice(roi, shape)
+
+
 def _roi_slice(roi, shape):
     if roi is None:
         raise ValueError("ROI is required.")
+    _validate_roi(roi)
     x, y, width, height = (int(value) for value in roi)
     x0, y0 = max(0, x), max(0, y)
     x1, y1 = min(shape[1], x + width), min(shape[0], y + height)
     if x1 <= x0 or y1 <= y0:
         raise ValueError("Dose ROI does not overlap the image.")
     return np.s_[y0:y1, x0:x1]
+
+
+def _validate_roi(roi):
+    if len(roi) != 4 or any(not isinstance(v, (int, np.integer)) for v in roi):
+        raise ValueError("Dose ROI must contain four integer pixel coordinates.")
+    if roi[2] <= 0 or roi[3] <= 0:
+        raise ValueError("Dose ROI must have positive width and height.")
+
+
+def save_reduction_checkpoint(
+    result: ReductionResult, path: str | Path, *, cancel_event: threading.Event | None = None,
+) -> str:
+    """Commit an immutable, lossless Zarr v3 reduction with frozen provenance."""
+    from neutron_imaging_tools.workflow import StageStore
+    from .exporting import build_export_manifest
+
+    if result.config is None:
+        raise ValueError("A reduction configuration is required for checkpointing.")
+    _check_cancelled(cancel_event)
+    destination = Path(path).expanduser().resolve()
+    manifest = build_export_manifest(result)
+    arrays = {}
+    if result.white is not None:
+        arrays["white"] = np.asarray(result.white)
+    if result.dark_correction_applied:
+        arrays["dark"] = np.asarray(result.dark)
+    products = []
+    for index, (name, product) in enumerate(result.products.items()):
+        prefix = f"product_{index}"
+        arrays[f"{prefix}_combined"] = np.asarray(product.combined)
+        if product.transmission is not None:
+            arrays[f"{prefix}_transmission"] = np.asarray(product.transmission)
+        if product.attenuation is not None:
+            arrays[f"{prefix}_attenuation"] = np.asarray(product.attenuation)
+        if product.denoised_transmission is not None:
+            arrays[f"{prefix}_denoised_transmission"] = np.asarray(product.denoised_transmission)
+        products.append({"name": name, "files": list(product.files), "prefix": prefix,
+                         "dose_scale": product.dose_scale,
+                         "normalization_diagnostics": product.normalization_diagnostics,
+                         "denoising_diagnostics": product.denoising_diagnostics,
+                         "has_denoised_transmission": product.denoised_transmission is not None,
+                         "has_attenuation": product.attenuation is not None})
+    metadata = {
+        "schema": "neutron-imaging-gui/reduction-v2", "config": asdict(result.config),
+        "products": products, "source_manifest": manifest,
+        "processing_elapsed_seconds": result.processing_elapsed_seconds,
+        "processing_started_utc": result.processing_started_utc,
+        "processing_finished_utc": result.processing_finished_utc,
+    }
+    try:
+        StageStore(destination.parent).write_stage(destination.name, arrays, metadata,
+                                                  cancel_event=cancel_event)
+    except InterruptedError as exc:
+        raise ProcessingCancelled("Checkpoint save cancelled.") from exc
+    result.source_manifest = manifest
+    return str(destination)
+
+
+def save_latest_reduction(
+    result: ReductionResult, root: str | Path, *, cancel_event: threading.Event | None = None,
+) -> str:
+    """Replace the latest result after its lossless checkpoint is complete."""
+    root = Path(root).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".pending-", dir=root) as staging:
+        pending = Path(save_reduction_checkpoint(result, Path(staging) / "latest",
+                                                  cancel_event=cancel_event))
+        with _latest_reduction_lock(root) as (latest, previous):
+            _check_cancelled(cancel_event)
+            if latest.exists():
+                latest.rename(previous)
+            try:
+                pending.rename(latest)
+            except OSError:
+                if previous.exists():
+                    previous.rename(latest)
+                raise
+            if previous.exists():
+                shutil.rmtree(previous)
+    return str(latest)
+
+
+@contextmanager
+def _latest_reduction_lock(root):
+    """Serialize reopening and replacement, and recover an interrupted swap."""
+    with (root / ".latest.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        latest, previous = root / "latest", root / ".previous"
+        if previous.exists():
+            if latest.exists():
+                shutil.rmtree(previous)
+            else:
+                previous.rename(latest)
+        yield latest, previous
+
+
+def load_reduction_checkpoint(path: str | Path) -> ReductionResult:
+    """Verify and restore an exact reduction independently of raw acquisitions."""
+    source = Path(path).expanduser().resolve()
+    if source.name == "latest" and (source.parent / ".latest.lock").is_file():
+        with _latest_reduction_lock(source.parent):
+            return _load_reduction_stage(source)
+    return _load_reduction_stage(source)
+
+
+def reduction_config_from_dict(values):
+    config = dict(values)
+    for key in ("white_files", "dark_files", "sample_files", "crop", "dose_roi"):
+        if config.get(key) is not None:
+            config[key] = tuple(config[key])
+    if config.get("dose_rois") is not None:
+        config["dose_rois"] = {key: tuple(value) for key, value in config["dose_rois"].items()}
+    return ReductionConfig(**config)
+
+
+def replay_reduction(record, *, memory_mb=None, progress=None, cancel_event=None):
+    """Verify small raw inputs before recomputing under the current machine's limits."""
+    from neutron_imaging_tools.resources import resource_context
+
+    config = reduction_config_from_dict(record["config"])
+    config = replace(config, use_multiprocessing=False, process_count=1, max_memory_mb=memory_mb)
+    if not isinstance(record.get("sources"), dict):
+        raise ValueError("Missing radiography source identity.")
+    with resource_context({"cpus": 1}):
+        return run_reduction(config, interactive=True, expected_sources=record["sources"],
+                             progress=progress, cancel_event=cancel_event)
+
+
+def _load_reduction_stage(source):
+    from neutron_imaging_tools.workflow import StageStore
+
+    store = StageStore(source.parent)
+    metadata = store.manifest(source.name)["metadata"]
+    if metadata.get("schema") not in {"neutron-imaging-gui/reduction-v1", "neutron-imaging-gui/reduction-v2"}:
+        raise ValueError("Not a radiography reduction checkpoint.")
+    group = store.open_stage(source.name, verify_data=True)
+    config = reduction_config_from_dict(metadata["config"])
+    products = OrderedDict()
+    for product in metadata["products"]:
+        prefix, name = product["prefix"], product["name"]
+        products[name] = ImageProducts(
+            name=name, files=tuple(product["files"]),
+            combined=np.asarray(group[f"{prefix}_combined"][:]),
+            transmission=(np.asarray(group[f"{prefix}_transmission"][:])
+                          if config.normalize else None),
+            attenuation=(np.asarray(group[f"{prefix}_attenuation"][:])
+                         if product["has_attenuation"] else None),
+            dose_scale=product["dose_scale"],
+            normalization_diagnostics=product.get("normalization_diagnostics"),
+            denoised_transmission=(np.asarray(group[f"{prefix}_denoised_transmission"][:])
+                                   if product.get("has_denoised_transmission", False) else None),
+            denoising_diagnostics=product.get("denoising_diagnostics"),
+        )
+    white = dark = None
+    if config.normalize:
+        white = np.asarray(group["white"][:])
+        dark = np.asarray(group["dark"][:]) if config.dark_files else np.zeros_like(white)
+    return ReductionResult(
+        white=white, dark=dark,
+        products=products, config=config,
+        processing_elapsed_seconds=metadata.get("processing_elapsed_seconds"),
+        processing_started_utc=metadata.get("processing_started_utc"),
+        processing_finished_utc=metadata.get("processing_finished_utc"),
+        source_manifest=metadata["source_manifest"],
+    )
 
 
 def _check_cancelled(cancel_event) -> None:

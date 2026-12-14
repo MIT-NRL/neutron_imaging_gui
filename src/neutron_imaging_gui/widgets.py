@@ -208,6 +208,8 @@ class ImagePreview(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.view = pg.ImageView(view=pg.PlotItem())
+        from .view_navigation import install_view_all
+        install_view_all(self.view.ui.graphicsView, self.fit_image)
         self.view.getView().setAspectLocked(True)
         self.view.setToolTip("Double-click the image to fit and center it in the viewer.")
         if hasattr(self.view, "ui"):
@@ -377,6 +379,8 @@ class ImagePreview(QtWidgets.QWidget):
         colormap_block.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
 
         self.histogram_plot = pg.PlotWidget()
+        from .view_navigation import install_view_all
+        install_view_all(self.histogram_plot)
         self.histogram_plot.setMinimumWidth(160)
         self.histogram_plot.setMaximumWidth(280)
         self.histogram_plot.setMinimumHeight(72)
@@ -659,6 +663,8 @@ class ImagePreview(QtWidgets.QWidget):
         popup.installEventFilter(self)
         popup_layout = QtWidgets.QVBoxLayout(popup)
         self._profile_plot = pg.PlotWidget()
+        from .view_navigation import install_view_all
+        install_view_all(self._profile_plot)
         self._profile_plot.showGrid(x=True, y=True, alpha=0.2)
         self._profile_curve = self._profile_plot.plot(pen=pg.mkPen("#0077b6", width=2))
         popup_layout.addWidget(self._profile_plot, 1)

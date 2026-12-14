@@ -121,6 +121,28 @@ class TomographyCoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Inconsistent TIFF shape"):
             inspect_dataset(inputs)
 
+    def test_preview_and_file_workers_preserve_fractional_crop_bins(self):
+        from neutron_imaging_gui.tomography import _load_group
+        from neutron_imaging_tools import io
+
+        projections, _, _ = self._dataset()
+        image = np.arange(80, dtype=np.uint16).reshape(8, 10)
+        for path in projections:
+            tifffile.imwrite(path, image, description=json.dumps({"RotationAngle": 0}), metadata=None)
+        manifest = inspect_dataset(TomographyInput(mode="patterns", data_dir=str(self.root)))
+        crop = [1, 2, 8, 10]
+        expected = image[1:7, 2:10].reshape(3, 2, 4, 2).mean(axis=(1, 3))
+        with mock.patch.object(io, "bin_2d_array_fast", wraps=io.bin_2d_array_fast) as fast:
+            preview = load_preview_stack(manifest, crop=crop, binning=(2, 2), max_images=1)
+            loaded, chosen = _load_group(projections, crop=crop, binning=(2, 2), workers=2)
+        np.testing.assert_allclose(preview[0], expected)
+        np.testing.assert_allclose(loaded, np.broadcast_to(expected, loaded.shape))
+        self.assertEqual(chosen, projections)
+        self.assertEqual(loaded.dtype, np.float32)
+        self.assertTrue(fast.called)
+        self.assertTrue(all(call.kwargs["ncore"] == 1 for call in fast.call_args_list))
+        self.assertEqual(manifest.shape, (8, 10))
+
     def test_missing_metadata_requires_manual_fallback(self):
         projections, whites, darks = self._dataset()
         no_angle = self._write("no_angle.tif")
@@ -257,6 +279,18 @@ class TomographyCoreTests(unittest.TestCase):
         self.assertEqual(kwargs["iterative_method"], "RWLS")
         self.assertEqual(kwargs["num_iter"], 7)
         self.assertTrue(kwargs["resume"])
+        for omitted, expected_shape, expected_crop in (
+            ("y_range", [40, 80, 30], (slice(None), slice(4, 34))),
+            ("x_range", [40, 40, 60], (slice(5, 45), slice(None))),
+        ):
+            with self.subTest(omitted=omitted), mock.patch(
+                "neutron_imaging_tools.reconstruction.reconstruct_leap_volume"
+            ) as reconstruct:
+                single_axis = {**settings, omitted: None}
+                report = reconstruction_preflight(prepared, Geometry(), single_axis)
+                run_full_reconstruction(prepared, Geometry(), single_axis)
+                self.assertEqual(report["output_shape"], expected_shape)
+                self.assertEqual(reconstruct.call_args.kwargs["xy_crop"], expected_crop)
 
 
 if __name__ == "__main__":

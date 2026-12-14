@@ -8,3 +8,8 @@ build/
 dist/
 .DS_Store
 
+
+# Local scientific runs, checkpoints, and optional generated artifacts.
+/runs/
+/artifacts/
+/stripe_test/

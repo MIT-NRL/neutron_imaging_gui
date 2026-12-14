@@ -1,0 +1,88 @@
+[
+  {
+    "name": "Uncorrected",
+    "method": "none",
+    "params": {},
+    "sinogram_rmse": 0.007842188091968174,
+    "fbp_rmse": 0.0007247587404882539,
+    "unaffected_rmse": 0.0,
+    "affected_rmse": 0.050482528143753126
+  },
+  {
+    "name": "Vo combined",
+    "method": "vo",
+    "params": {
+      "ncore": 1
+    },
+    "sinogram_rmse": 0.080944622380285,
+    "fbp_rmse": 0.0022402272277594307,
+    "unaffected_rmse": 0.08180526081211074,
+    "affected_rmse": 0.02979615207831247
+  },
+  {
+    "name": "Vo tuned\u00b9",
+    "method": "vo",
+    "params": {
+      "ncore": 1,
+      "la_size": 21,
+      "sm_size": 7
+    },
+    "sinogram_rmse": 0.015034497869647927,
+    "fbp_rmse": 0.0008141031405677546,
+    "unaffected_rmse": 0.01515844557508819,
+    "affected_rmse": 0.008642913816752525
+  },
+  {
+    "name": "Sorting",
+    "method": "sorting",
+    "params": {},
+    "sinogram_rmse": 0.006696088441512551,
+    "fbp_rmse": 0.00041513197237672597,
+    "unaffected_rmse": 0.0066455579728589296,
+    "affected_rmse": 0.008491162493253043
+  },
+  {
+    "name": "Fourier-wavelet",
+    "method": "fourier_wavelet",
+    "params": {},
+    "sinogram_rmse": 0.0072765123699502,
+    "fbp_rmse": 0.0004310728244618618,
+    "unaffected_rmse": 0.006260588650971529,
+    "affected_rmse": 0.024679737715141783
+  },
+  {
+    "name": "BM3D streak",
+    "method": "bm3d",
+    "params": {
+      "mode": "streak",
+      "sigma_random": 0.08,
+      "multiscale": false
+    },
+    "sinogram_rmse": 0.006848617742872421,
+    "fbp_rmse": 0.000465654955976639,
+    "unaffected_rmse": 0.006814394240019528,
+    "affected_rmse": 0.008112497410038163
+  },
+  {
+    "name": "BM3D multiscale",
+    "method": "bm3d",
+    "params": {
+      "mode": "streak",
+      "sigma_random": 0.08,
+      "multiscale": true
+    },
+    "sinogram_rmse": 0.010406091130502776,
+    "fbp_rmse": 0.0004740006861597858,
+    "unaffected_rmse": 0.010433502092398487,
+    "affected_rmse": 0.009229664981499684
+  },
+  {
+    "name": "Fourier-SVD",
+    "method": "fourier_svd",
+    "params": {},
+    "sinogram_rmse": 0.007842188091968174,
+    "fbp_rmse": 0.0007247587404882539,
+    "unaffected_rmse": 0.0,
+    "affected_rmse": 0.050482528143753126
+  }
+]

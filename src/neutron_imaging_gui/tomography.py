@@ -297,19 +297,21 @@ def scale_native_roi(roi, binning=(1, 1)):
 
 
 def _bin_image(image, binning):
-    ybin, xbin = (max(1, int(value)) for value in binning)
-    height = image.shape[0] // ybin * ybin
-    width = image.shape[1] // xbin * xbin
-    trimmed = np.asarray(image[:height, :width], dtype=np.float32)
-    if (ybin, xbin) == (1, 1):
-        return trimmed
-    return trimmed.reshape(height // ybin, ybin, width // xbin, xbin).mean(axis=(1, 3))
+    from neutron_imaging_tools.utils import bin_2d_array_fast
+
+    factors = tuple(max(1, int(value)) for value in binning)
+    return np.asarray(bin_2d_array_fast(image, factors, ncore=1), dtype=np.float32)
 
 
 def load_preview_stack(manifest, *, crop=None, binning=(1, 1), max_images=6):
+    from neutron_imaging_tools.io import read_tiff_image
+
     slices = native_crop_to_slices(crop, manifest.shape)
     selected = manifest.files["projections"][: max(1, int(max_images))]
-    return np.stack([_bin_image(tifffile.imread(path)[slices], binning) for path in selected]).astype(np.float32)
+    return np.stack([
+        read_tiff_image(path, crop_region=slices, binning=binning, dtype=np.float32, ncore=1)
+        for path in selected
+    ])
 
 
 def _load_group(paths, *, crop, binning, skip=1, maximum=None, dtype="float32", workers=1, progress=None, cancel_event=None, stage="load"):
@@ -317,9 +319,13 @@ def _load_group(paths, *, crop, binning, skip=1, maximum=None, dtype="float32", 
     if maximum is not None:
         chosen = chosen[: max(1, int(maximum))]
     def load_one(path):
-        image = np.asarray(tifffile.imread(path))
-        image = image[native_crop_to_slices(crop, image.shape)]
-        return _bin_image(image, binning).astype(dtype, copy=False)
+        from neutron_imaging_tools.io import read_tiff_image
+
+        with tifffile.TiffFile(path) as tif:
+            shape = tif.series[0].shape[-2:]
+        slices = native_crop_to_slices(crop, shape)
+        # File workers already provide parallelism; bound per-file decode/binning.
+        return read_tiff_image(path, crop_region=slices, binning=binning, dtype=dtype, ncore=1)
 
     arrays = [None] * len(chosen)
     worker_count = max(1, min(int(workers), len(chosen)))
@@ -497,6 +503,8 @@ def run_tomopy_trial(prepared, *, method="gridrec", slice_index=None, center=Non
     except ImportError as exc:
         raise ImportError("TomoPy is required for the CPU reconstruction fallback.") from exc
     _patch_tomopy_numpy2()
+    from neutron_imaging_tools.reconstruction import tomopy_center_parameter
+
     projections = np.asarray(prepared.data.projections, dtype=np.float32)
     row = projections.shape[1] // 2 if slice_index is None else int(slice_index)
     if not 0 <= row < projections.shape[1]:
@@ -507,7 +515,8 @@ def run_tomopy_trial(prepared, *, method="gridrec", slice_index=None, center=Non
     if method not in {"gridrec", "fbp"}:
         kwargs["num_iter"] = int(num_iter)
     started = time.perf_counter()
-    reconstruction = tomopy.recon(slab, theta, center=center, algorithm=method, ncore=ncore, **kwargs)
+    native_center = tomopy_center_parameter(center, slab.shape[2], method)
+    reconstruction = tomopy.recon(slab, theta, center=native_center, algorithm=method, ncore=ncore, **kwargs)
     image = np.squeeze(np.asarray(reconstruction, dtype=np.float32))
     elapsed = time.perf_counter() - started
     finite = image[np.isfinite(image)]
@@ -518,7 +527,8 @@ def run_tomopy_trial(prepared, *, method="gridrec", slice_index=None, center=Non
     }
     return ReconstructionTrial(
         name=name or f"TomoPy {method} · row {row}", backend="tomopy", method=method,
-        image=image, parameters={"slice_index": row, "center": center, "num_iter": int(num_iter)},
+        image=image, parameters={"slice_index": row, "center": center, "tomopy_center": native_center,
+                                 "num_iter": int(num_iter)},
         elapsed_seconds=elapsed, metrics=metrics,
     )
 
@@ -689,8 +699,11 @@ def run_full_reconstruction(prepared, geometry, settings, *, manifest_metadata=N
     y_range = settings.get("y_range")
     x_range = settings.get("x_range")
     xy_crop = None
-    if y_range is not None and x_range is not None:
-        xy_crop = (slice(*y_range), slice(*x_range))
+    if y_range is not None or x_range is not None:
+        xy_crop = (
+            slice(None) if y_range is None else slice(*y_range),
+            slice(None) if x_range is None else slice(*x_range),
+        )
     return recon.reconstruct_leap_volume(
         geometry.model,
         prepared.data.projections,

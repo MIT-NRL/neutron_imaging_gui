@@ -20,7 +20,7 @@ from neutron_imaging_gui.theme import (
     settings as theme_settings,
 )
 from neutron_imaging_gui.export_dialogs import BatchExportDialog, CurrentImageExportDialog
-from neutron_imaging_gui.processing import ReductionConfig
+from neutron_imaging_gui.processing import ReductionConfig, run_reduction
 from neutron_imaging_gui.workers import ReductionQueue
 from neutron_imaging_gui.widgets import integrated_profile
 
@@ -47,6 +47,33 @@ class GuiSmokeTests(unittest.TestCase):
         window.multiprocessing_check.setChecked(False)
         self.assertFalse(window.process_count_spin.isEnabled())
         window.close()
+
+    def test_classic_radiography_runs_without_dark_and_keeps_mad_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            white = root / "white.tif"
+            sample = root / "sample_0000.tif"
+            tifffile.imwrite(white, np.full((8, 9), 100.0, dtype=np.float32))
+            tifffile.imwrite(sample, np.full((8, 9), 50.0, dtype=np.float32))
+            window = MainWindow()
+            try:
+                window.white_card.add_paths([white])
+                window.sample_card.add_paths([sample])
+                window.multiprocessing_check.setChecked(False)
+                self.assertTrue(window.run_button.isEnabled())
+                self.assertEqual(window.merge_combo.currentData(), "mad_adaptive")
+                config = window._build_config()
+                self.assertEqual(config.dark_files, ())
+                window._result = run_reduction(config)
+                window._populate_results()
+                self.assertIn("Dark correction: omitted", window.summary.toPlainText())
+                self.assertNotIn(
+                    ("reference", "dark"),
+                    [window.result_combo.itemData(i) for i in range(window.result_combo.count())],
+                )
+            finally:
+                window.close()
+        self.app.processEvents()
 
     def test_theme_menu_switches_persists_and_recolors_plots(self):
         app_settings = theme_settings()

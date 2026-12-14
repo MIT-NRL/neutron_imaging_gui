@@ -4,21 +4,20 @@ from __future__ import annotations
 
 from pathlib import Path
 import logging
-import os
 
-import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
 
-from .processing import ReductionConfig, ReductionResult, group_repeated_files, load_image
+from .processing import (RADIOGRAPHY_OUTPUTS, ReductionConfig, ReductionResult,
+                         group_repeated_files, load_image, normalize_radiographs)
 from .export_dialogs import BatchExportDialog, CurrentImageExportDialog
 from .exporting import (
     build_export_manifest,
     crop_image,
     export_reduction_batch,
     image_export_metadata,
+    protect_input_files,
     safe_name,
     write_json,
-    write_png,
     write_tiff,
 )
 from .widgets import FileSelectionCard, ImagePreview, StepList
@@ -94,7 +93,9 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.process_count_label = QtWidgets.QLabel("Cores")
         self.process_count_spin = QtWidgets.QSpinBox()
-        self.process_count_spin.setRange(1, max(1, os.cpu_count() or 1))
+        from neutron_imaging_tools.resources import recommended_resources
+
+        self.process_count_spin.setRange(1, recommended_resources()["cpus"])
         self.process_count_spin.setValue(min(4, self.process_count_spin.maximum()))
         self.process_count_spin.setToolTip(
             "Maximum background processes. Native worker threads are limited "
@@ -231,13 +232,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_input_page(self):
         layout = self._page(
             "Select inputs",
-            "Choose repeated white, dark, and sample exposures. Double-click any file to preview it.",
+            "Select sample exposures. Add white fields for transmission and dark fields for detector offset correction.",
         )
         self.white_card = FileSelectionCard(
             "White field", "Open-beam images used to describe the incident beam and detector response."
         )
         self.dark_card = FileSelectionCard(
-            "Dark field", "Beam-off images used to remove detector offset and dark current."
+            "Dark field (optional)",
+            "Beam-off images used to remove detector offset and dark current. Omit to normalize sample / white.",
         )
         self.sample_card = FileSelectionCard(
             "Sample data", "Repeated exposures are grouped by the final numeric filename suffix."
@@ -256,6 +258,11 @@ class MainWindow(QtWidgets.QMainWindow):
         form = QtWidgets.QFormLayout(group)
         form.setRowWrapPolicy(QtWidgets.QFormLayout.WrapLongRows)
         form.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
+        self.radio_output_combo = QtWidgets.QComboBox()
+        self.radio_output_combo.addItems(RADIOGRAPHY_OUTPUTS)
+        self.merge_all_check = QtWidgets.QCheckBox("Merge all selected sample exposures together")
+        form.addRow("Output", self.radio_output_combo)
+        form.addRow(self.merge_all_check)
         self.merge_combo = QtWidgets.QComboBox()
         self.merge_combo.addItem("MAD adaptive (recommended)", "mad_adaptive")
         self.merge_combo.addItem("MAD average", "mad")
@@ -296,7 +303,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_normalization_page(self):
         layout = self._page(
             "Normalize",
-            "Transmission is calculated as (sample − dark) / (white − dark). An optional open-beam ROI can correct beam-dose drift first.",
+            "Transmission is (sample − dark) / (white − dark), or sample / white when dark fields are omitted. An optional open-beam ROI can correct beam-dose drift first.",
         )
         dose_group = QtWidgets.QGroupBox("Dose normalization")
         dose_form = QtWidgets.QFormLayout(dose_group)
@@ -380,6 +387,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 lambda path, source=card: self._preview_file(path, source.paths)
             )
         self.sample_card.filesChanged.connect(self._refresh_sample_groups)
+        self.radio_output_combo.currentIndexChanged.connect(self._update_run_state)
+        self.merge_all_check.toggled.connect(self._refresh_sample_groups)
+        self.merge_all_check.toggled.connect(self.combine_scans_check.setDisabled)
         self.combine_scans_check.toggled.connect(self._refresh_sample_groups)
         self.multiprocessing_check.toggled.connect(self._multiprocessing_toggled)
         self.roi_mode_combo.currentIndexChanged.connect(self._roi_mode_changed)
@@ -417,7 +427,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_run_state()
 
     def _build_config(self) -> ReductionConfig:
+        normalize = normalize_radiographs(self.radio_output_combo.currentText(), self.white_card.paths)
         return ReductionConfig(
+            normalize=normalize,
+            merge_all_samples=self.merge_all_check.isChecked(),
             white_files=self.white_card.paths,
             dark_files=self.dark_card.paths,
             sample_files=self.sample_card.paths,
@@ -425,8 +438,8 @@ class MainWindow(QtWidgets.QMainWindow):
             merge_method=str(self.merge_combo.currentData()),
             gamma_filter=self.gamma_check.isChecked(),
             gamma_size=self.gamma_size_spin.value(),
-            dose_normalization=self.dose_check.isChecked(),
-            dose_roi=self._shared_roi,
+            dose_normalization=normalize and self.dose_check.isChecked(),
+            dose_roi=self._shared_roi if self.roi_mode_combo.currentData() == "shared" else None,
             dose_rois=(
                 dict(self._group_rois)
                 if self.roi_mode_combo.currentData() == "per_group"
@@ -444,7 +457,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.process_count_spin.setEnabled(enabled)
 
     def _update_run_state(self):
-        ready = bool(self.white_card.paths and self.dark_card.paths and self.sample_card.paths)
+        normalize = normalize_radiographs(self.radio_output_combo.currentText(), self.white_card.paths)
+        ready = bool(self.sample_card.paths) and (bool(self.white_card.paths) or not normalize)
+        self.dose_check.parentWidget().setEnabled(normalize)
+        self.attenuation_check.parentWidget().setEnabled(normalize)
         self.run_button.setEnabled(
             ready and self._current_job_id is None and not self._tomography_busy
         )
@@ -517,6 +533,7 @@ class MainWindow(QtWidgets.QMainWindow):
         groups = group_repeated_files(
             self.sample_card.paths,
             combine_scans=self.combine_scans_check.isChecked(),
+            merge_all=self.merge_all_check.isChecked(),
         )
         scan_word = "combined result" if self.combine_scans_check.isChecked() else "result"
         exposures = sum(len(files) for files in groups.values())
@@ -649,11 +666,14 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.result_combo.blockSignals(True)
         self.result_combo.clear()
-        self.result_combo.addItem("Reference · White", ("reference", "white"))
-        self.result_combo.addItem("Reference · Dark", ("reference", "dark"))
+        if result.white is not None:
+            self.result_combo.addItem("Reference · White", ("reference", "white"))
+        if result.dark_correction_applied:
+            self.result_combo.addItem("Reference · Dark", ("reference", "dark"))
         for name, product in result.products.items():
             self.result_combo.addItem(f"{name} · Combined", (name, "combined"))
-            self.result_combo.addItem(f"{name} · Transmission", (name, "transmission"))
+            if product.transmission is not None:
+                self.result_combo.addItem(f"{name} · Transmission", (name, "transmission"))
             if product.attenuation is not None:
                 self.result_combo.addItem(f"{name} · Attenuation", (name, "attenuation"))
         self.result_combo.blockSignals(False)
@@ -663,6 +683,8 @@ class MainWindow(QtWidgets.QMainWindow):
         lines = [
             f"White fields: {len(result.config.white_files)}",
             f"Dark fields: {len(result.config.dark_files)}",
+            f"Output: {'normalized transmission' if result.config.normalize else 'merged detector counts'}",
+            f"Dark correction: {'applied' if result.dark_correction_applied else 'omitted'}",
             f"Sample groups: {len(result.products)}",
             f"Combine matching scans: {'on' if result.config.combine_matching_scans else 'off'}",
             f"Merge method: {result.config.merge_method}",
@@ -688,7 +710,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not key:
             return None, ""
         name, kind = key
-        if name == "reference":
+        if name == "reference" and kind in {"white", "dark"}:
             return getattr(self._result, kind), f"reference_{kind}"
         return getattr(self._result.products[name], kind), f"{name}_{kind}"
 
@@ -717,9 +739,16 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         dialog.directorySelected.connect(self._remember_directory)
         if dialog.exec_() != QtWidgets.QDialog.Accepted:
+            dialog.deleteLater()
             return
         options = dialog.options()
         try:
+            targets = [options.path]
+            if options.companion_json:
+                targets.append(options.path.with_suffix(".json"))
+            config = self._result.config
+            protect_input_files(targets, (config.sample_files, config.white_files, config.dark_files,
+                                         self.sample_card.paths, self.white_card.paths, self.dark_card.paths))
             exported = crop_image(array, options.crop_bounds)
             manifest = build_export_manifest(self._result)
             metadata = image_export_metadata(
@@ -735,21 +764,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     metadata if options.embed_tiff_metadata else None,
                 )
             else:
-                levels = (
-                    self.preview.levels()
-                    if options.use_viewer_levels
-                    else options.manual_levels
-                )
-                write_png(
-                    options.path,
-                    exported,
-                    cmap=options.cmap,
-                    levels=levels,
-                    styled=options.format == "png_styled",
-                    colorbar=options.colorbar,
-                    title=options.title,
-                    dpi=options.dpi,
-                )
+                dialog.write_figure(options.path)
             if options.companion_json:
                 payload = dict(manifest)
                 payload["export"] = metadata
@@ -757,6 +772,8 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:
             QtWidgets.QMessageBox.critical(self, "Export failed", str(exc))
             return
+        finally:
+            dialog.deleteLater()
         self._remember_directory(options.path.parent)
         self.status_label.setText(f"Saved {options.path}")
 
@@ -765,6 +782,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         dialog = BatchExportDialog(
             initial_directory=self._last_directory,
+            result=self._result,
             parent=self,
         )
         dialog.directorySelected.connect(self._remember_directory)

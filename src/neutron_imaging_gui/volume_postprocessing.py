@@ -1,0 +1,651 @@
+"""Preview and stream axial postprocessing into a derived reconstruction checkpoint."""
+
+from __future__ import annotations
+
+import hashlib
+from concurrent.futures import CancelledError
+from contextlib import nullcontext
+from numbers import Integral
+from threading import Event
+
+import numpy as np
+from qtpy import QtCore, QtWidgets
+from scipy import ndimage
+
+from neutron_imaging_tools.denoising import denoise_image, denoising_capabilities, validate_denoising
+from neutron_imaging_tools.workflow import canonical_json, volume_checkpoint_spec, volume_read_array
+from neutron_imaging_tools.workflow_runner import _cancel, _run_lock
+
+from .comparison_display import ComparisonDisplay
+from .view_navigation import LinkedImageViews
+from .workspace_widgets import ImageCanvas
+
+
+POSTPROCESS_STAGE_PREFIX = "volume-postprocessed-"
+POSTPROCESS_METHODS = {
+    "gaussian": "Gaussian",
+    "median": "Median",
+    "bm3d_cpu": "BM3D · CPU",
+    "tv": "Total variation",
+    "ring": "Radial ring correction",
+}
+_DENOISING_PARAMETERS = {"bm3d_cpu": ("sigma", "strength"), "tv": ("weight",)}
+
+
+def postprocessing_capabilities():
+    """Report available filter dependencies without initializing numerical backends."""
+    dependencies = denoising_capabilities()
+    return {
+        method: {
+            "available": dependencies[method]["available"],
+            "reason": dependencies[method]["reason"],
+        } if method in _DENOISING_PARAMETERS else {"available": True, "reason": None}
+        for method in POSTPROCESS_METHODS
+    }
+
+
+def postprocessing_worker(method):
+    """Reuse one isolated native BM3D worker for the slices in the current job."""
+    if method != "bm3d_cpu":
+        return nullcontext()
+    from neutron_imaging_tools._bm3d_worker import worker_scope
+    from neutron_imaging_tools.resources import detect_local_limits
+
+    limits = detect_local_limits()
+    return worker_scope(limits.get("physical_cpus", limits["cpus"]))
+
+
+def _normalize_settings(settings):
+    method = settings.get("method")
+    parameters = settings.get("parameters", {})
+    if method in _DENOISING_PARAMETERS:
+        keys = _DENOISING_PARAMETERS[method]
+        unknown = set(parameters) - set(keys)
+        if unknown:
+            raise ValueError(f"Unsupported {POSTPROCESS_METHODS[method]} settings: {', '.join(sorted(unknown))}.")
+        if method == "tv" and parameters.get("weight") == "auto":
+            parameters = {**parameters, "weight": None}
+        normalized = validate_denoising(method, parameters)
+        if method == "bm3d_cpu" and normalized["sigma"] == 0:
+            raise ValueError("Manual BM3D sigma must be positive in reconstructed intensity units.")
+        return method, {key: normalized[key] for key in keys}
+    if method == "gaussian":
+        sigma = float(parameters["sigma"])
+        if not np.isfinite(sigma) or not 0 < sigma <= 20:
+            raise ValueError("Gaussian sigma must be between 0 and 20 pixels.")
+        return method, {"sigma": sigma}
+    if method not in ("median", "ring"):
+        raise ValueError("Choose a volume postprocessing method.")
+    width = parameters["width"]
+    maximum = 31 if method == "median" else 101
+    if not isinstance(width, Integral) or not 3 <= width <= maximum or width % 2 == 0:
+        raise ValueError(f"Filter width must be an odd number from 3 to {maximum} pixels.")
+    normalized = {"width": int(width)}
+    if method == "ring":
+        center_y, center_x = (float(parameters[key]) for key in ("center_y", "center_x"))
+        strength = float(parameters["strength"])
+        if not np.isfinite([center_y, center_x, strength]).all() or not 0 < strength <= 1:
+            raise ValueError("Ring strength must be greater than 0 and at most 1, with a finite center.")
+        normalized.update(center_y=center_y, center_x=center_x, strength=strength)
+    return method, normalized
+
+
+def _initial_center(handle):
+    """Find the source axis in local coordinates, including legacy volume crops."""
+    stage = handle.reconstruction_stage
+    manifest = handle.store.manifest(stage)
+    while stage.startswith(("volume-crop-", POSTPROCESS_STAGE_PREFIX)):
+        key = "volume_crop" if stage.startswith("volume-crop-") else "volume_postprocessing"
+        stage = manifest["metadata"][key]["source_stage"]
+        manifest = handle.store.manifest(stage)
+    metadata = manifest["metadata"]
+    spacing = handle.volume_spacing_mm[1:]
+    world_origin = metadata.get("world_origin_mm")
+    if world_origin is not None:
+        center = [-position / pitch for position, pitch in zip(world_origin[1:], spacing)]
+    else:
+        center = [(extent - 1) / 2 for extent in manifest["arrays"]["volume"]["shape"][1:]]
+    source_indices = metadata.get("index_origin", (0, 0, 0))[1:]
+    return tuple(
+        axis - (current - source)
+        for axis, current, source in zip(center, handle.volume_index_origin[1:], source_indices)
+    )
+
+
+class _RadialRingCorrection:
+    """Estimate a high-pass radial median profile inside complete annuli."""
+
+    def __init__(self, shape, spacing, *, width, center_y, center_x, strength):
+        height, columns = shape
+        scale_y, scale_x = np.asarray(spacing, dtype=np.float64) / min(spacing)
+        radius = min(
+            scale_y * center_y, scale_y * (height - 1 - center_y),
+            scale_x * center_x, scale_x * (columns - 1 - center_x),
+        )
+        if radius < 3:
+            raise ValueError("Ring correction needs a center with at least three pixels of full radial coverage.")
+        self.radii = np.arange(int(radius) + 1, dtype=np.float32)
+        angle = np.linspace(0, 2 * np.pi, 720, endpoint=False, dtype=np.float32)[:, None]
+        self.samples = np.asarray([
+            center_y + np.sin(angle) * (self.radii / scale_y),
+            center_x + np.cos(angle) * (self.radii / scale_x),
+        ], dtype=np.float32)
+        self.y = ((np.arange(height, dtype=np.float32) - center_y) * scale_y)[:, None]
+        self.x = ((np.arange(columns, dtype=np.float32) - center_x) * scale_x)[None, :]
+        self.width = width
+        self.strength = strength
+
+    def __call__(self, image):
+        polar = ndimage.map_coordinates(image, self.samples, order=1, mode="nearest", prefilter=False)
+        valid = np.isfinite(polar)
+        supported = np.count_nonzero(valid, axis=0) >= len(polar) * 0.75
+        if np.count_nonzero(supported) < 3:
+            return image.copy()
+        profile = np.nanmedian(np.where(valid[:, supported], polar[:, supported], np.nan), axis=0)
+        filled = np.interp(self.radii, self.radii[supported], profile)
+        background = ndimage.median_filter(filled, size=self.width, mode="nearest")
+        correction = (filled - background) * self.strength
+        correction[~supported] = 0
+        correction[[0, -1]] = 0
+        result = image.copy()
+        for first in range(0, image.shape[0], 256):
+            rows = slice(first, first + 256)
+            offsets = np.interp(np.hypot(self.y[rows], self.x), self.radii, correction, right=0)
+            result[rows] -= offsets
+        return result
+
+
+def _plane_filter(shape, spacing, method, parameters, *, cancel_event=None):
+    if method == "ring":
+        return _RadialRingCorrection(shape, spacing, **parameters)
+    if method in _DENOISING_PARAMETERS:
+        status = postprocessing_capabilities()[method]
+        if not status["available"]:
+            raise ImportError(f"{POSTPROCESS_METHODS[method]} unavailable. {status['reason']}.")
+        if method == "bm3d_cpu" and min(shape) < 8:
+            raise ValueError("BM3D needs at least 8 × 8 voxels per axial slice.")
+        # TV with a manual weight does not need to estimate sigma.
+        if method == "tv" and parameters.get("weight") is not None:
+            parameters = {**parameters, "sigma": 0.0}
+
+        def denoise(image):
+            try:
+                filtered = denoise_image(image, method, parameters, cancel_event=cancel_event)
+            except InterruptedError:
+                _cancel(cancel_event)
+                raise
+            return filtered.astype(image.dtype, copy=False)
+
+        return denoise
+
+    def apply(image):
+        finite = np.isfinite(image)
+        if method == "gaussian":
+            sigma = parameters["sigma"]
+            if finite.all():
+                return ndimage.gaussian_filter(image, sigma)
+            weights = ndimage.gaussian_filter(finite.astype(image.dtype), sigma)
+            smooth = ndimage.gaussian_filter(np.where(finite, image, 0), sigma)
+            return np.divide(smooth, weights, out=image.copy(), where=finite & (weights > 0))
+        width = parameters["width"]
+        if finite.all():
+            return ndimage.median_filter(image, size=width)
+        surrounded = ndimage.minimum_filter(finite, size=width)
+        filtered = ndimage.median_filter(np.where(finite, image, 0), size=width)
+        return np.where(surrounded, filtered, image)
+
+    return apply
+
+
+def _processing_dtype(dtype):
+    dtype = np.dtype(dtype)
+    return dtype if dtype.kind == "f" and dtype.itemsize >= 4 else np.dtype(np.float32)
+
+
+def preview_volume_postprocessing(handle, index, settings, *, cancel_event=None):
+    """Return a sampled source and full filtered axial plane for display."""
+    volume = handle.volume
+    if volume is None:
+        raise ValueError("Open a reconstructed volume before applying postprocessing.")
+    if not isinstance(index, Integral) or not 0 <= index < volume.shape[0]:
+        raise ValueError("Choose an axial slice within the reconstructed volume.")
+    _cancel(cancel_event)
+    method, parameters = _normalize_settings(settings)
+    process = _plane_filter(
+        volume.shape[1:], handle.volume_spacing_mm[1:], method, parameters,
+        cancel_event=cancel_event,
+    )
+    before = np.asarray(volume[index, :, :], dtype=_processing_dtype(volume.dtype))
+    with postprocessing_worker(method):
+        after = process(before)
+    _cancel(cancel_event)
+    step = max(1, (max(before.shape) + 1199) // 1200)
+    return np.ascontiguousarray(before[::step, ::step]), after, step
+
+
+def save_volume_postprocessing(handle, settings, *, progress=None, cancel_event=None):
+    """Save a same-grid volume, applying the selected filter one axial slice at a time."""
+    if handle.volume is None:
+        raise ValueError("Open a reconstructed volume before applying postprocessing.")
+    method, parameters = _normalize_settings(settings)
+    source_stage = handle.reconstruction_stage
+    store = handle.store
+    spacing = handle.volume_spacing_mm
+    operation = {"version": 1, "source_stage": source_stage, "method": method, "parameters": parameters}
+    metadata = {
+        **handle.volume_metadata,
+        "volume_postprocessing": operation,
+        "voxel_spacing_mm": list(spacing),
+        "index_origin": list(handle.volume_index_origin),
+    }
+    if handle.volume_world_origin_mm is not None:
+        metadata["world_origin_mm"] = list(handle.volume_world_origin_mm)
+    with _run_lock(handle.run_dir):
+        _cancel(cancel_event)
+        source = store.manifest(source_stage)
+        name = POSTPROCESS_STAGE_PREFIX + hashlib.sha256(
+            canonical_json({"source": source["identity"], "operation": operation}).encode()
+        ).hexdigest()[:16]
+        if store.stage_path(name).exists():
+            store.open_stage(name, expected_metadata=metadata, parent=source_stage, verify_data=True)
+            if progress is not None:
+                progress(1, "Reopened saved postprocessing")
+            return name
+        volume = volume_read_array(store.open_stage(source_stage)["volume"])
+        shape = volume.shape
+        dtype = _processing_dtype(volume.dtype)
+        process = _plane_filter(shape[1:], spacing[1:], method, parameters, cancel_event=cancel_event)
+        spec = volume_checkpoint_spec(shape, dtype)
+        depth = spec["chunks"][0]
+        writer = store.create_stage(
+            name, {"volume": spec}, metadata, parent=source_stage, cancel_event=cancel_event, archive=True,
+        )
+        try:
+            with postprocessing_worker(method):
+                for start in range(0, shape[0], depth):
+                    _cancel(cancel_event)
+                    stop = min(start + depth, shape[0])
+                    block = np.asarray(volume[start:stop], dtype=dtype)
+                    for offset, plane in enumerate(block):
+                        _cancel(cancel_event)
+                        block[offset] = process(plane)
+                        if progress is not None:
+                            position = start + offset + 1
+                            progress(0.96 * position / shape[0], f"Postprocessing slice {position}/{shape[0]}")
+                    writer.write_block("volume", slice(start, stop), block)
+            if progress is not None:
+                progress(0.98, "Verifying derived volume checkpoint…")
+            writer.finalize()
+        except BaseException:
+            writer.abort()
+            raise
+    return name
+
+
+class _PreviewSignals(QtCore.QObject):
+    finished = QtCore.Signal(object, str)
+
+
+class _Preview(QtCore.QRunnable):
+    def __init__(self, handle, index, settings):
+        super().__init__()
+        self.handle = handle
+        self.index = index
+        self.settings = settings
+        self.signals = _PreviewSignals()
+        self.cancel = Event()
+
+    def run(self):
+        try:
+            result = preview_volume_postprocessing(
+                self.handle, self.index, self.settings, cancel_event=self.cancel,
+            )
+            self.signals.finished.emit(result, "")
+        except CancelledError:
+            self.signals.finished.emit(None, "Postprocessing cancelled.")
+        except (OSError, ValueError, KeyError, RuntimeError, MemoryError, ImportError) as exc:
+            self.signals.finished.emit(None, str(exc))
+
+
+class VolumeSliceComparison(QtWidgets.QWidget):
+    """Three linked views with shared intensity levels and a signed difference."""
+
+    def __init__(self, spacing, parent=None):
+        super().__init__(parent)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.display = ComparisonDisplay()
+        layout.addWidget(self.display)
+        self.linked_views = LinkedImageViews()
+        self._shape = None
+        self.canvases = [ImageCanvas(title) for title in ("Before", "After", "After − before")]
+        planes = QtWidgets.QHBoxLayout()
+        _, dy, dx = spacing
+        for canvas in self.canvases:
+            canvas.view_box.setAspectLocked(True, ratio=dx / dy)
+            self.linked_views.add(canvas)
+            planes.addWidget(canvas, 1)
+        layout.addLayout(planes, 1)
+
+    def clear(self):
+        self.display.clear()
+
+    def show_slices(self, before, after, stride, units):
+        if self._shape != before.shape:
+            self.linked_views.reset()
+            self._shape = before.shape
+        for canvas in self.canvases:
+            canvas.pixel_stride = (stride, stride)
+        with np.errstate(invalid="ignore"):
+            difference = after - before
+        with self.linked_views.updating_images():
+            self.display.set_images(
+                self.canvases, before, after, difference, titles=("Before", "After", "After − before"), units=units,
+            )
+
+
+class VolumeFilterPanel(QtWidgets.QWidget):
+    """Preview an axial filter and request a derived checkpoint."""
+
+    saveRequested = QtCore.Signal()
+    analyzeRequested = QtCore.Signal()
+
+    def __init__(self, handle, slice_index=0, parent=None, *, methods=None, auto_preview=False):
+        super().__init__(parent)
+        self.handle = handle
+        self._auto_preview = auto_preview
+        self._busy = False
+        shape = handle.volume.shape
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        form = QtWidgets.QGridLayout()
+        form.setColumnStretch(2, 1)
+        layout.addLayout(form)
+        self.method = QtWidgets.QComboBox()
+        self.method.setAccessibleName("Postprocessing method")
+        capabilities = postprocessing_capabilities()
+        for key, title in POSTPROCESS_METHODS.items():
+            if methods is not None and key not in methods:
+                continue
+            capability = capabilities.get(key, {})
+            available = capability.get("available", True)
+            self.method.addItem(title if available else f"{title} (unavailable)", key)
+            if not available:
+                item = self.method.model().item(self.method.count() - 1)
+                item.setEnabled(False)
+                item.setToolTip(capability.get("reason", ""))
+        if self.method.count() > 1:
+            method_label = QtWidgets.QLabel("Method")
+            method_label.setBuddy(self.method)
+            form.addWidget(method_label, 0, 0)
+            form.addWidget(self.method, 0, 1)
+        else:
+            self.method.hide()
+        self.sigma = self._decimal(1, 0.1, 20, 0.1)
+        self.auto_noise = QtWidgets.QCheckBox("Estimate per axial slice")
+        self.auto_noise.setChecked(True)
+        self.noise = self._decimal(0.01, 1e-7, 1e6, 0.001, decimals=7)
+        self.bm3d_strength = self._decimal(1, 0.05, 10, 0.05)
+        self.width = QtWidgets.QSpinBox()
+        self.width.setRange(3, 101)
+        self.width.setSingleStep(2)
+        self.width.setValue(5)
+        self.strength = self._decimal(0.5, 0.05, 1, 0.05)
+        cy, cx = _initial_center(handle) if self.method.findData("ring") >= 0 else (0.0, 0.0)
+        center_range = max(*shape, abs(cy), abs(cx))
+        self.center_y = self._decimal(cy, -center_range, center_range, 0.5)
+        self.center_x = self._decimal(cx, -center_range, center_range, 0.5)
+        self.fields = (
+            ("Sigma (pixels)", self.sigma, ("gaussian",)),
+            ("Noise or weight", self.auto_noise, ("bm3d_cpu", "tv")),
+            ("Manual value (reconstruction units)", self.noise, ("bm3d_cpu", "tv")),
+            ("BM3D strength", self.bm3d_strength, ("bm3d_cpu",)),
+            ("Odd width (pixels)", self.width, ("median", "ring")),
+            ("Strength", self.strength, ("ring",)),
+            ("Center row Y", self.center_y, ("ring",)),
+            ("Center column X", self.center_x, ("ring",)),
+        )
+        self._field_labels = {}
+        for row, (title, control, _) in enumerate(self.fields, start=1):
+            field_label = self._field_labels[control] = QtWidgets.QLabel(title)
+            field_label.setBuddy(control)
+            form.addWidget(field_label, row, 0)
+            form.addWidget(control, row, 1)
+            signal = control.toggled if control is self.auto_noise else control.valueChanged
+            signal.connect(self._method_changed if control is self.auto_noise else self._schedule_preview)
+        self.ring_note = QtWidgets.QLabel(
+            "The radial filter corrects thin rings where a complete circle fits inside this volume. "
+            "Inspect the difference around circular sample features."
+        )
+        self.ring_note.setWordWrap(True)
+        layout.addWidget(self.ring_note)
+        self.method.currentIndexChanged.connect(self._method_changed)
+
+        scrub = QtWidgets.QHBoxLayout()
+        self.z = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.z.setAccessibleName("Axial slice")
+        self.z.setRange(0, shape[0] - 1)
+        self.z.setValue(slice_index)
+        self.z.setTracking(False)
+        self.slice_label = QtWidgets.QLabel()
+        scrub.addWidget(self.slice_label)
+        scrub.addWidget(self.z, 1)
+        self.preview_button = QtWidgets.QPushButton("Preview slice")
+        self.preview_button.clicked.connect(self._request_preview)
+        scrub.addWidget(self.preview_button)
+        self.preview_button.setVisible(not auto_preview)
+        layout.addLayout(scrub)
+        self.comparison = VolumeSliceComparison(handle.volume_spacing_mm, self)
+        self.canvases = self.comparison.canvases
+        self.display = self.comparison.display
+        layout.addWidget(self.comparison, 1)
+        self.status = QtWidgets.QLabel()
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        actions = QtWidgets.QHBoxLayout()
+        self.save_button = QtWidgets.QPushButton("Save derived volume")
+        self.save_button.setProperty("primary", True)
+        self.save_button.clicked.connect(self.saveRequested)
+        actions.addWidget(self.save_button)
+        self.analyze_button = QtWidgets.QPushButton("Analyze preview")
+        self.preview_button.setToolTip("Compare the source, filtered slice and signed change.")
+        self.analyze_button.setToolTip("Measure or export the filtered preview.")
+        self.save_button.setToolTip("Filter every axial slice into a new volume.")
+        self.analyze_button.clicked.connect(self.analyzeRequested)
+        actions.addWidget(self.analyze_button)
+        actions.addStretch()
+        layout.addLayout(actions)
+        self._task = None
+        self._filtered_preview = None
+        self._pending = None
+        self._closed = False
+        self._generation = 0
+        self._timer = QtCore.QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._start_preview)
+        self.z.valueChanged.connect(self._schedule_preview)
+        self._method_changed()
+
+    @staticmethod
+    def _decimal(value, minimum, maximum, step, *, decimals=3):
+        control = QtWidgets.QDoubleSpinBox()
+        control.setDecimals(decimals)
+        control.setRange(minimum, maximum)
+        control.setSingleStep(step)
+        control.setValue(value)
+        return control
+
+    @property
+    def slice_index(self):
+        return self.z.value()
+
+    @property
+    def preview_image(self):
+        return self._filtered_preview
+
+    def settings(self):
+        method = self.method.currentData()
+        if method == "gaussian":
+            parameters = {"sigma": self.sigma.value()}
+        elif method == "median":
+            parameters = {"width": self.width.value()}
+        elif method == "bm3d_cpu":
+            parameters = {"sigma": None if self.auto_noise.isChecked() else self.noise.value(),
+                          "strength": self.bm3d_strength.value()}
+        elif method == "tv":
+            parameters = {"weight": None if self.auto_noise.isChecked() else self.noise.value()}
+        elif method == "ring":
+            parameters = {"width": self.width.value(), "strength": self.strength.value(),
+                          "center_y": self.center_y.value(), "center_x": self.center_x.value()}
+        else:
+            parameters = {}
+        return {"method": method, "parameters": parameters}
+
+    def _method_changed(self, *_):
+        method = self.method.currentData()
+        self.ring_note.setVisible(method == "ring")
+        if method in ("bm3d_cpu", "tv"):
+            name = "TV weight" if method == "tv" else "Noise sigma"
+            self._field_labels[self.auto_noise].setText(name)
+            self._field_labels[self.noise].setText(f"{name} (reconstruction units)")
+        self.width.setMaximum(31 if method == "median" else 101)
+        self.width.setToolTip(
+            "Width of the radial background window. Use an odd width larger than the rings."
+            if method == "ring" else "Size of the square median-filter window."
+        )
+        for _, control, modes in self.fields:
+            visible = method in modes and (control is not self.noise or not self.auto_noise.isChecked())
+            self._field_labels[control].setVisible(visible)
+            control.setVisible(visible)
+        self._schedule_preview()
+
+    def _schedule_preview(self, *_):
+        self._generation += 1
+        if self._task is not None:
+            self._task.cancel.set()
+        self._pending = None
+        self._timer.stop()
+        self._filtered_preview = None
+        self.comparison.clear()
+        source_z = self.handle.volume_index_origin[0] + self.slice_index
+        self.slice_label.setText(f"Axial Z {source_z:g}")
+        self.status.setText("Preview this axial slice to compare the filter.")
+        self._sync_actions()
+        if self._auto_preview:
+            self._request_preview()
+
+    def _request_preview(self):
+        if not self._method_available():
+            return
+        self._pending = (self._generation, self.slice_index, self.settings())
+        self.status.setText("Preparing preview…")
+        self._timer.start(120 if self._auto_preview else 0)
+        self._sync_actions()
+
+    def _method_available(self):
+        index = self.method.currentIndex()
+        return index >= 0 and self.method.model().item(index).isEnabled()
+
+    def set_busy(self, busy):
+        self._busy = busy
+        self._sync_actions()
+
+    def _sync_actions(self):
+        self.preview_button.setEnabled(
+            not self._busy and self._method_available() and self._pending is None and self._task is None
+        )
+        ready = not self._busy and self._filtered_preview is not None
+        self.save_button.setEnabled(ready)
+        self.analyze_button.setEnabled(ready)
+
+    def _start_preview(self):
+        if self._task is None and self._pending is not None:
+            self._active_generation, index, settings = self._pending
+            self._pending = None
+            self._task = _Preview(self.handle, index, settings)
+            self._task.signals.finished.connect(self._preview_finished)
+            QtCore.QThreadPool.globalInstance().start(self._task)
+
+    def _preview_finished(self, result, error):
+        self._task = None
+        if self._closed:
+            return
+        if self._active_generation == self._generation:
+            if result is None:
+                self.comparison.clear()
+                self.status.setText(error)
+            else:
+                before, after_full, step = result
+                self._filtered_preview = after_full
+                after = np.ascontiguousarray(after_full[::step, ::step])
+                units = {"inverse_mm": "mm⁻¹", "inverse_pixel": "pixel⁻¹"}.get(
+                    self.handle.volume_metadata.get("units"), ""
+                )
+                self.comparison.show_slices(before, after, step, units)
+                self.status.setText(
+                    "The derived volume uses this filter on each axial slice."
+                    + (f" Preview shows every {step} pixels." if step > 1 else "")
+                )
+        if not self._timer.isActive():
+            self._start_preview()
+        self._sync_actions()
+
+    def stop(self):
+        self._closed = True
+        self._timer.stop()
+        self._pending = None
+        if self._task is not None:
+            self._task.cancel.set()
+
+    def analysis_display(self):
+        return {"raw": True, "limits": self.canvases[1].image_item.getLevels(),
+                "colormap": self.display.cmap.currentText(), "gamma": self.display.gamma,
+                "percentiles": self.display.percentiles}
+
+
+class VolumePostprocessingDialog(QtWidgets.QDialog):
+    """Compatibility wrapper for the standalone filter preview."""
+
+    def __init__(self, handle, slice_index=0, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Post-process reconstructed volume")
+        self.resize(1080, 650)
+        layout = QtWidgets.QVBoxLayout(self)
+        self.panel = VolumeFilterPanel(handle, slice_index, self, auto_preview=True)
+        layout.addWidget(self.panel)
+        cancel = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Cancel)
+        cancel.rejected.connect(self.reject)
+        layout.addWidget(cancel)
+        self.panel.saveRequested.connect(self.accept)
+        self.panel.analyzeRequested.connect(self._analyze_preview)
+        for field in ("method", "save_button", "analyze_button", "status", "canvases"):
+            setattr(self, field, getattr(self.panel, field))
+
+    @property
+    def slice_index(self):
+        return self.panel.slice_index
+
+    def settings(self):
+        return self.panel.settings()
+
+    def accept(self):
+        if self.save_button.isEnabled():
+            super().accept()
+
+    def done(self, result):
+        self.panel.stop()
+        super().done(result)
+
+    def _analyze_preview(self):
+        from .volume_analysis import VolumeAnalysisDialog
+
+        if self.panel.preview_image is not None:
+            dialog = VolumeAnalysisDialog(
+                self.panel.handle, (self.slice_index, 0, 0), self, display=self.panel.analysis_display(),
+                preview=(self.panel.preview_image, self.settings()),
+            )
+            try:
+                dialog.exec_()
+            finally:
+                dialog.deleteLater()

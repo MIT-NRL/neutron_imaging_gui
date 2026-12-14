@@ -32,13 +32,18 @@ class ReductionRunnable(QtCore.QRunnable):
     @QtCore.Slot()
     def run(self):
         try:
-            result = run_reduction(
-                self.config,
-                cancel_event=self.cancel_event,
-                progress=lambda stage, current, total, message: self.signals.progress.emit(
-                    self.job_id, stage, current, total, message
-                ),
-            )
+            from neutron_imaging_tools.resources import resource_context, resolve_local_resources
+
+            cpus = self.config.process_count if self.config.use_multiprocessing else 1
+            resources = resolve_local_resources({"cpus": cpus, "memory_gb": 1}, process_cap=True)
+            with resource_context(resources):
+                result = run_reduction(
+                    self.config,
+                    cancel_event=self.cancel_event,
+                    progress=lambda stage, current, total, message: self.signals.progress.emit(
+                        self.job_id, stage, current, total, message
+                    ),
+                )
         except ProcessingCancelled:
             self.signals.cancelled.emit(self.job_id)
         except Exception as exc:
