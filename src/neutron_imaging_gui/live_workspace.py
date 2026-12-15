@@ -116,6 +116,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.prepare_review = PrepareReview(self)
         self.reconstruction_comparison = ReconstructionComparison(self)
         self.radiography_process = RadiographyProcess(self)
+        self.image_inspector.layout().insertWidget(3, self.radiography_process.alignment)
+        self.radiography_process.alignment.changed.connect(self._radio_output_changed)
         self.views.removeWidget(self.volume_panel)
         self.postprocessing = PostprocessingWorkspace(self, self.volume_panel)
         self.volume_page = self.postprocessing
@@ -948,6 +950,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             pipeline["radiography_output"] = self.radio_output_combo.currentText()
             pipeline["merge_all_samples"] = self.radio_grouping.currentData() == "all"
             pipeline["combine_matching_scans"] = self.radio_grouping.currentData() == "name"
+            pipeline["radiography_alignment"] = self.radiography_process.alignment.settings()
             pipeline["save_reduction_checkpoint"] = self.radio_save_checkpoint.isChecked()
             self.mark_dirty()
             self._apply_live_state()
@@ -1196,6 +1199,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         grouping = ("all" if pipeline.get("merge_all_samples") else
                     "name" if pipeline.get("combine_matching_scans") else "uid")
         self.radio_grouping.setCurrentIndex(self.radio_grouping.findData(grouping))
+        self.radiography_process.alignment.restore(pipeline.get("radiography_alignment", {}))
         self.radio_save_checkpoint.setChecked(pipeline.get("save_reduction_checkpoint", False))
         denoise = pipeline.get("radiography_denoise", {})
         index = self.radiography_denoise_method.findData(denoise.get("method", "none"))
@@ -2759,8 +2763,14 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             raise ValueError(
                 "Use Set open-beam ROI… to place the dose ROI on normalized transmission first."
             )
+        alignment = self.radiography_process.alignment.settings()
+        enabled = alignment.pop("enabled")
+        if (not normalize or not enabled or "alignment" not in included_steps
+                or (through == "alignment" and not alignment["points_yx"])):
+            alignment = None
         config = ReductionConfig(
             white_files=tuple(self.session["sources"]["white"]),
+            white_alignment=alignment,
             dark_files=tuple(self.session["sources"]["dark"]),
             sample_files=tuple(self.session["sources"]["projections"]),
             normalize=normalize,
@@ -2798,6 +2808,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             "dose": self.dose_check.isChecked(),
             "radiography_crop": deepcopy(pipeline.get("radiography_crop")),
             "radiography_output": self.radio_output_combo.currentText(),
+            "radiography_alignment": self.radiography_process.alignment.settings(),
             "merge_all_samples": self.radio_grouping.currentData() == "all",
             "combine_matching_scans": self.radio_grouping.currentData() == "name",
             "radiography_denoise": deepcopy(pipeline.get("radiography_denoise", {})),
@@ -2928,6 +2939,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             "crop": (("radiography_crop",), None),
             "merge": (("reference_method", "merge_all_samples", "combine_matching_scans"), "reference_params"),
             "raw_filter": (("outliers", "raw_filter"), "outliers"),
+            "alignment": (("radiography_alignment",), None),
             "normalize": (("radiography_output",), None),
             "dose": (("dose",), None),
             "normalized_filter": (("normalized_filter",), "normalized_outliers"),
@@ -2973,6 +2985,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         filters = [config.merge_method.replace("_", " ").title(), self.radio_grouping.currentText()]
         if config.gamma_filter:
             filters.append("raw outliers")
+        if config.white_alignment:
+            filters.append("aligned white")
         if (config.normalized_filter or {}).get("enabled"):
             filters.append("transmission outliers")
         if config.dose_normalization:
@@ -3031,6 +3045,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     def _use_radiography_settings(self, variant):
         settings = variant["settings"]
+        self.session["pipeline"].pop("radiography_alignment", None)
         self.session["pipeline"]["combine_matching_scans"] = False
         self.session["pipeline"].update(deepcopy(settings["pipeline"]))
         roi = settings.get("dose_roi")

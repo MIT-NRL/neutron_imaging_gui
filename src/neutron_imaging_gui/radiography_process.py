@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import pyqtgraph as pg
 from qtpy import QtCore, QtWidgets
 
 from .comparison_display import ComparisonDisplay
@@ -20,6 +21,7 @@ _STEPS = {
     "crop": "Crop",
     "merge": "Merge",
     "raw_filter": "Raw outliers",
+    "alignment": "Align",
     "normalize": "Normalize",
     "dose": "Dose",
     "normalized_filter": "Transmission outliers",
@@ -28,7 +30,7 @@ _STEPS = {
 }
 _REFERENCE_STEPS = {"crop", "merge", "raw_filter"}
 _ADVANCED_STEPS = {"merge", "raw_filter", "normalized_filter", "denoise", "summary"}
-_TRANSMISSION_STEPS = {"dose", "normalized_filter", "denoise", "attenuation"}
+_TRANSMISSION_STEPS = {"alignment", "dose", "normalized_filter", "denoise", "attenuation"}
 _PREVIEW_BUDGET = 64 * 1024**2
 
 
@@ -134,6 +136,91 @@ class _StagePreview:
                 + (self.outlier_map.nbytes if self.outlier_map is not None else 0))
 
 
+class WhiteAlignmentControls(QtWidgets.QGroupBox):
+    """Select detector defects on the unshifted white, stored in native Y, X pixels."""
+
+    changed = QtCore.Signal()
+
+    def __init__(self):
+        super().__init__("White-field alignment")
+        self.hide()
+        self.points = []
+        form = QtWidgets.QFormLayout(self)
+        form.setRowWrapPolicy(QtWidgets.QFormLayout.WrapLongRows)
+        self.enabled_check = QtWidgets.QCheckBox("Align for each sample group")
+        self.enabled_check.setToolTip("Shift the merged white field before normalization.")
+        form.addRow(self.enabled_check)
+        help_text = QtWidgets.QLabel(
+            "Preview both images. On the left, click a dark detector spot visible in both. "
+            "Preview again to check the shift."
+        )
+        help_text.setWordWrap(True)
+        form.addRow(help_text)
+        self.summary = QtWidgets.QLabel()
+        self.summary.setWordWrap(True)
+        form.addRow(self.summary)
+        self.undo = QtWidgets.QPushButton("Remove last spot")
+        self.undo.setToolTip("Remove the last detector point.")
+        self.undo.clicked.connect(self._undo)
+        form.addRow(self.undo)
+        self.half = QtWidgets.QSpinBox()
+        self.half.setRange(1, 4096)
+        self.half.setSuffix(" px")
+        self.half.setToolTip("Search this far around each spot in both axes.")
+        form.addRow("Search half-width", self.half)
+        self.sigma = QtWidgets.QDoubleSpinBox()
+        self.sigma.setRange(0.1, 100)
+        self.sigma.setSuffix(" px")
+        self.sigma.setToolTip("Gaussian smoothing used only to locate defects.")
+        form.addRow("Smoothing σ", self.sigma)
+        self.subpixel = QtWidgets.QCheckBox("Subpixel refinement")
+        self.subpixel.setToolTip("Refine each minimum between detector pixels.")
+        form.addRow(self.subpixel)
+        self.restore({})
+        self.enabled_check.toggled.connect(self._changed)
+        self.half.valueChanged.connect(self._changed)
+        self.sigma.valueChanged.connect(self._changed)
+        self.subpixel.toggled.connect(self._changed)
+
+    def settings(self):
+        return {"enabled": self.enabled_check.isChecked(), "points_yx": [list(p) for p in self.points],
+                "half": self.half.value(), "smooth_sigma": self.sigma.value(),
+                "subpixel": self.subpixel.isChecked()}
+
+    def restore(self, options):
+        with QtCore.QSignalBlocker(self):
+            self.points = [list(p) for p in options.get("points_yx", [])]
+            self.enabled_check.setChecked(options.get("enabled", False))
+            self.half.setValue(options.get("half", 32))
+            self.sigma.setValue(options.get("smooth_sigma", 2.0))
+            self.subpixel.setChecked(options.get("subpixel", True))
+            self._changed()
+
+    def add_point(self, y, x):
+        if [y, x] not in self.points:
+            self.points.append([y, x])
+        with QtCore.QSignalBlocker(self.enabled_check):
+            self.enabled_check.setChecked(True)
+        self._changed()
+
+    def _undo(self):
+        if self.points:
+            self.points.pop()
+            if not self.points:
+                with QtCore.QSignalBlocker(self.enabled_check):
+                    self.enabled_check.setChecked(False)
+            self._changed()
+
+    def _changed(self):
+        self.undo.setEnabled(bool(self.points))
+        self.summary.setText(
+            f"{len(self.points)} selected · last Y, X = {tuple(self.points[-1])}"
+            if self.points else "No spots selected"
+        )
+        self.summary.setToolTip("\n".join(f"Y {y}, X {x}" for y, x in self.points))
+        self.changed.emit()
+
+
 class RadiographyProcess:
     """Show one stage's controls, input and output without rerunning later stages."""
 
@@ -213,6 +300,12 @@ class RadiographyProcess:
         self.canvases = [ImageCanvas(title) for title in ("Input", "Output", "Output − input")]
         for canvas in self.canvases:
             views.addWidget(canvas)
+        self.alignment = WhiteAlignmentControls()
+        self.spots = pg.ScatterPlotItem(symbol="o", size=16, pen=pg.mkPen("#fdb64d", width=2), brush=None)
+        self.spots.setZValue(25)
+        self.canvases[0].view_box.addItem(self.spots, ignoreBounds=True)
+        self.canvases[0].plot.scene().sigMouseClicked.connect(self._pick_spot)
+        self.alignment.changed.connect(self._show_spots)
         self.links = LinkedImageViews()
         self._linked = False
         step_layout.addWidget(views, 1)
@@ -282,6 +375,36 @@ class RadiographyProcess:
         w.views.addWidget(self.page)
         self._configure_step()
 
+    def _spot_grid(self):
+        if self.selected_stage() != "alignment" or self.view_mode.currentData() != "input":
+            return None
+        records = self._history.get(("alignment", "sample"))
+        if not records or self._unavailable_reason("alignment"):
+            return None
+        return records[-1].before_grid
+
+    def _pick_spot(self, event):
+        grid = self._spot_grid()
+        if grid is None or self._busy or event.button() != QtCore.Qt.LeftButton or event.double():
+            return
+        canvas = self.canvases[0]
+        if canvas.image is None or not canvas.view_box.sceneBoundingRect().contains(event.scenePos()):
+            return
+        point = canvas.view_box.mapSceneToView(event.scenePos())
+        _, (y0, x0), stride = grid
+        if 0 <= point.y() < canvas.image.shape[0] and 0 <= point.x() < canvas.image.shape[1]:
+            self.alignment.add_point(y0 + int(point.y()) * stride, x0 + int(point.x()) * stride)
+            self.status.setText("Spot selected. Preview again to check the shift.")
+
+    def _show_spots(self):
+        grid = self._spot_grid()
+        self.spots.hide()
+        if grid is not None and self.alignment.points:
+            _, (y0, x0), stride = grid
+            self.spots.setData(pos=[((x - x0) / stride + .5, (y - y0) / stride + .5)
+                                    for y, x in self.alignment.points])
+            self.spots.show()
+
     def selected_stage(self):
         return self.tabs.tabData(self.tabs.currentIndex()) or "summary"
 
@@ -303,6 +426,7 @@ class RadiographyProcess:
     def sync_settings(self):
         w = self.window
         if w.mode != "Radiography" or w.stage != "Process" or w.session["demo"]:
+            self.alignment.hide()
             return
         step = w.session["display"].get("radiography_process_step", "summary")
         if step not in _STEPS:
@@ -313,6 +437,7 @@ class RadiographyProcess:
             (w.radio_crop_group, {"crop"}),
             (w._radio_reference_group, {"summary", "merge"}),
             (w.raw_filter_group, {"raw_filter"}),
+            (self.alignment, {"alignment"}),
             (w.radiography_dose_group, {"summary", "normalize", "dose"}),
             (w.normalized_filter_group, {"normalized_filter"}),
             (w.radiography_denoise_group, {"denoise"}),
@@ -360,6 +485,7 @@ class RadiographyProcess:
         self.save_settings.setEnabled(real and not busy)
         self.summary.setEnabled(not busy)
         self._busy = busy
+        self.alignment.setEnabled(not busy and w._radio_normalizes())
         self.sample.setEnabled(bool(groups) and not busy)
         self.tabs.setEnabled(not busy)
         self.test.setEnabled(bool(groups) and ready and not busy)
@@ -385,6 +511,8 @@ class RadiographyProcess:
         self.next_step.setVisible(not summary)
         if not summary:
             following = tuple(_STEPS)[(self.tabs.currentIndex() + 1) % len(_STEPS)]
+            if stage == "raw_filter" and not self.window._radio_normalizes():
+                following = "normalize"
             if stage == "normalize" and not self.window._radio_normalizes():
                 following = "summary"
             self.next_step.setText(f"Continue · {_STEPS[following]} ▸")
@@ -443,7 +571,7 @@ class RadiographyProcess:
             zip(counts, ("exposure", "group", "white", "dark"))
         ))
         settings = {}
-        if hasattr(w, "_radiography_settings_snapshot"):
+        if w._live_ready and hasattr(w, "_radiography_settings_snapshot"):
             try:
                 snapshot = w._radiography_settings_snapshot()
                 pipe = snapshot["pipeline"]
@@ -458,6 +586,7 @@ class RadiographyProcess:
                     output = "Merged counts only"
                 if pipe["radiography_output"].startswith("Auto"):
                     output += " · Auto"
+                alignment = pipe["radiography_alignment"]
                 noise = pipe["radiography_denoise"]
                 params = pipe["advanced_settings"].get("denoise_params", {})
                 sigma = params.get("sigma", noise.get("sigma", "auto"))
@@ -466,6 +595,8 @@ class RadiographyProcess:
                     "crop": (f"Y {crop[0]}–{crop[1]-1} · X {crop[2]}–{crop[3]-1}"
                              if crop else "Full detector"),
                     "merge": f"{pipe['reference_method']} · {grouping}",
+                    "alignment": (f"{len(alignment['points_yx'])} spots · ±{alignment['half']} px · "
+                                  f"σ {alignment['smooth_sigma']:g} px" if alignment["enabled"] else "Off"),
                     "normalize": output,
                     "dose": (f"X {roi[0]} · Y {roi[1]} · {roi[2]} × {roi[3]} px" if roi
                              else "Set open-beam ROI") if pipe["dose"] else "Off",
@@ -531,6 +662,7 @@ class RadiographyProcess:
         if display_key == self._visible_comparison:
             return
         self._visible_comparison = display_key
+        self._show_spots()
         if current is None or unavailable:
             self._set_linked(False)
             self.display.clear()
@@ -540,6 +672,7 @@ class RadiographyProcess:
                 "crop": ("Full detector", "Cropped detector"),
                 "merge": ("First exposure", "Merged counts"),
                 "raw_filter": ("Merged counts", "Filtered counts"),
+                "alignment": ("White field", "Sample counts"),
                 "normalize": ("Sample counts", "Transmission"),
                 "dose": ("Before dose correction", "Corrected transmission"),
                 "normalized_filter": ("Transmission", "Filtered transmission"),

@@ -4,7 +4,18 @@ Notable user-facing changes are recorded here. This project is still evolving,
 so early releases summarize major capabilities rather than every interface
 adjustment.
 
-## Unreleased
+## 0.3.0 - 2026-12-15
+
+- Review all radiography steps in Overview, reuse portable JSON settings,
+  preview individual steps and run the dataset in memory.
+- Group sample exposures by name and scan UID, combine matching names across
+  scans when requested, and choose whether to search subfolders.
+- Align merged white fields to individual samples using detector defects.
+  Record the measured shifts in normalization diagnostics.
+- Stream mean merges and reuse TIFF headers. Reopen small reductions by
+  verifying and reprocessing the original TIFFs.
+- Keep processing controls stable during submissions and report iterative
+  LEAP progress. Respect local and Slurm resource limits.
 
 - Add persistent Light, Dark, and System appearance modes under **View → Theme**.
 - Apply theme colors to the Qt interface and all image, histogram, profile, and

@@ -171,7 +171,7 @@ class DemoData:
 
 RADIOGRAPHY_STAGES = ("Dataset", "Process", "Review", "Export")
 RADIOGRAPHY_PROCESS_STEPS = (
-    "crop", "merge", "raw_filter", "normalize", "dose", "normalized_filter",
+    "crop", "merge", "raw_filter", "alignment", "normalize", "dose", "normalized_filter",
     "denoise", "attenuation", "summary",
 )
 
@@ -293,6 +293,9 @@ def _validate_session(session: Any) -> dict[str, Any]:
         for key in ("merge_all_samples", "combine_matching_scans", "save_reduction_checkpoint"):
             if key in value:
                 check(value[key], False, f"{label}.{key}")
+        if "radiography_alignment" in value:
+            from .radiography_settings import validate_alignment_controls
+            validate_alignment_controls(value["radiography_alignment"], draft=True)
         crop = value.get("radiography_crop")
         if crop is not None and (
             not isinstance(crop, list) or len(crop) != 4

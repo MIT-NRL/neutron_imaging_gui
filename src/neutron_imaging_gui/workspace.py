@@ -1463,7 +1463,15 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
             return
         values = image[np.isfinite(image)]
         if values.size:
-            counts, edges = np.histogram(values, bins=100)
+            # A nearly uniform float32 transmission may span only one ULP.
+            # Widen the plotted range enough for distinct bin edges without
+            # converting the full detector frame to float64.
+            low, high = float(values.min()), float(values.max())
+            if values.dtype.kind == "f":
+                margin = max(abs(low), abs(high), 1.0) * np.finfo(values.dtype).eps * 100
+                if high - low < margin:
+                    low, high = low - margin, high + margin
+            counts, edges = np.histogram(values, bins=100, range=(low, high))
             self.histogram.plot(
                 (edges[:-1] + edges[1:]) / 2,
                 counts,

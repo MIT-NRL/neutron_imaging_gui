@@ -31,6 +31,16 @@
    **Use previous settings** restores that step. On **Dose**, use **Set open-beam
    ROI…** to place the rectangle on pre-dose transmission across sample groups.
 
+   **Align** optionally shifts the merged white field for each sample group.
+   Choose **Preview step** and find a dark detector defect visible in both the
+   white field and the sample. Click it on the left white field. Select more
+   shared defects if available. Set the search half-width to include the same
+   defect in both images while excluding other dark features. Preview again to
+   check the measured Y and X shift, aligned white and signed difference.
+   Spot coordinates use the original detector grid. Recheck them after changing
+   the crop or loading a recipe. The measured shifts are recorded per group in
+   the normalization diagnostics. The exported merged white stays unshifted.
+
    In Overview, **Save variant…** runs all steps for one group. **Compare
    variants…** displays two results at the same scale. Use either variant's
    settings to repeat the reduction. Processing needs no output folder by
@@ -59,7 +69,7 @@
    Save the workspace to keep settings and its checkpoint reference for later review.
 
 The processing order is crop every role → merge → matched raw outlier filtering
-→ normalization with optional dose scaling → optional normalized outlier
+→ optional white-field alignment → normalization with optional dose scaling → optional normalized outlier
 filtering → optional transmission denoising → attenuation. A crop change marks
 the current result as requiring a new reduction; it does not change an already
 calculated result or its coordinate system.

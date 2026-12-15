@@ -696,6 +696,55 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertIsNone(w._live_task)
         self.assertIs(w._live_result, result)
 
+    def test_radiography_alignment_preview_settings_and_reduction(self):
+        w = self.window
+        w.resize(1280, 760)
+        w.show()
+        y, x = np.indices((48, 64))
+        white = (100 - 40 * np.exp(-((y - 21)**2 + (x - 35)**2) / 10)).astype(np.float32)
+        tifffile.imwrite(self.root / "white.tif", white)
+        tifffile.imwrite(self.root / "part.tif", np.roll(white, 2, axis=0) / 2)
+        w.add_source_paths("white", [self.root / "white.tif"])
+        w.add_source_paths("projections", [self.root / "part.tif"])
+        w.set_stage("Process", "Radiography")
+        w.raw_filter_check.setChecked(False)
+        w._set_detector_crop([4, 44, 10, 60])
+        panel = self.select_radiography_step("alignment")
+        controls = panel.alignment
+        self.assertFalse(controls.enabled_check.isChecked())
+        panel.preview_step.click()
+        self.wait_for_task()
+        self.app.processEvents()
+        event = mock.Mock()
+        event.button.return_value = QtCore.Qt.LeftButton
+        event.double.return_value = False
+        view = panel.canvases[0].view_box
+        event.scenePos.return_value = view.mapViewToScene(QtCore.QPointF(25.5, 17.5))
+        panel._pick_spot(event)
+        self.assertEqual(controls.points, [[21, 35]], w.live_status.text())
+        self.assertTrue(controls.enabled_check.isChecked())
+        controls.half.setValue(8)
+        controls.subpixel.setChecked(False)
+        panel.preview_step.click()
+        self.wait_for_task()
+        self.assertIn("Y +2.000", panel.status.text())
+        path = self.root / "align.json"
+        with mock.patch.object(QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(path), "")):
+            w.save_radiography_settings()
+        controls.undo.click()
+        self.assertFalse(controls.enabled_check.isChecked())
+        with mock.patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+            w.load_radiography_settings()
+        self.assertEqual(controls.points, [[21, 35]])
+        w.run_radiography()
+        self.wait_for_task()
+        product = w._live_result.products["part"]
+        self.assertEqual(product.normalization_diagnostics["white_shift_yx_pixels"], [2., 0.])
+        np.testing.assert_allclose(product.transmission, .5, atol=1e-6)
+        w.set_stage("Process", "Radiography")
+        w.radio_output_combo.setCurrentText("Merged counts only")
+        self.assertIsNone(w._radiography_config()[0].white_alignment)
+
     def test_subfolder_import_groups_by_name_and_uid_and_resets_merge_all(self):
         w = self.window
         w.set_stage("Dataset", "Radiography")

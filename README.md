@@ -84,6 +84,8 @@ load or save processing settings, or choose **Process dataset** to run all group
 in memory. By default, repeated exposures share a sample name and scan UID.
 **Same name across UIDs** combines scans of the same sample.
 Use **Preview step** to inspect a selected group before and after a step.
+Optional **Align** uses shared detector defects to shift the merged white field
+for each sample before normalization.
 **Save variant…** runs all steps on one group. **Compare variants…** shows the
 signed difference when the sample exposures and detector grids match.
 In Review, each image has its own sample and product selector

@@ -16,6 +16,7 @@ from .processing import (
     _denoise_transmission,
     _filter_enabled,
     _filter_merged,
+    _align_white,
     _merge_files,
     _normalize_sample,
     _preflight_reduction_memory,
@@ -28,7 +29,7 @@ from .processing import (
 
 
 RADIOGRAPHY_STAGES = (
-    "crop", "merge", "raw_filter", "normalize", "dose", "normalized_filter", "denoise", "attenuation",
+    "crop", "merge", "raw_filter", "alignment", "normalize", "dose", "normalized_filter", "denoise", "attenuation",
 )
 _COUNT_STAGES = RADIOGRAPHY_STAGES[:3]
 _ROLE_NAMES = {"sample": "sample", "white": "white field", "dark": "dark field"}
@@ -101,12 +102,13 @@ def _stage_config(config, stage, files):
     if normalize and not config.normalize:
         raise ValueError("Choose normalized transmission and select white fields to use this step.")
     raw_filter = stage not in {"crop", "merge"}
-    dose = config.dose_normalization and stage not in {*_COUNT_STAGES, "normalize"}
+    dose = config.dose_normalization and stage not in {*_COUNT_STAGES, "alignment", "normalize"}
     denoise = stage in {"denoise", "attenuation"}
     return replace(
         config,
         sample_files=files,
         normalize=normalize,
+        white_alignment=config.white_alignment if normalize else None,
         use_multiprocessing=False,
         merge_method=config.merge_method if stage != "crop" else "mean",
         reference_params=config.reference_params if stage != "crop" else None,
@@ -197,7 +199,7 @@ class _StageWork:
             # budgeting work from the other roles or later operations.
             stack_config = replace(
                 config, sample_files=files, white_files=(), dark_files=(), merge_all_samples=True,
-                normalize=False, dose_normalization=False, calculate_attenuation=False,
+                normalize=False, white_alignment=None, dose_normalization=False, calculate_attenuation=False,
                 raw_filter=None, gamma_filter=False, normalized_filter=None, denoise_method="none",
             )
             _preflight_reduction_memory(stack_config, self.cancel_event, retained_extra_bytes=self._retained_bytes())
@@ -221,6 +223,17 @@ class _StageWork:
 
     def _counts(self, role):
         return self._filtered(role, self._merged(role))
+
+    def _aligned(self, sample, white):
+        identity = _identity(sample.identity, white.identity, self.config.white_alignment)
+
+        def compute():
+            self._check_memory(24 * white.array.nbytes, sample.array, white.array)
+            self.update("alignment", "Aligning the white field to the sample")
+            image, (dy, dx) = _align_white(sample.array, white.array, self.config)
+            return image, f"White shift · Y {dy:+.3f} px · X {dx:+.3f} px"
+
+        return self._image(("white", "alignment"), identity, compute)
 
     def _normalized(self, sample, white, dark, *, dose=False):
         config = self.config
@@ -301,6 +314,17 @@ class _StageWork:
 
         sample = self._counts("sample")
         white = self._counts("white")
+        original = white
+        if config.white_alignment:
+            white = self._aligned(sample, original)
+        if stage == "alignment":
+            identity = _identity(sample.identity, original.identity)
+            if not config.white_alignment:
+                return self._result(original.array, sample.array, "White field", "Sample counts", identity,
+                                    message="Click a shared detector defect on the white field to enable alignment.",
+                                    comparable=False)
+            return self._result(original.array, white.array, "White field", "Aligned white field",
+                                identity, message=white.message)
         dark = self._counts("dark") if self.sources["dark"] else None
         # Compute the uncorrected normalization only when it is the requested
         # result or the baseline of the selected dose comparison.
@@ -379,6 +403,8 @@ def process_radiography_stage(
     runtime = _stage_config(config, stage, groups[sample])
     runtime.validate()
     sources = {"sample": groups[sample], "white": config.white_files, "dark": config.dark_files}
+    if stage == "alignment":
+        sources.pop("dark")
     role = comparison if stage in _COUNT_STAGES else "sample"
     if stage in _COUNT_STAGES:
         sources = {role: sources[role]}

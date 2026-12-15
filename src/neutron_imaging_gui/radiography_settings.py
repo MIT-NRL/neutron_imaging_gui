@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .processing import (
     RADIOGRAPHY_OUTPUTS, _validate_crop, _validate_filter_options, _validate_roi,
-    validate_reference_params,
+    validate_reference_params, validate_white_alignment,
 )
 
 SCHEMA = "neutron-imaging-gui/radiography-settings-v1"
@@ -20,7 +20,7 @@ MERGE_METHODS = {
 _FIELDS = {
     "reference_method", "outliers", "dose", "radiography_crop", "radiography_output",
     "merge_all_samples", "combine_matching_scans", "radiography_denoise", "advanced_settings", "raw_filter",
-    "normalized_filter",
+    "normalized_filter", "radiography_alignment",
 }
 _EXPERT = {"reference_params", "outliers", "normalized_outliers", "denoise_params"}
 
@@ -48,6 +48,14 @@ def _check_filter(options, expert):
     _validate_filter_options({**expert, **options})
 
 
+def validate_alignment_controls(settings, *, draft=False):
+    if not isinstance(settings, dict) or type(settings.get("enabled")) is not bool:
+        raise ValueError("Check the white-field alignment switch.")
+    options = dict(settings)
+    enabled = options.pop("enabled")
+    validate_white_alignment(options, draft=draft or not enabled)
+
+
 def _validate(settings):
     from neutron_imaging_tools.denoising import validate_denoising
 
@@ -58,6 +66,7 @@ def _validate(settings):
         raise ValueError("Incomplete or unknown radiography settings.")
     if any(type(pipe[key]) is not bool for key in ("outliers", "dose", "merge_all_samples", "combine_matching_scans")):
         raise ValueError("Processing switches must be true or false.")
+    validate_alignment_controls(pipe["radiography_alignment"])
     if pipe["merge_all_samples"] and pipe["combine_matching_scans"]:
         raise ValueError("Choose one sample grouping mode.")
     if pipe["radiography_output"] not in RADIOGRAPHY_OUTPUTS:

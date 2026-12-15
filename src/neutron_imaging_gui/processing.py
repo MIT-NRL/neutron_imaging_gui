@@ -67,6 +67,7 @@ class ReductionConfig:
 
     normalize: bool = True
     merge_all_samples: bool = False
+    white_alignment: dict | None = None
 
     def sample_groups(self):
         return group_repeated_files(self.sample_files, combine_scans=self.combine_matching_scans,
@@ -75,6 +76,10 @@ class ReductionConfig:
     def validate(self) -> None:
         if self.crop is not None:
             _validate_crop(self.crop)
+        if self.white_alignment is not None:
+            if not self.normalize:
+                raise ValueError("White-field alignment requires normalization.")
+            validate_white_alignment(self.white_alignment)
         if self.normalize and not self.white_files:
             raise ValueError("Select at least one white-field image.")
         if not self.sample_files:
@@ -114,6 +119,46 @@ class ReductionConfig:
 
         validate_denoising(self.denoise_method, self.denoise_params)
         validate_reference_params(self.merge_method, self.reference_params)
+
+
+def validate_white_alignment(options, *, draft=False):
+    """Check native detector points and the search settings shared by preview and reduction."""
+    keys = {"points_yx", "half", "smooth_sigma", "subpixel"}
+    if not isinstance(options, dict) or set(options) != keys:
+        raise ValueError("Invalid white-field alignment settings.")
+    points = options["points_yx"]
+    if not isinstance(points, list) or any(
+        not isinstance(point, list) or len(point) != 2
+        or any(type(v) is not int or v < 0 for v in point) for point in points
+    ):
+        raise ValueError("White-field spots must be nonnegative detector [y, x] coordinates.")
+    if not draft and not points:
+        raise ValueError("Preview Align and select a detector defect on the white field first.")
+    if type(options["half"]) is not int or not 1 <= options["half"] <= 4096:
+        raise ValueError("Alignment search half-width must be 1 to 4096 pixels.")
+    sigma = options["smooth_sigma"]
+    if type(sigma) not in (float, int) or not 0.1 <= sigma <= 100 or type(options["subpixel"]) is not bool:
+        raise ValueError("Check alignment smoothing and subpixel settings.")
+
+
+def _alignment_points(config, shape):
+    y0, x0 = (config.crop[0], config.crop[2]) if config.crop else (0, 0)
+    points = [(y - y0, x - x0) for y, x in config.white_alignment["points_yx"]]
+    if any(not (0 <= y < shape[0] and 0 <= x < shape[1]) for y, x in points):
+        raise ValueError("A white-field defect is outside the detector crop. Update the spots on Align.")
+    return points
+
+
+def _align_white(sample, white, config):
+    """Use the tomography defect estimator, measuring a fresh shift for each merged sample."""
+    from neutron_imaging_tools.workflow_runner import _aligned_white
+
+    options = config.white_alignment
+    aligned, shift = _aligned_white(
+        sample, white, {**options, "shift_mode": "fourier"},
+        _alignment_points(config, white.shape), options["half"], options["smooth_sigma"],
+    )
+    return aligned, shift.tolist()
 
 
 def validate_reference_params(merge_method, params):
@@ -289,6 +334,8 @@ def run_reduction(
     processing_order.append(f"merge_{roles}")
     if _raw_filter_enabled(config):
         processing_order.append(f"filter_merged_{roles}")
+    if config.white_alignment:
+        processing_order.append("align_white_per_sample")
     if config.normalize:
         processing_order.append("normalize")
     if _filter_enabled(config.normalized_filter):
@@ -326,7 +373,8 @@ class RadiographyRoiPreview:
 
         white = load(config.white_files, "white")
         dark = load(config.dark_files, "dark") if config.dark_files else np.zeros_like(white)
-        self._refs = (white, dark, *_reference_denominator(white, dark))
+        denominator = (None, None) if config.white_alignment else _reference_denominator(white, dark)
+        self._refs = (white, dark, *denominator)
 
     @property
     def count(self):
@@ -417,6 +465,8 @@ def _preflight_reduction_memory(config, cancel_event=None, *, preview=False,
         effective_shape = (y1 - y0, x1 - x0)
     else:
         effective_shape = expected
+    if config.white_alignment:
+        _alignment_points(config, effective_shape)
     if config.dose_normalization:
         for name in groups:
             selected = (config.dose_rois or {}).get(name, config.dose_roi)
@@ -437,7 +487,8 @@ def _preflight_reduction_memory(config, cancel_event=None, *, preview=False,
                    image_bytes * (planes + 2) + max(decode_peaks[path] for path in files))
 
     task_peaks = sorted(map(task_peak, file_groups), reverse=True)
-    normalization_peak = 8 * image_bytes if config.normalize else 0  # float64 clipping/log temporaries
+    # Fourier alignment also holds complex spectra and a shifted reference.
+    normalization_peak = (24 if config.white_alignment else 8) * image_bytes if config.normalize else 0
     serial_peak = retained + max(task_peaks[0], normalization_peak)
     budget = _radiography_memory_budget(config)
     if serial_peak > budget:
@@ -491,7 +542,7 @@ def _reduction_step_count(config, groups):
     reference_groups = int(bool(config.white_files)) + int(bool(config.dark_files))
     sample_steps = merge_steps
     if config.normalize:
-        sample_steps += (1 + int(config.calculate_attenuation)
+        sample_steps += (1 + int(config.white_alignment is not None) + int(config.calculate_attenuation)
                          + int(_filter_enabled(config.normalized_filter))
                          + int(config.denoise_method != "none"))
     return (len(config.white_files) + len(config.dark_files) + len(config.sample_files)
@@ -536,7 +587,7 @@ def _run_reduction_serial(
             dark = np.zeros_like(white)
             update("dark", "Dark correction omitted; normalizing sample / white")
 
-    denominator, valid_denominator = _reference_denominator(white, dark)
+    denominator, valid_denominator = (None, None) if config.white_alignment else _reference_denominator(white, dark)
 
     products: "OrderedDict[str, ImageProducts]" = OrderedDict()
     for group_name, files in groups.items():
@@ -675,7 +726,7 @@ def _run_reduction_parallel(
     if white is not None and dark is None:
         dark = np.zeros_like(white)
         update("dark", "Dark correction omitted; normalizing sample / white")
-    denominator, valid_denominator = _reference_denominator(white, dark)
+    denominator, valid_denominator = (None, None) if config.white_alignment else _reference_denominator(white, dark)
 
     from neutron_imaging_tools.workflow_runner import _ordered_parallel
 
@@ -745,9 +796,16 @@ def _sample_product(
     if not config.normalize:
         return ImageProducts(name=group_name, files=files, combined=combined,
                              transmission=None, attenuation=None)
+    if config.white_alignment:
+        update("alignment", f"Aligning white field for {group_name}")
+        white, shift = _align_white(combined, white, config)
+        denominator, valid_denominator = _reference_denominator(white, dark)
+        update("alignment", f"Aligned white field for {group_name}", 1)
     transmission, dose_scale, normalization_diagnostics = _normalize_sample(
         group_name, combined, white, dark, denominator, valid_denominator, config, update,
     )
+    if config.white_alignment:
+        normalization_diagnostics["white_shift_yx_pixels"] = shift
     if _filter_enabled(config.normalized_filter):
         update("normalized_filter", f"Filtering transmission for {group_name}")
         transmission = _apply_filter(transmission, config.normalized_filter, ncore=ncore)
