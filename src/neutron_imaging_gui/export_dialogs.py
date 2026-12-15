@@ -700,7 +700,7 @@ class BatchExportDialog(QtWidgets.QDialog):
         self.category_checks = {}
         for key, label in (
             ("background", "Background references · white and dark"),
-            ("combined", "Combined sample images"),
+            ("combined", "Merged counts · before normalization"),
             ("transmission", "Original normalized transmission"),
             ("denoised_transmission", "Denoised transmission"),
             ("denoising_difference", "Denoised minus original transmission"),

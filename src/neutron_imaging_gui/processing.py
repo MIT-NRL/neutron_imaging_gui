@@ -13,7 +13,7 @@ from pathlib import Path
 import queue
 import re
 import shutil
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import threading
 import time
 from typing import Callable, Iterable
@@ -279,6 +279,7 @@ def run_reduction(
     cancel_event: threading.Event | None = None,
     interactive: bool = False,
     expected_sources: dict | None = None,
+    stage_cache=None,
 ) -> ReductionResult:
     config.validate()
     runtime_config = config
@@ -290,8 +291,10 @@ def run_reduction(
     started_at = datetime.now(timezone.utc)
     started_clock = time.perf_counter()
     metadata = {}
-    memory_plan = _preflight_reduction_memory(runtime_config, cancel_event, interactive=interactive,
-                                               metadata=metadata)
+    memory_plan = _preflight_reduction_memory(
+        runtime_config, cancel_event, interactive=interactive, metadata=metadata,
+        staged=stage_cache is not None,
+    )
     replay = None
     if interactive and memory_plan["small_input"]:
         from neutron_imaging_tools.workflow import source_identity
@@ -306,13 +309,20 @@ def run_reduction(
     if expected_sources is not None and (not replay or replay["sources"] != expected_sources):
         raise ValueError("Source TIFFs changed. Process the dataset again to update the result.")
     runtime_config = replace(runtime_config, process_count=memory_plan["actual_process_count"])
-    if runtime_config.use_multiprocessing and runtime_config.process_count > 1:
+    if stage_cache is not None:
+        from .radiography_stages import process_all_groups
+
+        result = process_all_groups(runtime_config, "finish", stage_cache, progress, cancel_event)
+    elif runtime_config.use_multiprocessing and runtime_config.process_count > 1:
         result = _run_reduction_parallel(
             runtime_config, sample_workers=memory_plan["sample_workers"],
             progress=progress, cancel_event=cancel_event,
         )
     else:
-        result = _run_reduction_serial(runtime_config, progress=progress, cancel_event=cancel_event)
+        result = _run_reduction_serial(
+            runtime_config, progress=progress, cancel_event=cancel_event,
+            disk_backed=memory_plan["disk_backed_products"],
+        )
     if replay is not None:
         for entry in replay["sources"]["files"]:
             info = Path(entry["path"]).stat()
@@ -450,7 +460,7 @@ SMALL_INPUT_FILES = 128
 
 
 def _preflight_reduction_memory(config, cancel_event=None, *, preview=False,
-                                retained_extra_bytes=0, interactive=False, metadata=None):
+                                retained_extra_bytes=0, interactive=False, metadata=None, staged=False):
     """Bound in-memory stacks/products from TIFF headers before decoding pixels."""
     groups = config.sample_groups()
     file_groups = [files for files in (config.white_files, config.dark_files, *groups.values()) if files]
@@ -472,25 +482,48 @@ def _preflight_reduction_memory(config, cancel_event=None, *, preview=False,
             selected = (config.dose_rois or {}).get(name, config.dose_roi)
             _dose_roi_slice(selected, effective_shape, config.crop)
     image_bytes = int(effective_shape[0]) * int(effective_shape[1]) * np.dtype(np.float32).itemsize
-    retained = image_bytes * (
-        2 * int(config.normalize) + len(groups) * (1 + int(config.normalize) + int(config.calculate_attenuation) + int(config.denoise_method != "none"))
-    )
+    planes = (1 + int(config.normalize)
+              + int(config.calculate_attenuation) + int(config.denoise_method != "none"))
+    budget = _radiography_memory_budget(config)
+    product_bytes = image_bytes * planes * len(groups)
+    # Large runs keep only the active group in the heap. Finished planes
+    # have independent file mappings, released with the last viewer reference.
+    heap_limit = max(64 * 1024**2, min(budget // 3, 512 * 1024**2))
+    disk_backed = staged or (not preview and product_bytes > heap_limit)
+    retained = image_bytes * (4 * int(config.normalize) + planes * (1 if disk_backed else len(groups)))
     if preview:
-        # White, dark, denominator, validity mask, and current/next transmission.
         retained = image_bytes * 6
     retained += retained_extra_bytes
-    # Bound the input stack plus robust merge temporaries and image-sized filter arrays.
-    stack_factor = 4 if _raw_filter_enabled(config) else 3
+
     def task_peak(files):
-        planes = min(2, len(files)) if config.merge_method == "mean" else len(files)
-        return max(image_bytes * (stack_factor * planes + 20),
-                   image_bytes * (planes + 2) + max(decode_peaks[path] for path in files))
+        decode = max(decode_peaks[path] for path in files)
+        count = len(files)
+        if config.merge_method == "mean" or count == 1:
+            merge = 2 * image_bytes
+        elif _tile_merge(config, count, image_bytes, decode):
+            from neutron_imaging_tools.preparation_memory import REFERENCE_ROWS
+
+            options = config.reference_params or {}
+            halo = max(options.get("local_window", 5) // 2, options.get("edge_guard_size", 11) // 2 + 1)
+            rows = min(effective_shape[0], REFERENCE_ROWS + 2 * halo)
+            block = rows * effective_shape[1] * 4
+            merge = image_bytes + block * (4 * count + 20)
+            if config.merge_method == "mad_adaptive" and options.get("noise_factor") is None:
+                # Tools calibrates a global noise factor from sampled pixel ratios.
+                stride = options.get("noise_sample_stride", 8)
+                merge += 48 * ((effective_shape[0]+stride-1)//stride) * ((effective_shape[1]+stride-1)//stride)
+        else:
+            merge = image_bytes * (3 * count + 20)
+        filtering = 20 * image_bytes if _raw_filter_enabled(config) else 0
+        stack_planes = 0 if config.merge_method == "mean" else count
+        decoding = decode + (stack_planes + 2) * image_bytes if decode else 0
+        return max(merge, filtering, decoding)
 
     task_peaks = sorted(map(task_peak, file_groups), reverse=True)
-    # Fourier alignment also holds complex spectra and a shifted reference.
-    normalization_peak = (24 if config.white_alignment else 8) * image_bytes if config.normalize else 0
+    normalization_peak = (24 if config.white_alignment else 12) * image_bytes if config.normalize else 0
+    if _filter_enabled(config.normalized_filter):
+        normalization_peak = max(normalization_peak, 20 * image_bytes)
     serial_peak = retained + max(task_peaks[0], normalization_peak)
-    budget = _radiography_memory_budget(config)
     if serial_peak > budget:
         raise MemoryError(
             f"Radiography needs an estimated {serial_peak / 1024**3:.2f} GiB, "
@@ -502,7 +535,7 @@ def _preflight_reduction_memory(config, cancel_event=None, *, preview=False,
     lightweight = file_count * expected[0] * expected[1] * 4 <= SMALL_INPUT_BYTES
     small = file_count <= SMALL_INPUT_FILES and lightweight
     workers = 1
-    if config.use_multiprocessing and not (interactive and lightweight):
+    if config.use_multiprocessing and not disk_backed and not (interactive and lightweight):
         from neutron_imaging_tools.resources import resolve_local_resources
 
         limit = resolve_local_resources({"cpus": config.process_count, "memory_gb": 1},
@@ -530,7 +563,7 @@ def _preflight_reduction_memory(config, cancel_event=None, *, preview=False,
         if sample_workers > 1:
             peak = max(peak, retained + sample_workers * sample_workspace)
     return {"estimated_peak_memory_bytes": int(peak), "memory_budget_bytes": int(budget),
-            "small_input": bool(small),
+            "small_input": bool(small), "disk_backed_products": disk_backed,
             "actual_process_count": int(workers),
             "sample_workers": int(sample_workers),
             "requested_process_count": int(config.process_count if config.use_multiprocessing else 1),
@@ -561,9 +594,26 @@ def _reference_denominator(white, dark):
     return denominator, valid
 
 
+def _map_plane(image):
+    # The mapping owns the OS reference after the file object closes.
+    with TemporaryFile() as stream:
+        image.tofile(stream)
+        stream.flush()
+        return np.memmap(stream, dtype=image.dtype, mode="r", shape=image.shape)
+
+
+def _store_product(product):
+    """Write once, then map read-only without retaining a writable heap copy."""
+    for key in ("combined", "transmission", "denoised_transmission", "attenuation"):
+        image = getattr(product, key)
+        if image is not None:
+            setattr(product, key, _map_plane(image))
+
+
 def _run_reduction_serial(
     config: ReductionConfig,
     *,
+    disk_backed=False,
     progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> ReductionResult:
@@ -597,6 +647,10 @@ def _run_reduction_serial(
             group_name, files, combined, white, dark, denominator,
             valid_denominator, config, update, cancel_event=cancel_event, ncore=1,
         )
+
+        if disk_backed:
+            del combined
+            _store_product(products[group_name])
 
     update("done", f"Finished {len(products)} sample group(s)")
     return ReductionResult(white=white, dark=dark, products=products, config=config)
@@ -900,6 +954,36 @@ def _prepare_files(files, config, cancel_event, update, stage, label, *, ncore=1
     return _filter_merged(merged, config, update, stage, label, ncore=ncore)
 
 
+def _tile_merge(config, count, image_bytes, decode):
+    # Only directly mappable monochrome images can be read cheaply by row.
+    return (not decode and count > 1 and config.merge_method != "mean"
+            and count * image_bytes > SMALL_INPUT_BYTES)
+
+
+def _merge_tiles(files, config, shape, cancel_event, update, stage, label):
+    from neutron_imaging_tools.workflow_runner import _merged_reference_tiles
+
+    merged = np.empty(shape, np.float32)
+    crop = config.crop or (0, shape[0], 0, shape[1])
+    if update:
+        update(stage, f"Merging {label} in native detector rows")
+    try:
+        for start, stop, tile in _merged_reference_tiles(
+            files, crop, (1, 1), shape, config.merge_method, config.reference_params or {},
+            cancel_event, workers=1,
+        ):
+            _check_cancelled(cancel_event)
+            merged[start:stop] = tile
+            if update and (stop % 512 == 0 or stop == shape[0]):
+                update(stage, f"Merging {label} · row {stop} of {shape[0]}")
+    except Exception:
+        _check_cancelled(cancel_event)
+        raise
+    if update:
+        update(stage, f"Merged {label}", len(files) + 1)
+    return merged
+
+
 def _merge_files(files, config, cancel_event, update, stage, label):
     """Stream means, retaining a stack only for methods that need every exposure."""
     from neutron_imaging_tools.merging import combine_images
@@ -907,6 +991,13 @@ def _merge_files(files, config, cancel_event, update, stage, label):
     if not files:
         raise ValueError("Cannot load an empty exposure group.")
     mean = config.merge_method == "mean"
+    if not mean and len(files) > 1:
+        _, peaks, shape = _source_image_layouts(files, cancel_event)
+        if config.crop is not None:
+            y0, y1, x0, x1 = config.crop
+            shape = y1 - y0, x1 - x0
+        if _tile_merge(config, len(files), shape[0] * shape[1] * 4, max(peaks.values())):
+            return _merge_tiles(files, config, shape, cancel_event, update, stage, label)
     crop = {"crop": config.crop} if config.crop is not None else {}
     for index, file_path in enumerate(files):
         _check_cancelled(cancel_event)

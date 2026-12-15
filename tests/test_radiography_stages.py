@@ -151,3 +151,67 @@ def test_align_each_group_before_normalization_with_native_detector_spots(tmp_pa
         state = normalized.state
     with pytest.raises(ValueError, match="outside the detector crop"):
         run_reduction(replace(config, crop=(0, 10, 0, 20)))
+
+
+def test_all_groups_reuse_and_invalidation(tmp_path, monkeypatch):
+    y, x = np.indices((66, 80))
+    white = 200 - 50 * np.exp(-((y-24)**2 + (x-20)**2) / 8)
+    config = ReductionConfig(
+        (_write(tmp_path / "white.tif", white),),
+        (_write(tmp_path / "dark.tif", np.full_like(white, 10)),),
+        tuple(_write(tmp_path / f"{name}_{i}.tif", np.roll(white, shift, axis=0) / 2 + i)
+              for name, shift in (("a", 2), ("b", -3)) for i in range(2)),
+        merge_method="mean", gamma_filter=False, crop=(1, 62, 3, 74),
+        white_alignment={"points_yx": [[24, 20]], "half": 8, "smooth_sigma": 1., "subpixel": False},
+        dose_normalization=True, dose_roi=(5, 4, 6, 6), denoise_method="tv",
+        denoise_params={"sigma": .025}, normalized_filter={"enabled": True, "size": 3, "dif": .1},
+    )
+    expected = run_reduction(config)
+    cache = {}
+    stages.process_all_groups(config, "merge", cache)
+    assert len(cache) == 4
+    assert all(isinstance(v.array, np.memmap) for v in cache.values())
+    monkeypatch.setattr(stages, "_merge_files", lambda *a, **kw: pytest.fail("repeat merge"))
+    for step in stages.RADIOGRAPHY_STAGES[2:]:
+        stages.process_all_groups(config, step, cache)
+    actual = run_reduction(config, stage_cache=cache)
+    for name, product in expected.products.items():
+        result = actual.products[name]
+        for key in ("combined", "transmission", "denoised_transmission", "attenuation"):
+            np.testing.assert_allclose(getattr(result, key), getattr(product, key))
+        assert result.dose_scale == product.dose_scale
+        assert result.normalization_diagnostics == product.normalization_diagnostics
+        assert result.attenuation is cache[name, "sample", "attenuation"].array
+    changed = run_reduction(replace(config, normalized_filter=None), stage_cache=cache)
+    assert actual.products["a"].combined is changed.products["a"].combined
+    assert actual.products["a"].attenuation is not changed.products["a"].attenuation
+
+
+@pytest.mark.parametrize("method", ["median", "mad", "mad_adaptive"])
+def test_tile_merge_matches_full_image(tmp_path, method, monkeypatch):
+    import neutron_imaging_gui.processing as processing
+
+    rng = np.random.default_rng(7)
+    files = tuple(_write(tmp_path / f"sample_{i}.tif", rng.normal(100, 10, (133, 99)))
+                  for i in range(5))
+    config = ReductionConfig((), (), files, normalize=False, crop=(7, 131, 2, 93),
+                             merge_method=method, gamma_filter=False)
+    expected = run_reduction(config).products["sample"].combined
+    monkeypatch.setattr(processing, "SMALL_INPUT_BYTES", 1)
+    actual = run_reduction(config).products["sample"].combined
+    np.testing.assert_allclose(actual, expected, rtol=1e-6)
+
+
+def test_counts_steps_ignore_unused_references(tmp_path):
+    sample = np.arange(100, dtype=np.float32).reshape(10, 10)
+    config = ReductionConfig(
+        ("missing-white.tif",), ("missing-dark.tif",),
+        (_write(tmp_path / "sample.tif", sample),),
+        normalize=False, gamma_filter=False, crop=(2, 8, 3, 7),
+    )
+    cache = {}
+    for stage in ("crop", "merge", "raw_filter"):
+        stages.process_all_groups(config, stage, cache)
+    result = run_reduction(config, stage_cache=cache)
+    np.testing.assert_array_equal(result.products["sample"].combined, sample[2:8, 3:7])
+    assert result.white is None and result.dark is None

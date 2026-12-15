@@ -33,7 +33,7 @@ def analysis(tmp_path):
         spacing_mm=(0.25, 0.5), initial_roi=(2, 1, 3, 2),
     )
     counts = RadiographyAnalysisSource.from_reduction(
-        "A", "sample", "Combined sample", 50 * image, manifest, crop=[6, 13, 10, 19],
+        "A", "sample", "Merged counts", 50 * image, manifest, crop=[6, 13, 10, 19],
     )
     dialog = RadiographyAnalysisDialog(
         (source, counts), output_dir=tmp_path, source_groups=((path,),),

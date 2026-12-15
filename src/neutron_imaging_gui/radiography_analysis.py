@@ -23,7 +23,7 @@ from .workspace_widgets import COLORS, ImageCanvas, plot_widget
 
 
 _PRODUCTS = {
-    "Combined sample": ("combined", "Detector counts"),
+    "Merged counts": ("combined", "Detector counts"),
     "White field": ("white", "Detector counts"),
     "Dark field": ("dark", "Detector counts"),
     "Transmission": ("transmission", "Transmission"),
@@ -162,7 +162,7 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
                        else {**self._display, "limits": None, "raw": False})
             self.levels.restore(self._display_by_quantity.get(source.units, initial))
             self._display_quantity = source.units
-        self.levels.set_images(other.image for other in self._sources if other.units == source.units)
+        self.levels.set_images([source.image])
         self.status.clear()
         self._update_profile()
 

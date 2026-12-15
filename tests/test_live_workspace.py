@@ -550,7 +550,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(len(names), 2)
         w.compare_check.setChecked(True)
         w.left_group_combo.setCurrentText(names[1])
-        w.left_product_combo.setCurrentText("Combined sample")
+        w.left_product_combo.setCurrentText("Merged counts")
         w.right_group_combo.setCurrentText(names[0])
         w.product_combo.setCurrentText("Attenuation")
         w.radiography_viewer.levels.set_limits(-0.1, 2)
@@ -696,6 +696,47 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertIsNone(w._live_task)
         self.assertIs(w._live_result, result)
 
+    def test_guided_radiography_all_groups_and_backtracking(self):
+        w = self.window
+        w.add_source_paths("white", [self.write("white.tif", 100)])
+        w.add_source_paths("projections", [self.write("one_0.tif", 25), self.write("two_0.tif", 50)])
+        w.set_stage("Process", "Radiography")
+        panel = self.select_radiography_step("crop")
+
+        def automatic_preview():
+            deadline = time.monotonic() + 3
+            while panel.timer.isActive() and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(.01)
+            self.wait_for_task()
+            self.assertIsNotNone(panel.canvases[0].image, w.live_status.text())
+
+        automatic_preview()
+        self.assertFalse(panel.crop_row.isHidden())
+        for field, value in zip(panel.crop_fields, (2, 22, 3, 20)):
+            field.setValue(value)
+        for step in ("crop", "merge", "raw_filter", "alignment", "normalize", "dose",
+                     "normalized_filter", "denoise", "attenuation"):
+            self.assertEqual(panel.selected_stage(), step, w.live_status.text())
+            panel.process_step.click()
+            self.wait_for_task()
+            if step == "crop":
+                self.assertEqual(w.session["pipeline"]["radiography_crop"], [2, 22, 3, 20])
+            if step == "merge":
+                self.assertIn(("two", "sample", "merge"), w._radiography_step_state)
+        self.assertEqual(w.stage, "Review", w.live_status.text())
+        self.assertEqual(list(w._live_result.products), ["one", "two"])
+        w.set_stage("Process", "Radiography")
+        panel.mode.setCurrentIndex(1)
+        with mock.patch("neutron_imaging_gui.radiography_stages._merge_files",
+                        side_effect=AssertionError("unexpected repeat merge")):
+            self.select_radiography_step("normalize")
+            panel.sample.setCurrentText("two")
+            automatic_preview()
+            np.testing.assert_allclose(panel.canvases[1].image, .5)
+            self.assertEqual(panel.canvases[1].image.shape, (20, 17))
+            self.assertTrue(panel.process_step.isHidden())
+
     def test_radiography_alignment_preview_settings_and_reduction(self):
         w = self.window
         w.resize(1280, 760)
@@ -715,6 +756,8 @@ class LiveWorkspaceTests(unittest.TestCase):
         panel.preview_step.click()
         self.wait_for_task()
         self.app.processEvents()
+        default = panel.norm_canvases[0].image.copy()
+        self.assertIsNone(panel.norm_canvases[1].image)
         event = mock.Mock()
         event.button.return_value = QtCore.Qt.LeftButton
         event.double.return_value = False
@@ -725,8 +768,11 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertTrue(controls.enabled_check.isChecked())
         controls.half.setValue(8)
         controls.subpixel.setChecked(False)
-        panel.preview_step.click()
+        self.assertTrue(panel.timer.isActive())
+        panel.timer.timeout.emit()
         self.wait_for_task()
+        np.testing.assert_array_equal(panel.norm_canvases[0].image, default)
+        np.testing.assert_allclose(panel.norm_canvases[1].image, .5, atol=1e-6)
         self.assertIn("Y +2.000", panel.status.text())
         path = self.root / "align.json"
         with mock.patch.object(QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(path), "")):
@@ -1309,7 +1355,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(w.stage, "Review")
         w.compare_check.setChecked(True)
         w.left_group_combo.setCurrentText("left")
-        w.left_product_combo.setCurrentText("Combined sample")
+        w.left_product_combo.setCurrentText("Merged counts")
         w.right_group_combo.setCurrentText("right")
         w.product_combo.setCurrentText("Transmission")
         w.pixel_spin.setValue(0.2)
@@ -1317,6 +1363,10 @@ class LiveWorkspaceTests(unittest.TestCase):
 
         def export(popup):
             self.assertEqual(popup.source.product_name, "right_transmission")
+            self.assertEqual({s.product_name for s in popup._sources}, {
+                "reference_white", "left_combined", "left_transmission", "left_attenuation",
+                "right_combined", "right_transmission", "right_attenuation",
+            })
             self.assertEqual(popup.source.spacing_mm, (0.2, 0.2))
             self.assertEqual(popup.levels.gamma, 1.8)
             popup._write_export(self.root / "right.tif", "image")
@@ -1333,6 +1383,48 @@ class LiveWorkspaceTests(unittest.TestCase):
                 metadata = json.loads(saved.pages[0].description)
             self.assertEqual(metadata["native_pixel_origin_xy"], [5, 3])
             self.assertEqual(metadata["source_inputs"]["sample"][0]["path"], path)
+
+    def set_inline_roi(self, x, y, width, height):
+        panel = self.select_radiography_step("dose")
+        if panel.dose.grid is None:
+            panel.preview_step.click()
+            self.wait_for_task()
+        panel.dose._place(x, y, x+width, y+height)
+        panel.dose.commit()
+        panel.preview_step.click()
+        self.wait_for_task()
+
+    def test_radiography_group_dose_override_roundtrip(self):
+        from neutron_imaging_gui.radiography_settings import encode_settings, load_settings
+
+        w = self.window
+        w.add_source_paths("white", [self.write("white.tif", 100)])
+        image = np.full((48, 64), 50, np.float32)
+        image[10:25, 10:25] = 100
+        tifffile.imwrite(self.root / "b.tif", image)
+        w.add_source_paths("projections", [self.write("a.tif", 75), self.root / "b.tif"])
+        w.set_stage("Process", "Radiography")
+        self.set_inline_roi(1, 1, 4, 4)
+        panel = w.radiography_process
+        panel.slider.setValue(1)
+        panel.preview_step.click()
+        self.wait_for_task()
+        panel.dose.individual.setChecked(True)
+        self.set_inline_roi(12, 13, 5, 5)
+        path = self.root / "settings.json"
+        path.write_text(encode_settings(w._radiography_settings_snapshot()))
+        saved = load_settings(path)
+        self.assertEqual(saved["pipeline"]["radiography_dose_rois"], {"b": [12, 13, 5, 5]})
+        self.assertEqual(saved["dose_roi"], [1, 1, 4, 4])
+        panel.dose.reset.click()
+        self.assertEqual(panel.canvases[0].roi_bounds(), (1, 1, 4, 4))
+        w._use_radiography_settings({"settings": saved})
+        w.run_radiography()
+        self.wait_for_task()
+        products = w._live_result.products
+        self.assertAlmostEqual(products["a"].dose_scale, .75)
+        self.assertAlmostEqual(products["b"].dose_scale, 1.)
+        self.assertEqual(products["b"].normalization_diagnostics["dose_roi_used_native"], [12, 13, 5, 5])
 
     def test_radiography_dose_roi_previews_normalized_sample_groups_before_reduction(self):
         self.window.add_source_paths("white", [self.write("white.tif", 100)])
@@ -1361,14 +1453,20 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.window.run_radiography()
         self.assertIsNone(self.window._live_task)
         self.assertIn("Set open-beam ROI", self.window.live_status.text())
-        rejected = self.place_roi((2, 2, 3, 3), accept=False)
-        self.assertEqual(rejected["count"], 2)
+        panel = self.select_radiography_step("dose")
+        panel.preview_step.click()
+        self.wait_for_task()
+        self.assertEqual(panel.slider.maximum(), 1)
         self.assertIsNone(self.window.session["display"].get("roi"))
-        seen = self.place_roi((1, 1, 4, 4), frames=(1,))
-        self.assertEqual(seen["first"].shape, (48, 64))
-        self.assertIn("Sample group 1 / 2 · other · pre-dose transmission", seen["title"])
-        self.assertIn("Sample group 2 / 2 · sample", seen["last_title"])
-        self.assertEqual(seen["medians"], {0: 1.5, 1: 2.0})
+        self.assertEqual(panel.canvases[0].image.shape, (48, 64))
+        self.set_inline_roi(1, 1, 4, 4)
+        self.assertIn("median 1.5", panel.dose.statistics.text())
+        panel.slider.setValue(1)
+        panel.preview_step.click()
+        self.wait_for_task()
+        self.assertEqual(panel.sample.currentText(), "sample")
+        self.assertIn("median 2", panel.dose.statistics.text())
+        self.assertEqual(panel.canvases[0].roi_bounds(), (1, 1, 4, 4))
         self.assertEqual(self.window._dose_roi_frame, "native")
         self.assertTrue(self.window.reduce_button.isEnabled())
         self.assertFalse(self.window.jobs_toggle.isChecked())
@@ -1397,8 +1495,8 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.window.add_source_paths("projections", [sample])
         self.window.set_stage("Process", "Radiography")
         self.window._set_detector_crop([2, 10, 3, 12])
-        seen = self.place_roi((1, 1, 2, 2))
-        np.testing.assert_array_equal(seen["first"], np.full((8, 9), 0.5))
+        self.set_inline_roi(1, 1, 2, 2)
+        np.testing.assert_array_equal(self.window.radiography_process.canvases[0].image, np.full((8, 9), 0.5))
         self.assertTrue(self.window.dose_check.isChecked())
         self.window.run_radiography()
         self.wait_for_task()
@@ -1473,7 +1571,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.app.processEvents()
         self.assertFalse(self.window.left_selector_panel.isHidden())
         self.assertTrue(self.window.radio_result_note.isHidden())
-        self.window.left_product_combo.setCurrentText("Combined sample")
+        self.window.left_product_combo.setCurrentText("Merged counts")
         self.window.right_group_combo.setCurrentText("b")
         self.window.product_combo.setCurrentText("Attenuation")
         np.testing.assert_array_equal(self.window.image_a.image, a * 100)
@@ -1540,7 +1638,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.wait_for_task()
         self.assertEqual(w.stage, "Review", w.live_status.text())
         self.assertEqual(w.product_combo.count(), 1)
-        self.assertEqual(w.product_combo.currentText(), "Combined sample")
+        self.assertEqual(w.product_combo.currentText(), "Merged counts")
         np.testing.assert_array_equal(w.image_b.image, 12)
         dialog = BatchExportDialog(result=w._live_result, initial_directory=self.root, parent=w)
         self.assertEqual(dialog.options().categories, ("combined",))
@@ -2242,7 +2340,9 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(result.config.raw_filter["dif"], 7)
         self.assertEqual(result.config.raw_filter["backend"], "scipy")
         self.assertEqual(result.config.normalized_filter["threshold"], 9)
-        self.place_roi((1, 2, 4, 5))
+        self.window.set_stage("Process", "Radiography")
+        self.set_inline_roi(1, 2, 4, 5)
+        self.window.set_stage("Review", "Radiography")
         self.window.session_path = self.root / "radio.json"
         self.assertTrue(self.window.save_workspace())
         cache = self.window.session["radiography_cache"]

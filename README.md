@@ -81,11 +81,15 @@ See [radiography denoising](docs/radiography-denoising.md).
 Radiography uses **Dataset → Process → Review → Export**. In Dataset, choose
 whether to include subfolders. In **Process → Overview**, check the sample groups,
 load or save processing settings, or choose **Process dataset** to run all groups
-in memory. By default, repeated exposures share a sample name and scan UID.
+with temporary disk storage. By default, repeated exposures share a sample name and scan UID.
 **Same name across UIDs** combines scans of the same sample.
-Use **Preview step** to inspect a selected group before and after a step.
+Choose **Configure all steps** to set up the full recipe, or **Step by step**
+to preview the selected group and **Process and continue** for all groups.
+Return to earlier tabs to inspect each result. Crop directly on the detector image.
 Optional **Align** uses shared detector defects to shift the merged white field
-for each sample before normalization.
+for each sample before normalization. In **Dose**, draw an open-beam ROI on
+the pre-dose image and scrub through the groups. Use **This group only** to
+adjust its position for individual samples.
 **Save variant…** runs all steps on one group. **Compare variants…** shows the
 signed difference when the sample exposures and detector grids match.
 In Review, each image has its own sample and product selector

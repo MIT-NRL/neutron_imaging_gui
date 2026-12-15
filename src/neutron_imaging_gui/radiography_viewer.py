@@ -6,7 +6,7 @@ from .view_navigation import LinkedImageViews
 
 _QUANTITY = {
     "Raw detector image": "counts",
-    "Combined sample": "counts",
+    "Merged counts": "counts",
     "White field": "counts",
     "Dark field": "counts",
     "Transmission": "transmission",

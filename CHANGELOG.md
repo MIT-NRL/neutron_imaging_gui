@@ -4,6 +4,16 @@ Notable user-facing changes are recorded here. This project is still evolving,
 so early releases summarize major capabilities rather than every interface
 adjustment.
 
+## Unreleased
+
+- Run radiography for all groups at once or advance one step at a time.
+  Revisit intermediate results in the same session.
+- Crop, inspect white-field alignment and draw shared or per-group dose
+  regions in the main window. Browse groups with the sample slider.
+- Merge large mappable TIFFs in row blocks and use temporary disk storage
+  for intermediate results. Keep native resolution for analysis and export.
+- Choose any processed group, merged counts or reference in Analyze and export.
+
 ## 0.3.0 - 2026-12-15
 
 - Review all radiography steps in Overview, reuse portable JSON settings,

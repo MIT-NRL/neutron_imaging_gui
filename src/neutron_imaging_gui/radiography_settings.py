@@ -56,17 +56,28 @@ def validate_alignment_controls(settings, *, draft=False):
     validate_white_alignment(options, draft=draft or not enabled)
 
 
+def validate_dose_overrides(overrides):
+    if not isinstance(overrides, dict):
+        raise ValueError("Expected dose regions keyed by sample group.")
+    for name, region in overrides.items():
+        if (not isinstance(name, str) or not name or not isinstance(region, list)
+                or any(type(v) is not int or v < 0 for v in region)):
+            raise ValueError("Expected native pixel bounds for each sample group.")
+        _validate_roi(region)
+
+
 def _validate(settings):
     from neutron_imaging_tools.denoising import validate_denoising
 
     if set(settings) != {"pipeline", "dose_roi"}:
         raise ValueError("Expected a radiography pipeline and dose ROI.")
     pipe = settings["pipeline"]
-    if not isinstance(pipe, dict) or set(pipe) != _FIELDS:
+    if not isinstance(pipe, dict) or set(pipe) - {"radiography_dose_rois"} != _FIELDS:
         raise ValueError("Incomplete or unknown radiography settings.")
     if any(type(pipe[key]) is not bool for key in ("outliers", "dose", "merge_all_samples", "combine_matching_scans")):
         raise ValueError("Processing switches must be true or false.")
     validate_alignment_controls(pipe["radiography_alignment"])
+    validate_dose_overrides(pipe.get("radiography_dose_rois", {}))
     if pipe["merge_all_samples"] and pipe["combine_matching_scans"]:
         raise ValueError("Choose one sample grouping mode.")
     if pipe["radiography_output"] not in RADIOGRAPHY_OUTPUTS:

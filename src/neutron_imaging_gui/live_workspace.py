@@ -278,9 +278,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             box.currentTextChanged.connect(self._radiography_view_changed)
         self.compare_check.toggled.connect(self._radiography_view_changed)
         self.radio_crop_group, crop_form = form_group("Radiography detector crop")
-        self.radio_crop_button = button("Detector crop…", self._edit_detector_crop)
+        self.radio_crop_button = button("Apply rectangle", lambda: self.radiography_process.apply_crop())
+        self.radio_crop_reset = button("Full detector", lambda: self.radiography_process.apply_crop(reset=True))
         self.radio_crop_summary = label("Full detector · crop disabled", muted=True)
+        crop_form.addRow(label("Drag the rectangle on the full detector, then apply it to all images.", muted=True))
         crop_form.addRow(self.radio_crop_button)
+        crop_form.addRow(self.radio_crop_reset)
         crop_form.addRow(self.radio_crop_summary)
         self.image_inspector.layout().insertWidget(1, self.radio_crop_group)
         self.radio_result_note = label("", muted=True)
@@ -319,7 +322,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._radio_dose_widgets = [self.dose_check, self.roi_readout]
         self._radio_dose_widgets += [w for w in self._radio_reference_group.findChildren(QtWidgets.QPushButton) if "ROI" in w.text()]
         for widget in self._radio_dose_widgets[2:]:
-            widget.setText("Set open-beam ROI…")  # Same name and dialog as tomography.
+            widget.setText("Draw open-beam ROI")
         self.radiography_dose_group, dose_form = form_group("Normalization and dose")
         # Preserve the existing ROI action and the signal connections on its controls.
         for widget in (self.radio_output_combo, self.dose_check, *self._radio_dose_widgets[2:], self.roi_readout):
@@ -991,6 +994,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self._collapse_off_steps()
             if self.mode == "Radiography" and self.stage == "Process":
                 self.radiography_process.sync_settings()
+                self.radiography_process.settings_changed()
 
     def _radiography_denoise_settings(self, expert):
         method = self.radiography_denoise_method.currentData()
@@ -1044,6 +1048,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.mark_dirty()
         if self._live_ready:
             self._apply_live_state()
+            self.radiography_process.settings_changed()
 
     def _filter_control_settings(self, stage):
         controls = getattr(self, f"{stage}_filter_controls")
@@ -1493,6 +1498,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 if self.stage == "Trials":
                     self.page_heading.setText("Reconstruction tuning")
             self._apply_live_state()
+            if self.mode == "Radiography" and self.stage == "Process":
+                self.radiography_process._schedule()
             if getattr(self, "_tree_mode", None) != self.mode:
                 self._rebuild_tree()
             self._refresh_gallery()
@@ -1662,7 +1669,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             "SCIENTIFIC DATA" if prepared or self._live_result else "RAW TIFF DATA"
         )
         self.demo_status.setText("Read-only sources")
-        self.page_context.setText("Scientific workspace · operations run only when requested")
+        self.page_context.setText(
+            "Inspect each step or run the full recipe from Overview."
+            if self.mode == "Radiography" and self.stage == "Process"
+            else "Scientific workspace · operations run only when requested"
+        )
         has_samples = bool(self.session["sources"]["projections"])
         has_white = bool(self.session["sources"]["white"])
         has_dark = bool(self.session["sources"]["dark"])
@@ -2121,6 +2132,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             if "Processing controls are a preview" in widget.text():
                 widget.hide()
         self.radio_crop_button.setEnabled(self._live_task is None and bool(self.session["sources"]["projections"]))
+        self.radio_crop_reset.setEnabled(self.radio_crop_button.isEnabled())
         crop = self.session["pipeline"].get("radiography_crop")
         self.radio_crop_summary.setText(f"Native Y, X: {crop} (exclusive maxima)" if crop else "Full detector · crop disabled")
         self.radiography_process.sync_settings()
@@ -2473,6 +2485,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 message += " " + self._backend().local_memory_summary(self.memory_spin.value())
                 message += ". See View → Resource budget."
             self.live_status.setText(message)
+            if self.mode == "Radiography" and self.stage == "Process":
+                self.radiography_process.status.setText(message)
             self.log(message)
         elif callback is not None:
             self.live_progress.setValue(100)
@@ -2582,6 +2596,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.session.pop("radiography_cache", None)
         self.session.pop("radiography_replay", None)
         self.session.pop("radiography_result_settings", None)
+        self.session["pipeline"].pop("radiography_dose_rois", None)
         self.session.pop("radiography_variants", None)
         self.session["display"].pop("radiography_process_step", None)
         self._radiography_step_state = self._radiography_step_session = None
@@ -2743,7 +2758,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             display,
         )
 
-    def _radiography_config(self, *, preview=False, through=None):
+    def _radiography_config(self, *, preview=False, through=None, placing_dose=False):
         """Reduction settings from the controls; shared by Process and ROI placement."""
         roi = self.session["display"].get("roi")
         pipeline = self.session["pipeline"]
@@ -2759,9 +2774,21 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
         effective_resources = resolve_local_resources(self._resources(), process_cap=True)
         dose = normalize and not preview and "dose" in included_steps and self.dose_check.isChecked()
+        overrides = pipeline.get("radiography_dose_rois", {})
+        if placing_dose:
+            # The left pane must remain available before the first ROI is set
+            # or after moving the crop away from a previous open-beam region.
+            region = overrides.get(self.radiography_process.sample.currentText(), roi)
+            crop = pipeline.get("radiography_crop")
+            if self._dose_roi_frame != "native" or not region:
+                dose = False
+            elif crop:
+                x, y, width, height = region
+                if x >= crop[3] or y >= crop[1] or x+width <= crop[2] or y+height <= crop[0]:
+                    dose = False
         if dose and (self._dose_roi_frame != "native" or not roi):
             raise ValueError(
-                "Use Set open-beam ROI… to place the dose ROI on normalized transmission first."
+                "Set open-beam ROI on the left image in Dose first."
             )
         alignment = self.radiography_process.alignment.settings()
         enabled = alignment.pop("enabled")
@@ -2796,6 +2823,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             denoise_params=denoise_params,
             dose_normalization=dose,
             dose_roi=tuple(int(v) for v in roi) if roi and not preview else None,
+            dose_rois={name: tuple(bounds) for name, bounds in overrides.items()} if dose and overrides else None,
             crop=pipeline.get("radiography_crop"),
         )
         return config, effective_resources
@@ -2807,6 +2835,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             "outliers": self.outlier_check.isChecked(),
             "dose": self.dose_check.isChecked(),
             "radiography_crop": deepcopy(pipeline.get("radiography_crop")),
+            "radiography_dose_rois": deepcopy(pipeline.get("radiography_dose_rois", {})),
             "radiography_output": self.radio_output_combo.currentText(),
             "radiography_alignment": self.radiography_process.alignment.settings(),
             "merge_all_samples": self.radio_grouping.currentData() == "all",
@@ -2892,10 +2921,15 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             message = f"Loaded {Path(name).name} · Check crop and ROI on this detector."
         self.live_status.setText(message)
 
-    def preview_radiography_step(self, stage, comparison="sample"):
+    def _stage_cache(self):
+        if self._radiography_step_session is self.session and self._radiography_step_state:
+            return self._radiography_step_state.copy()
+        return {}
+
+    def preview_radiography_step(self, stage, comparison="sample", *, advance=False):
         from neutron_imaging_tools.resources import resource_context
 
-        from .radiography_stages import process_radiography_stage
+        from .radiography_stages import process_all_groups, process_radiography_stage
 
         if self.session["demo"] or self._live_task is not None or self.mode != "Radiography":
             return
@@ -2903,33 +2937,42 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if not paths:
             return
         try:
-            config, resources = self._radiography_config(through=stage)
+            config, resources = self._radiography_config(through=stage, placing_dose=stage == "dose" and not advance)
             settings = self._radiography_settings_snapshot()
         except (ValueError, MemoryError, RuntimeError) as exc:
+            self.radiography_process.status.setText(str(exc))
             self.live_status.setText(str(exc))
             return
         session = self.session
-        state = self._radiography_step_state if self._radiography_step_session is session else None
+        cache = self._stage_cache()
         step = stage.replace("_", " ")
 
         def run(progress, cancel):
             with resource_context(resources):
+                if advance:
+                    process_all_groups(config, stage, cache, progress, cancel)
                 return process_radiography_stage(
-                    config, stage, sample=sample, comparison=comparison, state=state,
-                    progress=progress, cancel_event=cancel,
+                    config, stage, sample=sample, comparison=comparison, cache=cache,
+                    progress=None if advance else progress, cancel_event=cancel,
                 )
 
         def show(result):
             if self.session is not session or self.radiography_process.selected_files() != (sample, paths):
                 return
             self._radiography_step_session = session
-            self._radiography_step_state = result.state
+            self._radiography_step_state = cache
             self.radiography_process.stage_result(
                 sample, stage, comparison, replace(result, state=None), settings=settings,
             )
             self.live_status.setText(result.message)
 
-        self._start_operation(f"Previewing {step} · {sample}…", run, show, show_activity=False)
+            if advance:
+                self.radiography_process.continue_after(stage)
+                self.live_status.setText(f"{step.capitalize()} complete for {len(config.sample_groups())} groups.")
+
+        title = f"Processing {step} for all groups…" if advance else f"Previewing {step} · {sample}…"
+        self.radiography_process.status.setText(title)
+        self._start_operation(title, run, show, show_activity=False)
 
     def use_radiography_step_settings(self, stage, settings):
         """Restore the compared step without replacing choices in other tabs."""
@@ -2941,7 +2984,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             "raw_filter": (("outliers", "raw_filter"), "outliers"),
             "alignment": (("radiography_alignment",), None),
             "normalize": (("radiography_output",), None),
-            "dose": (("dose",), None),
+            "dose": (("dose", "radiography_dose_rois"), None),
             "normalized_filter": (("normalized_filter",), "normalized_outliers"),
             "denoise": (("radiography_denoise",), "denoise_params"),
         }.get(stage, ((), None))
@@ -3046,6 +3089,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
     def _use_radiography_settings(self, variant):
         settings = variant["settings"]
         self.session["pipeline"].pop("radiography_alignment", None)
+        self.session["pipeline"].pop("radiography_dose_rois", None)
         self.session["pipeline"]["combine_matching_scans"] = False
         self.session["pipeline"].update(deepcopy(settings["pipeline"]))
         roi = settings.get("dose_roi")
@@ -3097,7 +3141,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             if cache_root is None:
                 self.live_status.setText("Processing cancelled. No result folder selected.")
                 return
-        self._radiography_step_state = None
+        stage_cache = self._stage_cache()
 
         def reduce(progress, cancel):
             from .processing import save_latest_reduction
@@ -3106,7 +3150,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
             with resource_context(effective_resources):
                 result = run_reduction(config, progress=progress, cancel_event=cancel,
-                                       interactive=True)
+                                       interactive=True, stage_cache=stage_cache)
                 cache = None
                 if cache_root is not None:
                     progress(0.99, "Saving radiography result…")
@@ -3115,6 +3159,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
         def reduced(value):
             result, cache = value
+            self._radiography_step_session = self.session
+            self._radiography_step_state = stage_cache
+            self.radiography_process.completed_all()
             self.session["radiography_result_settings"] = settings
             self.session.pop("radiography_replay", None)
             if cache is None and result.replay is not None:
@@ -3137,11 +3184,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 self.session["display"].pop("roi", None)
                 self._dose_roi_frame = None
                 self.roi_readout.setText(
-                    "Use Set open-beam ROI… in Process to enable dose correction."
+                    "Draw an open-beam ROI on the left image in Dose."
                 )
             self._update_real_product_choices()
             self.frame_slider.setRange(0, max(0, len(result.products) - 1))
-            self.product_combo.setCurrentText("Transmission" if normalize else "Combined sample")
+            self.product_combo.setCurrentText("Transmission" if normalize else "Merged counts")
             self.compare_check.setChecked(False)
             self.set_stage("Review", "Radiography")
             self.refresh_images()
@@ -3153,7 +3200,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 + ("normalized with dark correction" if result.dark_correction_applied else
                    "normalized without dark correction" if normalize else "merged detector counts")
                 + (" · reprocess on reopen" if "radiography_replay" in self.session else
-                   " · in memory only" if cache is None else "")
+                   " · session only" if cache is None else "")
             )
 
         self._start_operation(
@@ -3168,7 +3215,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return
         radiography = self._live_result is not None and self.mode == "Radiography"
         choices = (
-            ["Transmission", "Attenuation", "Combined sample", "White field"]
+            ["Transmission", "Attenuation", "Merged counts", "White field"]
             if radiography
             else ["Transmission", "Attenuation"]
             if self._dataset
@@ -3176,7 +3223,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         )
         if radiography:
             if self._live_result.white is None:
-                choices = ["Combined sample"]
+                choices = ["Merged counts"]
             elif not any(p.attenuation is not None for p in self._live_result.products.values()):
                 choices.remove("Attenuation")
         if radiography and any(getattr(p, "denoised_transmission", None) is not None
@@ -3188,6 +3235,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             key = "left_product" if box is self.left_product_combo else "right_product"
             current = (self.session["display"].get(key, box.currentText())
                        if radiography and not self._radio_selections_restored else box.currentText())
+            if radiography and current == "Combined sample":
+                current = "Merged counts"
             box.blockSignals(True)
             box.clear()
             box.addItems(choices)
@@ -3276,7 +3325,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 arrays = {
                     "Transmission": product.transmission,
                     "Attenuation": product.attenuation,
-                    "Combined sample": product.combined,
+                    "Merged counts": product.combined,
                     "White field": self._live_result.white,
                     "Dark field": self._live_result.dark,
                     "Denoised transmission": denoised,
@@ -3547,92 +3596,15 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self._edit_radiography_dose_roi()
 
     def _edit_radiography_dose_roi(self):
-        """Place the dose ROI on each group's normalized transmission, in a dialog.
-
-        Same editor as tomography, without rotation: one frame per sample group.
-        The ROI is stored in native detector pixels, as the reduction expects.
-        """
-        from .dose_roi_dialog import DoseRoiDialog
-        from .processing import RadiographyRoiPreview
-
-        try:
-            config, resources = self._radiography_config(preview=True)
-            config.validate()
-        except (ValueError, MemoryError, RuntimeError) as exc:
-            self.live_status.setText(str(exc))
-            return
-        groups = tuple(config.sample_groups())
-        selected, _ = self.radiography_process.selected_files()
-        index = groups.index(selected) if selected in groups else 0
-        holder = {}
-        stored = self.session["display"].get("roi") if self._dose_roi_frame == "native" else None
-        crop = config.crop
-        offset = (crop[2], crop[0]) if crop else (0, 0)
-        current = stored
-        if stored and crop:
-            x0, y0 = max(stored[0], crop[2]), max(stored[1], crop[0])
-            x1 = min(stored[0] + stored[2], crop[3])
-            y1 = min(stored[1] + stored[3], crop[1])
-            current = [x0 - offset[0], y0 - offset[1], x1 - x0, y1 - y0] if x1 > x0 and y1 > y0 else None
-
-        def load(i):
-            def work(_progress, cancel):
-                from neutron_imaging_tools.resources import resource_context
-
-                with resource_context(resources):
-                    if "source" not in holder:
-                        holder["source"] = RadiographyRoiPreview(config, cancel_event=cancel)
-                    return holder["source"].transmission(i, cancel_event=cancel)
-            return work
-
-        def open_editor(preview):
-            dialog = DoseRoiDialog(preview, current, self, text=DoseRoiDialog.RADIOGRAPHY)
-            state = {"task": None, "pending": None, "closed": False}
-
-            def request(i):
-                if state["closed"]:
-                    return
-                if state["task"] is not None:
-                    state["pending"] = i
-                    return
-                task = _Task(load(i))
-                state["task"] = task
-                dialog.status.setText(f"Normalizing sample group {i + 1}…")
-                task.signals.finished.connect(finished)
-                self._load_pool.start(task)
-
-            def finished(result, error):
-                state["task"] = None
-                if state["closed"]:
-                    return
-                if error is not None:
-                    dialog.status.setText(str(error))
-                elif result["index"] == dialog.frames.value():
-                    dialog.show_projection(result)
-                pending, state["pending"] = state["pending"], None
-                if pending is not None:
-                    request(pending)
-
-            dialog.projectionRequested.connect(request)
-            accepted = dialog.exec() == QtWidgets.QDialog.Accepted
-            state["closed"] = True
-            if state["task"] is not None:
-                state["task"].cancel.set()
-            if accepted:
-                x, y, width, height = dialog.roi()
-                self.session["display"]["roi"] = [x + offset[0], y + offset[1], width, height]
-                self._dose_roi_frame = "native"
-                self.roi_readout.setText(
-                    f"Open-beam ROI x={x}, y={y} · {width} × {height} px"
-                    + (" (within detector crop)" if crop else ""))
-                self.dose_check.setChecked(True)
-                self.mark_dirty()
-                self.live_status.setText("Open-beam ROI set. Preview the Dose step to inspect the correction.")
-                self._apply_live_state()
-            dialog.deleteLater()
-
-        self._start_operation("Normalizing a sample group for open-beam ROI placement…",
-                              load(index), open_editor, show_activity=False)
+        panel = self.radiography_process
+        if self.stage != "Process":
+            self.set_stage("Process", "Radiography")
+        panel.view_mode.setCurrentIndex(0)
+        panel.open_step("dose")
+        if panel.dose.grid is not None:
+            panel.dose.start_drawing()
+        else:
+            panel._preview()
 
     def _edit_tomography_dose_roi(self):
         """Place the open-beam ROI on pre-dose transmission, scrubbing every view."""
@@ -3808,6 +3780,29 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 "A", self.left_group_combo.currentText(), self.left_product_combo.currentText(), self.image_a.image,
                 manifest, crop=config.crop, spacing_mm=spacing, initial_roi=current_roi,
             ))
+        # Keep the displayed panes first, then offer every stored plane by
+        # reference. Do not materialize denoising differences for every group.
+        seen = {source.product_name for source in sources}
+
+        def add_source(group, kind, array):
+            if array is None:
+                return
+            source = RadiographyAnalysisSource.from_reduction(
+                "Result", group, kind, array, manifest, crop=config.crop,
+                spacing_mm=spacing, initial_roi=current_roi,
+            )
+            if source.product_name not in seen:
+                sources.append(source)
+                seen.add(source.product_name)
+
+        for name, product in result.products.items():
+            add_source(name, "Merged counts", product.combined)
+            add_source(name, "Transmission", product.transmission)
+            add_source(name, "Denoised transmission", product.denoised_transmission)
+            add_source(name, "Attenuation", product.attenuation)
+        add_source("", "White field", result.white)
+        if result.dark_correction_applied:
+            add_source("", "Dark field", result.dark)
         output = self._radiography_directory()
         protected = [output / "reductions", output / "checkpoints"]
         if self._real_run_dir:
@@ -5656,7 +5651,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             product = self._live_result.products[value[1]]
             self.right_group_combo.setCurrentText(value[1])
             self.product_combo.setCurrentText("Transmission" if product.transmission is not None else
-                                              "Combined sample")
+                                              "Merged counts")
             self.refresh_images()
             self.mark_dirty()
             return
@@ -6220,7 +6215,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 "Denoised transmission": "denoised_transmission",
                 "Denoising difference": "denoising_difference",
                 "Attenuation": "attenuation",
-                "Combined sample": "combined",
+                "Merged counts": "combined",
                 "White field": "white",
                 "Dark field": "dark",
             }[self.product_combo.currentText()]

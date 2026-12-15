@@ -288,16 +288,17 @@ class ComparisonDisplay(QtWidgets.QWidget):
 
     # -- images ---------------------------------------------------------------------
     def set_images(self, canvases, left, right, diff, *, titles, comparable=True, units="",
-                   outlier_map=None):
+                   outlier_map=None, shared_scale=False):
         self.canvases = tuple(canvases)
         self.comparable = comparable
+        self.shared_scale = shared_scale
         self.units = units
         self.outlier_view = outlier_map is not None
         self.outlier_legend.setVisible(self.outlier_view)
         if self.outlier_view:
             self.mixed_outliers.setVisible(bool(np.any(outlier_map == 3)))
         stats = [_statistics(array) for array in (left, right)]
-        groups = [stats, stats] if comparable else [[s] for s in stats]
+        groups = [stats, stats] if comparable or shared_scale else [[s] for s in stats]
         self.ranges, self._samples = [], []
         for group in groups:
             low = min(s[0] for s in group)
@@ -336,7 +337,7 @@ class ComparisonDisplay(QtWidgets.QWidget):
             return
         if self.raw_toggle.isChecked() and self.raw_levels is not None:
             # Raw limits are in one unit; incomparable images keep their own.
-            ranges = ([self.raw_levels] * len(self.ranges) if self.comparable
+            ranges = ([self.raw_levels] * len(self.ranges) if self.comparable or self.shared_scale
                       else [self.raw_levels, self._percentile_levels(1)])
         else:
             ranges = [self._percentile_levels(i) for i in range(len(self.ranges))]

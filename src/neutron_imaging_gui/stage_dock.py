@@ -56,6 +56,7 @@ class StageDocks:
         }.items():
             page, note = self._page(widgets)
             if stage == "Process":
+                page.layout().addWidget(panel.process_step, alignment=QtCore.Qt.AlignRight)
                 page.layout().addWidget(panel.next_step, alignment=QtCore.Qt.AlignRight)
             target = RADIOGRAPHY_NEXT.get(stage)
             if target:
@@ -177,7 +178,9 @@ class StageDocks:
         w.reduce_button.setVisible(summary)
         note = self.radiography_status["Process"]
         if not summary:
-            note.setText("Preview one group here. Return to Overview to process all groups.")
+            note.setText("Preview one group or process all groups through this step."
+                         if w.radiography_process.mode.currentIndex() == 0 else
+                         "Configure each tab, then process all groups in Overview.")
         elif not w.session["sources"]["projections"]:
             note.setText("Add sample images in Dataset.")
         elif w._radio_normalizes() and not w.session["sources"]["white"]:
