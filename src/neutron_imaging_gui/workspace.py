@@ -14,6 +14,7 @@ import pyqtgraph as pg
 import tifffile
 from qtpy import QtCore, QtGui, QtWidgets
 
+from . import __version__, package_version
 from .processing import discover_tiffs
 from .workspace_model import (
     DENOISE_METHODS, RADIOGRAPHY_STAGES, STRIPE_METHODS, DemoData, canonical_radiography_stage,
@@ -337,7 +338,7 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         view.addAction("Reset layout", self.reset_layout)
         view.addAction("Fit all images", self.fit_images, "F")
         help_menu = self.menuBar().addMenu("Help")
-        help_menu.addAction("About Neutron Imaging", self.about_preview)
+        help_menu.addAction("About Neutron Imaging", self.show_about)
 
     def _build_project(self):
         self.project_panel = QtWidgets.QFrame(objectName="panel")
@@ -2328,18 +2329,44 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         )
         window.show()
 
-    def about_preview(self):
-        QtWidgets.QMessageBox.information(
-            self,
-            "Neutron Imaging workspace",
-            "Neutron radiography and tomography workspace\n\n"
-            "Radiography supports reference merging, optional dark fields, NIT filtering, "
-            "dose correction and quantitative export. Tomography supports angle inspection, "
-            "lossless checkpoints, geometry trials and local/Slurm LEAP reconstruction.\n\n"
-            "The File menu also provides an explicitly synthetic demo and the classic interface. "
-            "Scientific processing runs only when requested. See docs/real-workflows.md "
-            "and docs/workflow-audit.md for supported workflows and validation limits.",
-        )
+    def show_about(self):
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("About Neutron Imaging")
+        dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        layout = QtWidgets.QVBoxLayout(dialog)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(14)
+        heading = QtWidgets.QLabel("Neutron radiography and tomography")
+        heading.setProperty("heading", True)
+        layout.addWidget(heading)
+
+        versions = QtWidgets.QGridLayout()
+        versions.setHorizontalSpacing(22)
+        versions.setVerticalSpacing(10)
+        for row, (name, current, repository) in enumerate((
+            ("Neutron Imaging GUI", __version__, "neutron_imaging_gui"),
+            ("Neutron Imaging Tools", package_version("neutron-imaging-tools"), "NeutronImagingTools"),
+        )):
+            versions.addWidget(QtWidgets.QLabel(name), row, 0)
+            number = QtWidgets.QLabel(current)
+            number.setTextFormat(QtCore.Qt.PlainText)
+            number.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse | QtCore.Qt.TextSelectableByKeyboard)
+            versions.addWidget(number, row, 1)
+            url = f"https://github.com/MIT-NRL/{repository}"
+            link = QtWidgets.QLabel(
+                f'<a href="{url}"><span style="color: {COLORS["blue"]}">GitHub</span></a>'
+            )
+            link.setAccessibleName(f"{name} on GitHub")
+            link.setToolTip(url)
+            link.setTextInteractionFlags(QtCore.Qt.TextBrowserInteraction)
+            link.setOpenExternalLinks(True)
+            versions.addWidget(link, row, 2)
+        layout.addLayout(versions)
+
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.open()
 
     def reset_layout(self):
         self.project_action.setChecked(True)

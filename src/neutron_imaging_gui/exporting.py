@@ -6,7 +6,6 @@ from contextlib import nullcontext
 from dataclasses import asdict
 from copy import deepcopy
 from datetime import datetime, timezone
-import importlib.metadata
 import json
 import math
 from pathlib import Path
@@ -16,7 +15,7 @@ from typing import Any
 import numpy as np
 import tifffile
 
-from . import __version__
+from . import __version__, package_version
 
 
 EXPORT_SCHEMA = "neutron-imaging-gui/export-v1"
@@ -212,13 +211,6 @@ def read_tiff_metadata(path, *, opened=None) -> dict[str, Any]:
     return metadata
 
 
-def _package_version(distribution: str, fallback="unknown") -> str:
-    try:
-        return importlib.metadata.version(distribution)
-    except importlib.metadata.PackageNotFoundError:
-        return fallback
-
-
 def build_export_manifest(result, *, metadata=None) -> dict[str, Any]:
     from neutron_imaging_tools.normalization import NORMALIZATION_POLICY
 
@@ -245,9 +237,9 @@ def build_export_manifest(result, *, metadata=None) -> dict[str, Any]:
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "software": {
             "neutron_imaging_gui": __version__,
-            "neutron_imaging_tools": _package_version("neutron-imaging-tools"),
-            "numpy": _package_version("numpy", np.__version__),
-            "tifffile": _package_version("tifffile", tifffile.__version__),
+            "neutron_imaging_tools": package_version("neutron-imaging-tools"),
+            "numpy": package_version("numpy", np.__version__),
+            "tifffile": package_version("tifffile", tifffile.__version__),
         },
         "timing": {
             "processing_started_utc": result.processing_started_utc,

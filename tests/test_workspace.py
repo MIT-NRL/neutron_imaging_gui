@@ -48,6 +48,25 @@ class WorkspaceTests(unittest.TestCase):
         gc.collect()
         self.assertFalse(self.exceptions, self.exceptions)
 
+    def test_about_shows_versions_and_repository_links(self):
+        help_menu = next(a.menu() for a in self.window.menuBar().actions()
+                         if a.text().replace("&", "") == "Help")
+        about = next(a for a in help_menu.actions() if a.text() == "About Neutron Imaging")
+        with mock.patch("neutron_imaging_gui.workspace.__version__", "1.2.3"), \
+                mock.patch("neutron_imaging_gui.version", return_value="4.5.6") as lookup:
+            about.trigger()
+        lookup.assert_called_once_with("neutron-imaging-tools")
+        dialog = self.app.activeModalWidget()
+        self.assertEqual(dialog.windowTitle(), "About Neutron Imaging")
+        labels = dialog.findChildren(QtWidgets.QLabel)
+        self.assertTrue({"1.2.3", "4.5.6"} <= {label.text() for label in labels})
+        links = [label for label in labels if label.openExternalLinks()]
+        self.assertEqual(len(links), 2)
+        for link, repo in zip(links, ("neutron_imaging_gui", "NeutronImagingTools")):
+            self.assertIn(f'href="https://github.com/MIT-NRL/{repo}"', link.text())
+        dialog.findChild(QtWidgets.QDialogButtonBox).button(QtWidgets.QDialogButtonBox.Close).click()
+        self.assertFalse(dialog.isVisible())
+
     def test_geometry_uses_three_distinct_heights_and_invalidates_adoption(self):
         w = self.window
         self.assertEqual(w.stage, "Geometry")
