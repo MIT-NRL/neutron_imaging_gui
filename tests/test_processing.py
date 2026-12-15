@@ -59,6 +59,26 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(list(combined), ["sample"])
         self.assertEqual(len(combined["sample"]), 3)
 
+    def test_acquisition_grouping_keeps_sample_labels_and_normalizes_uids(self):
+        paths = ["run_1_aBCD1234_0000.tif", "run_1_abcd1234_0001.tif",
+                 "run_1_12345678_0001.tif", "run_2_abcd1234_0000.tif"]
+        self.assertEqual(list(group_repeated_files(paths)),
+                         ["run_1_12345678", "run_1_abcd1234", "run_2_abcd1234"])
+        groups = group_repeated_files(paths, combine_scans=True)
+        self.assertEqual({k: len(v) for k, v in groups.items()}, {"run_1": 3, "run_2": 1})
+
+    def test_streaming_mean_uses_bounded_memory_and_preserves_sources(self):
+        files = tuple(_write(self.temp_path / f"sample_{i:04d}.tif",
+                             np.full((64, 64), i, np.float32)) for i in range(32))
+        config = ReductionConfig(white_files=(), dark_files=(), sample_files=files,
+                                 normalize=False, merge_method="mean", gamma_filter=False,
+                                 max_memory_mb=1)
+        result = run_reduction(config)
+        np.testing.assert_array_equal(result.products["sample"].combined, 15.5)
+        np.testing.assert_array_equal(load_image(files[0]), 0)
+        with self.assertRaises(MemoryError):
+            run_reduction(replace(config, merge_method="median"))
+
     def test_counts_only_merging_filtering_checkpoint_and_export(self):
         from neutron_imaging_gui.exporting import export_reduction_batch
 

@@ -73,19 +73,20 @@ Radiography **Process → Radiography denoising** offers generic CPU/GPU BM3D,
 non-local means, BayesShrink wavelets, total variation and bilateral filtering.
 The original transmission is preserved, with denoised and signed difference
 views/exports; attenuation uses the denoised result when enabled. Dose correction
-can be enabled before the first reduction: draw its ROI on raw native frames and
-browse all exposures to confirm open beam. Raw outlier defaults are kernel5/
-auto8σ; normalized outliers independently use kernel3/auto5σ.
+can be enabled before the first reduction. Draw its ROI on pre-dose transmission
+and check the open beam across sample groups. Raw outlier defaults are a 5 px
+kernel and 8σ threshold. Transmission defaults are 3 px and 5σ.
 See [radiography denoising](docs/radiography-denoising.md).
-Radiography uses **Dataset → Process → Review → Export**. **Process** has tabs
-for Crop, Merge, Raw outliers, Normalize, Dose, Outliers on transmission,
-Denoise, Attenuation, and Summary. **Test step** and **Process step** work on
-the selected sample group. Compare a step's input and output or compare its last
-two tests from the same input. **Summary → Test current settings** saves a
-numbered full-reduction result for one complete sample group.
-**Compare saved variants…** shows any two tests and their signed difference when
-they share the sample and detector crop. Use the selected variant's settings to
-process all groups. In Review, each image has its own sample and product selector
+
+Radiography uses **Dataset → Process → Review → Export**. In Dataset, choose
+whether to include subfolders. In **Process → Overview**, check the sample groups,
+load or save processing settings, or choose **Process dataset** to run all groups
+in memory. By default, repeated exposures share a sample name and scan UID.
+**Same name across UIDs** combines scans of the same sample.
+Use **Preview step** to inspect a selected group before and after a step.
+**Save variant…** runs all steps on one group. **Compare variants…** shows the
+signed difference when the sample exposures and detector grids match.
+In Review, each image has its own sample and product selector
 and comparable images share the percentile or raw intensity controls.
 **Analyze and export…** measures an ROI profile and exports figures (PNG, PDF,
 SVG), raw TIFF or profile CSV. The batch export remains available.

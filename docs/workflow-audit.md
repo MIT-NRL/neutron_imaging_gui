@@ -136,7 +136,7 @@ in one process. The crash trace did not identify the object involved.
 | Workflow | Result |
 | --- | --- |
 | Merge and filter without references | Auto produces detector counts when samples alone are selected. **Merged counts only** also works with references loaded. The review, checkpoint, and export paths expose the products that were computed. |
-| Repeat exposures with unrelated filenames | The optional **Merge all selected sample exposures together** setting produces one sample group. Filename-based grouping remains the default. |
+| Repeat exposures with unrelated filenames | The optional **All samples together** setting produces one sample group. Filename-based grouping remains the default. |
 | Local review with optional export | Results stay in memory by default. A saved project restores the inputs and settings. Select **Keep latest result on disk for reopening** to save the latest result per output folder. |
 | Normalization without darks | A 96 × 128 native crop from three iPod radiographs and two white fields matched an independent NumPy calculation of the sample mean divided by the white mean. In a separate counts-only run, the merged array matched the raw sample mean and survived TIFF export exactly. |
 | Add a folder to an existing project | **Add folder…** appends to the active source role. **Open TIFF dataset folder…** discovers a whole dataset. An empty discovery preserves the existing selection. |

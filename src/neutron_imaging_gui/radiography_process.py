@@ -14,7 +14,9 @@ from .view_navigation import LinkedImageViews
 from .workspace_widgets import ImageCanvas
 
 
+# Keep the saved "summary" key so existing workspaces reopen on the same tab.
 _STEPS = {
+    "summary": "Overview",
     "crop": "Crop",
     "merge": "Merge",
     "raw_filter": "Raw outliers",
@@ -23,7 +25,6 @@ _STEPS = {
     "normalized_filter": "Transmission outliers",
     "denoise": "Denoise",
     "attenuation": "Attenuation",
-    "summary": "Summary",
 }
 _REFERENCE_STEPS = {"crop", "merge", "raw_filter"}
 _ADVANCED_STEPS = {"merge", "raw_filter", "normalized_filter", "denoise", "summary"}
@@ -115,17 +116,16 @@ class _StagePreview:
     comparable: bool
     message: str
     settings: dict | None
-    saved: bool
     outlier_map: np.ndarray | None
 
     @classmethod
-    def from_result(cls, result, settings, saved):
+    def from_result(cls, result, settings):
         return cls(
             result.before, result.after, result.before_title, result.after_title,
             result.input_identity,
             (result.before_shape, result.before_origin, result.before_stride),
             (result.after_shape, result.after_origin, result.after_stride),
-            result.comparable, result.message, settings, saved, getattr(result, "outlier_map", None),
+            result.comparable, result.message, settings, getattr(result, "outlier_map", None),
         )
 
     @property
@@ -140,9 +140,9 @@ class RadiographyProcess:
     def __init__(self, window):
         self.window = w = window
         self._groups = {}
+        self._group_key = None
         self._references = ()
         self._history = OrderedDict()
-        self._step_status = {}
         self._visible_comparison = None
         self._busy = False
 
@@ -167,7 +167,8 @@ class RadiographyProcess:
         self.sample.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.sample.setMinimumContentsLength(8)
         self.sample.currentTextChanged.connect(self._sample_changed)
-        header.addWidget(QtWidgets.QLabel("Sample group"))
+        self.sample_label = QtWidgets.QLabel("Sample group")
+        header.addWidget(self.sample_label)
         header.addWidget(self.sample, 1)
         self.source_label = QtWidgets.QLabel("Image source")
         self.source = QtWidgets.QComboBox()
@@ -176,6 +177,7 @@ class RadiographyProcess:
         self.source.currentIndexChanged.connect(self._show_comparison)
         header.addWidget(self.source_label)
         header.addWidget(self.source)
+        self.sample_header = header
         layout.addLayout(header)
 
         self.body = QtWidgets.QStackedWidget()
@@ -185,7 +187,7 @@ class RadiographyProcess:
         actions = QtWidgets.QHBoxLayout()
         self.view_mode = QtWidgets.QComboBox()
         self.view_mode.setAccessibleName("Radiography stage comparison mode")
-        self.view_mode.setToolTip("Compare with the input or the preceding test.")
+        self.view_mode.setToolTip("Compare with the input or the previous preview.")
         self.view_mode.addItem("Input and current output", "input")
         self.view_mode.addItem("Previous and current output", "previous")
         self.view_mode.currentIndexChanged.connect(self._show_comparison)
@@ -195,21 +197,15 @@ class RadiographyProcess:
         self.use_previous.clicked.connect(self._use_previous)
         actions.addWidget(self.use_previous)
         actions.addStretch()
-        self.test_step = QtWidgets.QPushButton("Test step")
-        self.test_step.setToolTip("Preview this step for one sample group.")
-        self.test_step.clicked.connect(lambda: w.test_radiography_step(self.selected_stage(), self.comparison()))
-        self.process_step = QtWidgets.QPushButton("Process step")
-        self.process_step.setProperty("primary", True)
-        self.process_step.setToolTip("Apply this step to the selected group in memory.")
-        self.process_step.clicked.connect(lambda: w.process_radiography_step(self.selected_stage(), self.comparison()))
+        self.preview_step = QtWidgets.QPushButton("Preview step")
+        self.preview_step.setProperty("primary", True)
+        self.preview_step.setToolTip("Run through this step for the selected group or reference.")
+        self.preview_step.clicked.connect(
+            lambda: w.preview_radiography_step(self.selected_stage(), self.comparison())
+        )
         self.next_step = QtWidgets.QPushButton("Next step", self.page)
         self.next_step.clicked.connect(lambda: self.tabs.setCurrentIndex(self._next_index))
         self.next_step.setToolTip("Open the next step without running it.")
-        self.step_actions = QtWidgets.QWidget(self.page)
-        buttons = QtWidgets.QHBoxLayout(self.step_actions)
-        buttons.setContentsMargins(0, 0, 0, 0)
-        for action in (self.test_step, self.process_step):
-            buttons.addWidget(action, 1)
         step_layout.addLayout(actions)
         self.display = ComparisonDisplay()
         step_layout.addWidget(self.display)
@@ -228,33 +224,57 @@ class RadiographyProcess:
         summary = QtWidgets.QWidget()
         summary_layout = QtWidgets.QVBoxLayout(summary)
         summary_layout.setContentsMargins(0, 0, 0, 0)
+        file_actions = QtWidgets.QHBoxLayout()
+        self.scope = QtWidgets.QLabel()
+        self.scope.setWordWrap(True)
+        file_actions.addWidget(self.scope, 1)
+        self.load_settings = QtWidgets.QPushButton("Load settings…")
+        self.load_settings.setToolTip("Apply a radiography settings file to the selected TIFFs.")
+        self.load_settings.clicked.connect(w.load_radiography_settings)
+        self.save_settings = QtWidgets.QPushButton("Save settings…")
+        self.save_settings.setToolTip("Save processing choices, crop and dose ROI as JSON.")
+        self.save_settings.clicked.connect(w.save_radiography_settings)
+        file_actions.addWidget(self.load_settings)
+        file_actions.addWidget(self.save_settings)
+        summary_layout.addLayout(file_actions)
         self.summary = QtWidgets.QTreeWidget()
         self.summary.setRootIsDecorated(False)
-        self.summary.setHeaderLabels(("Step", "Last check", "Current settings"))
+        self.summary.setHeaderLabels(("Step", "Current settings", ""))
         self.summary.setAlternatingRowColors(True)
-        self.summary.setToolTip("Double-click a step to edit its settings.")
-        self.summary.setAccessibleName("Radiography processing step summary")
-        for key, title in _STEPS.items():
-            if key != "summary":
-                self.summary.addTopLevelItem(QtWidgets.QTreeWidgetItem((title, "")))
-        self.summary.header().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
-        self.summary.header().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
-        self.summary.itemDoubleClicked.connect(
-            lambda item, _column: self.tabs.setCurrentIndex(self.summary.indexOfTopLevelItem(item))
+        self.summary.setAccessibleName("Radiography processing overview")
+        self.summary.header().setStretchLastSection(False)
+        header = self.summary.header()
+        header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
+        for index, (key, title) in enumerate(_STEPS.items()):
+            if key == "summary":
+                continue
+            item = QtWidgets.QTreeWidgetItem(self.summary, (title, "", ""))
+            item.setData(0, QtCore.Qt.UserRole, index)
+            edit = QtWidgets.QPushButton("Open")
+            edit.setMinimumWidth(76)
+            edit.setStyleSheet("QPushButton { margin: 2px 4px; padding: 2px 6px; }")
+            edit.setAccessibleName(f"Open {title}")
+            edit.setToolTip(f"Open the {title} tab.")
+            edit.clicked.connect(lambda _, i=index: self.tabs.setCurrentIndex(i))
+            self.summary.setItemWidget(item, 2, edit)
+        self.summary.itemActivated.connect(
+            lambda item, _: self.tabs.setCurrentIndex(item.data(0, QtCore.Qt.UserRole))
         )
         summary_layout.addWidget(self.summary, 1)
-        actions = QtWidgets.QHBoxLayout()
-        self.test = QtWidgets.QPushButton("Test current settings")
-        self.test.setToolTip("Test all steps on one group and save the settings.")
+        self.variant_group = QtWidgets.QGroupBox("Try all steps on one sample group")
+        actions = QtWidgets.QHBoxLayout(self.variant_group)
+        self.variant_actions = actions
+        self.test = QtWidgets.QPushButton("Save variant…")
+        self.test.setToolTip("Run this group and keep the result for comparison.")
         self.test.clicked.connect(w.test_radiography_settings)
-        self.compare = QtWidgets.QPushButton("Compare saved variants…")
-        self.compare.setToolTip("Compare two tested variants on the same detector grid.")
+        self.compare = QtWidgets.QPushButton("Compare variants…")
+        self.compare.setToolTip("Compare results and reuse a variant’s settings.")
         self.compare.clicked.connect(lambda: w.compare_radiography_variants())
-        self.summary_actions = QtWidgets.QWidget(self.page)
-        self.summary_actions.setLayout(actions)
-        actions.setContentsMargins(0, 0, 0, 0)
-        actions.addWidget(self.test, 1)
-        actions.addWidget(self.compare, 1)
+        actions.addWidget(self.test)
+        actions.addWidget(self.compare)
+        summary_layout.addWidget(self.variant_group)
         self.body.addWidget(summary)
         layout.addWidget(self.body, 1)
 
@@ -263,7 +283,7 @@ class RadiographyProcess:
         self._configure_step()
 
     def selected_stage(self):
-        return self.tabs.tabData(self.tabs.currentIndex()) or "crop"
+        return self.tabs.tabData(self.tabs.currentIndex()) or "summary"
 
     def comparison(self):
         return self.source.currentData() or "sample"
@@ -284,25 +304,25 @@ class RadiographyProcess:
         w = self.window
         if w.mode != "Radiography" or w.stage != "Process" or w.session["demo"]:
             return
-        step = w.session["display"].get("radiography_process_step", "crop")
+        step = w.session["display"].get("radiography_process_step", "summary")
         if step not in _STEPS:
-            step = "crop"
+            step = "summary"
         with QtCore.QSignalBlocker(self.tabs):
             self.tabs.setCurrentIndex(tuple(_STEPS).index(step))
         for widget, stages in (
             (w.radio_crop_group, {"crop"}),
-            (w._radio_reference_group, {"merge"}),
+            (w._radio_reference_group, {"summary", "merge"}),
             (w.raw_filter_group, {"raw_filter"}),
-            (w.radiography_dose_group, {"normalize", "dose"}),
+            (w.radiography_dose_group, {"summary", "normalize", "dose"}),
             (w.normalized_filter_group, {"normalized_filter"}),
             (w.radiography_denoise_group, {"denoise"}),
-            (w.processing_flow_note, {"summary"}),
             (w.radio_save_checkpoint, {"summary"}),
             (w.expert_toggle, _ADVANCED_STEPS),
         ):
             widget.setVisible(step in stages)
-        w.radiography_dose_group.setTitle("Normalization" if step == "normalize" else "Dose correction")
-        w.radio_output_combo.setVisible(step == "normalize")
+        w.processing_flow_note.hide()
+        w.radiography_dose_group.setTitle("Dose correction" if step == "dose" else "Normalization")
+        w.radio_output_combo.setVisible(step in {"summary", "normalize"})
         for widget in w._radio_dose_widgets:
             widget.setVisible(step == "dose")
         w.expert_group.setVisible(step in _ADVANCED_STEPS and w.expert_toggle.isChecked())
@@ -311,8 +331,18 @@ class RadiographyProcess:
     def sync_actions(self, *, ready, busy, real):
         w = self.window
         sources = w.session["sources"]
-        groups = group_repeated_files(sources["projections"],
-                                      merge_all=w.radio_merge_all.isChecked()) if real else {}
+        mode = w.radio_grouping.currentData()
+        key = (tuple(sources["projections"]), mode) if real else None
+        if key != self._group_key:
+            groups = group_repeated_files(key[0], combine_scans=mode == "name",
+                                          merge_all=mode == "all") if real else {}
+            self._group_key = key
+        else:
+            groups = self._groups
+        quantity = "normalized transmission" if w._radio_normalizes() else "merged detector counts"
+        w.radio_group_summary.setText(
+            f"{len(groups)} sample group{'s' if len(groups) != 1 else ''} · {quantity}"
+        )
         references = tuple((role, tuple(sources[role])) for role in ("white", "dark") if sources[role]) if real else ()
         if groups != self._groups or references != self._references:
             name = self.sample.currentText()
@@ -321,8 +351,14 @@ class RadiographyProcess:
             with QtCore.QSignalBlocker(self.sample):
                 self.sample.clear()
                 self.sample.addItems(groups)
+                for index, (group, files) in enumerate(groups.items()):
+                    self.sample.setItemData(index, f"{group} · {len(files)} TIFFs", QtCore.Qt.ToolTipRole)
                 if name in groups:
                     self.sample.setCurrentText(name)
+            self.sample.setToolTip(self.sample.currentData(QtCore.Qt.ToolTipRole) or "Choose a sample group.")
+        self.load_settings.setEnabled(real and not busy)
+        self.save_settings.setEnabled(real and not busy)
+        self.summary.setEnabled(not busy)
         self._busy = busy
         self.sample.setEnabled(bool(groups) and not busy)
         self.tabs.setEnabled(not busy)
@@ -331,7 +367,7 @@ class RadiographyProcess:
         self._configure_step()
 
     def _sample_changed(self, sample):
-        self.sample.setToolTip(sample or "Choose a sample group.")
+        self.sample.setToolTip(self.sample.currentData(QtCore.Qt.ToolTipRole) or "Choose a sample group.")
         self.clear_stage_results()
         self._configure_step()
 
@@ -339,11 +375,16 @@ class RadiographyProcess:
         stage = self.selected_stage()
         summary = stage == "summary"
         self.body.setCurrentIndex(1 if summary else 0)
-        self.step_actions.setVisible(not summary)
-        self.summary_actions.setVisible(summary)
+        self.sample_label.setVisible(not summary)
+        # One selector keeps the same group when switching between a preview and a variant.
+        row = self.variant_actions if summary else self.sample_header
+        if row.indexOf(self.sample) < 0:
+            row.insertWidget(0 if summary else 1, self.sample, 1)
+            self.sample.show()
+        self.preview_step.setVisible(not summary)
         self.next_step.setVisible(not summary)
         if not summary:
-            following = tuple(_STEPS)[self.tabs.currentIndex() + 1]
+            following = tuple(_STEPS)[(self.tabs.currentIndex() + 1) % len(_STEPS)]
             if stage == "normalize" and not self.window._radio_normalizes():
                 following = "summary"
             self.next_step.setText(f"Continue · {_STEPS[following]} ▸")
@@ -363,10 +404,9 @@ class RadiographyProcess:
                 self.source.setCurrentIndex(max(0, self.source.findData(previous)))
         enabled = bool(self.selected_files()[1]) and not self._busy
         self.source.setEnabled(enabled)
-        self.next_step.setEnabled(enabled)
+        self.next_step.setEnabled(not self._busy)
         unavailable = self._unavailable_reason(stage)
-        for action in (self.test_step, self.process_step):
-            action.setEnabled(enabled and not unavailable)
+        self.preview_step.setEnabled(enabled and not unavailable)
         if summary:
             self._refresh_summary()
         else:
@@ -374,24 +414,20 @@ class RadiographyProcess:
 
     def clear_stage_results(self):
         self._history.clear()
-        self._step_status.clear()
         self._visible_comparison = None
         self.display.clear()
         self._set_linked(False)
 
-    def stage_result(self, sample, stage, comparison, result, *, saved=False, settings=None):
+    def stage_result(self, sample, stage, comparison, result, *, settings=None):
         if sample != self.selected_files()[0]:
             return
         key = stage, comparison
         earlier = self._history.pop(key, ())
-        # Processing an already-tested configuration accepts that candidate.
-        # Keep the older alternative in the comparison rather than duplicating the test.
+        # Repeating a preview should preserve the previous alternative.
         if (earlier and settings is not None and earlier[-1].settings == settings
                 and earlier[-1].input_identity == result.input_identity):
-            saved = saved or earlier[-1].saved
             earlier = earlier[:-1]
-        self._history[key] = (*earlier[-1:], _StagePreview.from_result(result, settings, saved))
-        self._step_status[stage] = "Processed" if saved else "Tested"
+        self._history[key] = (*earlier[-1:], _StagePreview.from_result(result, settings))
         total_bytes = sum(preview.nbytes for records in self._history.values() for preview in records)
         while total_bytes > _PREVIEW_BUDGET and len(self._history) > 1:
             _, removed = self._history.popitem(last=False)
@@ -400,6 +436,12 @@ class RadiographyProcess:
 
     def _refresh_summary(self):
         w = self.window
+        sources = w.session["sources"]
+        counts = (len(sources["projections"]), len(self._groups), len(sources["white"]), len(sources["dark"]))
+        self.scope.setText("  ·  ".join(
+            f"{n} {name}{'s' if n != 1 else ''}" for n, name in
+            zip(counts, ("exposure", "group", "white", "dark"))
+        ))
         settings = {}
         if hasattr(w, "_radiography_settings_snapshot"):
             try:
@@ -409,41 +451,52 @@ class RadiographyProcess:
                 normalize = w._radio_normalizes()
                 dark = bool(w.session["sources"]["dark"])
                 denoise = pipe["radiography_denoise"].get("method", "none")
-                count = len(self.selected_files()[1])
+                grouping = w.radio_grouping.currentText()
+                roi = snapshot["dose_roi"]
+                output = "White and dark fields" if dark else "White field only"
+                if not normalize:
+                    output = "Merged counts only"
+                if pipe["radiography_output"].startswith("Auto"):
+                    output += " · Auto"
+                noise = pipe["radiography_denoise"]
+                params = pipe["advanced_settings"].get("denoise_params", {})
+                sigma = params.get("sigma", noise.get("sigma", "auto"))
+                strength = params.get("strength", noise.get("strength", 1))
                 settings = {
                     "crop": (f"Y {crop[0]}–{crop[1]-1} · X {crop[2]}–{crop[3]-1}"
                              if crop else "Full detector"),
-                    "merge": f"{pipe['reference_method']} · {count} exposure{'s' if count != 1 else ''}",
-                    "normalize": ("White and dark fields" if dark else "White field only")
-                                 if normalize else "Merged counts only",
-                    "dose": ("Open-beam ROI" if snapshot["dose_roi"] else "Set open-beam ROI")
-                            if pipe["dose"] else "Off",
-                    "denoise": denoise.replace("_", " ") if denoise != "none" else "Off",
+                    "merge": f"{pipe['reference_method']} · {grouping}",
+                    "normalize": output,
+                    "dose": (f"X {roi[0]} · Y {roi[1]} · {roi[2]} × {roi[3]} px" if roi
+                             else "Set open-beam ROI") if pipe["dose"] else "Off",
+                    "denoise": (f"{w.radiography_denoise_method.currentText()} · σ {sigma} · ×{strength}"
+                                if denoise != "none" else "Off"),
                     "attenuation": "−ln(transmission)",
                 }
                 for name in ("raw_filter", "normalized_filter"):
                     options = pipe[name]
-                    threshold = (f"{options['threshold']:g}σ auto" if options["dif"] == "auto"
-                                 else f"{options['dif']:g}")
-                    settings[name] = (f"{options['size']} px · {threshold}"
+                    scope = "shared" if options["threshold_mode"] == "shared" else "per image"
+                    threshold = (f"{options['threshold']:g}σ {scope}" if options["dif"] == "auto"
+                                 else f"Δ {options['dif']:g}")
+                    direction = "bright + dark" if options["symmetric"] else "bright"
+                    settings[name] = (f"{options['size']} px · {threshold} · {direction} · {options['backend']}"
                                       if options["enabled"] else "Off")
             except ValueError:
                 settings = dict.fromkeys(_STEPS, "Check expert settings")
-        for index, stage in enumerate(tuple(_STEPS)[:-1]):
+        for index, stage in enumerate(tuple(_STEPS)[1:]):
             item = self.summary.topLevelItem(index)
-            item.setText(1, self._step_status.get(stage, "—"))
             detail = settings.get(stage, "")
             if stage in _TRANSMISSION_STEPS and not w._radio_normalizes():
                 detail = "Skipped for counts"
             elif self._unavailable_reason(stage) and w._radio_normalizes():
                 detail = "White field required"
-            item.setText(2, detail)
-            item.setToolTip(2, detail)
+            item.setText(1, detail)
+            item.setToolTip(1, detail)
 
     def _unavailable_reason(self, stage):
         normalize = self.window._radio_normalizes()
         if stage == "normalize" and not normalize:
-            return "Merged counts selected. Choose transmission here or continue to Summary."
+            return "Merged counts selected. Choose transmission here or return to Overview."
         if stage in _TRANSMISSION_STEPS and not normalize:
             return "This step uses normalized transmission. Choose it in Normalize."
         if ((stage == "normalize" or stage in _TRANSMISSION_STEPS) and normalize
@@ -495,7 +548,7 @@ class RadiographyProcess:
             }
             for canvas, title in zip(self.canvases, titles.get(key[0], ())):
                 canvas.set_image(None, title=title)
-            self.status.setText(unavailable or "Test this step to compare its input and output.")
+            self.status.setText(unavailable or "Preview this step to compare its input and output.")
             return
         if viewed:
             left, right = prior.after, current.after
@@ -516,7 +569,7 @@ class RadiographyProcess:
             self.display.set_images(self.canvases, left, right, difference,
                                     titles=titles, comparable=comparable, outlier_map=flags)
         self.display.show()
-        status = "Processed" if current.saved else "Tested"
+        status = "Preview"
         details = current.message or ("Computed −ln(T) from final transmission." if key[0] == "attenuation" else "")
         if details:
             status += f" · {details}"
@@ -530,7 +583,7 @@ class RadiographyProcess:
             settings = records[0].settings
             if settings is not None:
                 self.window.use_radiography_step_settings(self.selected_stage(), settings)
-                self.status.setText("Previous settings restored. Test or process this step to update the output.")
+                self.status.setText("Previous settings restored. Preview this step to update the output.")
 
 
 class _ImageLoadSignals(QtCore.QObject):

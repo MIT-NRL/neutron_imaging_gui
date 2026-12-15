@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import asdict
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -169,7 +170,7 @@ def _exposure_from_mapping(value):
     return None
 
 
-def read_tiff_metadata(path) -> dict[str, Any]:
+def read_tiff_metadata(path, *, opened=None) -> dict[str, Any]:
     source = Path(path).expanduser().resolve()
     metadata: dict[str, Any] = {
         "filename": source.name,
@@ -181,7 +182,7 @@ def read_tiff_metadata(path) -> dict[str, Any]:
         stat = source.stat()
         metadata["size_bytes"] = int(stat.st_size)
         metadata["modified_utc"] = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
-        with tifffile.TiffFile(source) as tif:
+        with (tifffile.TiffFile(source) if opened is None else nullcontext(opened)) as tif:
             page = tif.pages[0]
             metadata["shape"] = list(page.shape)
             metadata["dtype"] = str(page.dtype)
@@ -218,7 +219,7 @@ def _package_version(distribution: str, fallback="unknown") -> str:
         return fallback
 
 
-def build_export_manifest(result) -> dict[str, Any]:
+def build_export_manifest(result, *, metadata=None) -> dict[str, Any]:
     from neutron_imaging_tools.normalization import NORMALIZATION_POLICY
 
     if result.source_manifest is not None:
@@ -230,7 +231,7 @@ def build_export_manifest(result) -> dict[str, Any]:
         "samples": tuple(config.sample_files),
     }
     input_metadata = {
-        category: [read_tiff_metadata(path) for path in paths]
+        category: [metadata[path] if metadata is not None else read_tiff_metadata(path) for path in paths]
         for category, paths in file_groups.items()
     }
     known_exposures = [

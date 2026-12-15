@@ -23,7 +23,7 @@ from neutron_imaging_tools.workflow_runner import (
     PREPARED_ATTENUATION,
     _resamples_projections,
     attenuation_stage,
-    discover_dataset as discover_dataset,
+    tiff_metadata,
     prepare_recipe,
     preview_recipe,
     run_recipe,
@@ -34,6 +34,26 @@ from neutron_imaging_tools.workflow_runner import (
 from .volume_checkpoint import (CROP_STAGE_PREFIX, POSTPROCESS_STAGE_PREFIX, crop_bounds,
                                 is_volume_stage, save_volume_crop)
 from .workspace_model import DENOISE_CODES, GPU_VO_LABEL
+
+
+def discover_dataset(folder, *, recursive=True, cancel_event=None):
+    """Use the same TIFF discovery for automatic and role-specific imports."""
+    from .processing import discover_tiffs
+
+    sources = {"projections": [], "white": [], "dark": []}
+    for path in discover_tiffs([folder], recursive=recursive, cancel_event=cancel_event):
+        label = Path(path).name.lower()
+        if any(token in label for token in ("whitefield", "white_field", "openbeam", "flatfield")):
+            role = "white"
+        elif any(token in label for token in ("darkfield", "dark_field")):
+            role = "dark"
+        else:
+            role = "projections"
+        sources[role].append(path)
+    first = sources["projections"] or sources["white"]
+    metadata = tiff_metadata(first[0]) if first else {}
+    return {"sources": sources, "shape": metadata.get("shape"),
+            "pixel_size_mm": (metadata.get("pixel_size_um") or 0) / 1000 or None}
 
 
 def capabilities():

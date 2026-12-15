@@ -101,6 +101,13 @@ class LiveWorkspaceTests(unittest.TestCase):
             time.sleep(0.005)
         self.assertTrue(ready(), status.text())
 
+    def enable_reduction_save(self):
+        self.window.radio_save_checkpoint.setChecked(True)
+        folder = mock.patch.object(QtWidgets.QFileDialog, "getExistingDirectory",
+                                   return_value=str(self.root / "run"))
+        self.addCleanup(folder.stop)
+        return folder.start()
+
     def select_radiography_step(self, step):
         panel = self.window.radiography_process
         index = next(i for i in range(panel.tabs.count()) if panel.tabs.tabData(i) == step)
@@ -536,7 +543,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.add_source_paths("projections", [first, self.write("sample_b_0000.tif", 25)])
         w.add_source_paths("white", [self.write("white.tif", 100)])
         w.set_stage("Process", "Radiography")
-        w.radio_save_checkpoint.setChecked(True)
+        self.enable_reduction_save()
         w.run_radiography()
         self.wait_for_task()
         names = list(w._live_result.products)
@@ -589,6 +596,158 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.set_stage("Process", "Radiography")
         self.assertIsNotNone(w.image_b.image)
 
+    def test_radiography_overview_loads_portable_settings_without_processing(self):
+        w = self.window
+        w.cpu_spin.setValue(1)
+        w.set_stage("Dataset", "Radiography")
+        self.assertTrue(w.tomography_storage.isHidden())
+        w.set_stage("Dataset", "Tomography")
+        self.assertFalse(w.tomography_storage.isHidden())
+        w.set_stage("Dataset", "Radiography")
+        white = self.write("white.tif", 100)
+        w.add_source_paths("white", [white])
+        w.add_source_paths("projections", [self.write("old_01.tif", 30)])
+        w.stage_docks.radiography_continue["Dataset"].click()
+        panel = w.radiography_process
+        self.assertEqual(panel.tabs.currentIndex(), 0)
+        self.assertTrue(w.reduce_button.isVisibleTo(w))
+        self.assertFalse(panel.preview_step.isVisibleTo(w))
+        self.assertTrue(w.reference_combo.isVisibleTo(w))
+        self.assertTrue(w.radio_output_combo.isVisibleTo(w))
+        w._set_detector_crop([2, 18, 4, 26])
+        w.reference_combo.setCurrentText("Mean")
+        w.raw_filter_check.setChecked(False)
+        w.dose_check.setChecked(True)
+        w.session["display"]["roi"] = [6, 4, 4, 3]
+        w._dose_roi_frame = "native"
+        w.method_parameters.setPlainText('{"ring":{"size":21}}')
+        w.radio_save_checkpoint.setChecked(True)
+        path = self.root / "setup.json"
+        with mock.patch.object(QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(path), "")):
+            panel.save_settings.click()
+        self.assertTrue(path.exists(), w.live_status.text())
+        data = json.loads(path.read_text())
+        self.assertNotIn(str(self.root), path.read_text())
+        self.assertNotIn("save_reduction_checkpoint", data["pipeline"])
+        self.assertNotIn("ring", data["pipeline"]["advanced_settings"])
+        self.assertEqual(data["dose_roi"], [6, 4, 4, 3])
+        self.assertEqual(data["pipeline"]["radiography_crop"], [2, 18, 4, 26])
+
+        w.clear_sources("projections")
+        samples = [self.write("new_01.tif", 10), self.write("new_02.tif", 20),
+                   self.write("other_01.tif", 40)]
+        w.add_source_paths("projections", samples)
+        w.set_stage("Process", "Radiography")
+        w._set_detector_crop(None)
+        w.dose_check.setChecked(False)
+        w.radio_save_checkpoint.setChecked(False)
+        w.raw_filter_check.setChecked(True)
+        w.radio_grouping.setCurrentIndex(w.radio_grouping.findData("all"))
+        w.reference_combo.setCurrentText("Median")
+        w.method_parameters.setPlainText('{"ring":{"size":11}}')
+        with mock.patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+            panel.load_settings.click()
+        self.assertIsNone(w._live_task)
+        self.assertIsNone(w._live_result)
+        self.assertEqual(w.session["sources"]["projections"], samples)
+        self.assertEqual(w.session["sources"]["white"], [white])
+        self.assertEqual(w._method_settings()["ring"], {"size": 11})
+        self.assertEqual(panel.sample.count(), 2)
+        self.assertIn("2 groups", panel.scope.text())
+        self.assertIn("Mean", panel.summary.topLevelItem(1).text(1))
+        self.assertEqual(w._radiography_config()[0].dose_roi, (6, 4, 4, 3))
+        self.assertFalse(w.raw_filter_check.isChecked())
+        self.assertFalse(w.radio_save_checkpoint.isChecked())
+        self.assertTrue(w.reduce_button.isEnabled(), w.live_status.text())
+        with mock.patch.object(QtWidgets.QFileDialog, "getExistingDirectory") as folder:
+            w.reduce_button.click()
+            self.wait_for_task()
+            folder.assert_not_called()
+        self.assertEqual(w.stage, "Review", w.live_status.text())
+        self.assertEqual(len(w._live_result.products), 2)
+        self.assertEqual(w._live_result.products["new"].combined.shape, (16, 22))
+        np.testing.assert_allclose(w._live_result.products["new"].combined, 15)
+        self.assertFalse((self.root / "run").exists())
+
+    def test_invalid_radiography_settings_preserve_current_controls_and_result(self):
+        w = self.window
+        w.add_source_paths("projections", [self.write("part.tif", 12)])
+        w.set_stage("Process", "Radiography")
+        w.run_radiography()
+        self.wait_for_task()
+        w.set_stage("Process", "Radiography")
+        before, result = w._radiography_settings_snapshot(), w._live_result
+        path = self.root / "settings.json"
+        with mock.patch.object(QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(path), "")):
+            w.save_radiography_settings()
+        data = json.loads(path.read_text())
+        data["pipeline"]["merge_all_samples"] = True
+        data["pipeline"]["raw_filter"]["size"] = 4
+        with mock.patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+            for content in ("{}", "{", json.dumps(data)):
+                path.write_text(content)
+                w.load_radiography_settings()
+                self.assertIn("Could not load settings", w.live_status.text())
+                self.assertEqual(w._radiography_settings_snapshot(), before)
+                self.assertIs(w._live_result, result)
+        with mock.patch.object(QtWidgets.QFileDialog, "getExistingDirectory", return_value=""):
+            w.radio_save_checkpoint.setChecked(True)
+            w.run_radiography()
+        self.assertIsNone(w._live_task)
+        self.assertIs(w._live_result, result)
+
+    def test_subfolder_import_groups_by_name_and_uid_and_resets_merge_all(self):
+        w = self.window
+        w.set_stage("Dataset", "Radiography")
+        first = self.write("iPod_imaging_85mm_3f245f6a_0001.tif", 10)
+        self.write("WhiteField_85mm_becda359_0001.tif", 100)
+        nested = self.root / "more"
+        nested.mkdir()
+        self.write("more/iPod_imaging_85mm_12345678_0001.tif", 20)
+        self.write("more/other_85mm_3f245f6a_0001.tif", 40)
+        w.import_dataset_folder(self.root)
+        self.wait_for_task()
+        self.assertEqual(w.session["sources"]["projections"], [first])
+        self.assertEqual(len(w.session["sources"]["white"]), 1)
+        w.set_stage("Process", "Radiography")
+        w.radio_grouping.setCurrentIndex(w.radio_grouping.findData("all"))
+        w.include_subfolders.setChecked(True)
+        w.add_source_paths("projections", [nested, nested])
+        self.wait_for_task()
+        w.set_stage("Process", "Radiography")
+        panel = w.radiography_process
+        self.assertEqual(w.radio_grouping.currentData(), "uid")
+        self.assertEqual(panel.sample.count(), 3)
+        w.radio_grouping.setCurrentIndex(w.radio_grouping.findData("name"))
+        self.assertEqual(panel.sample.count(), 2)
+        panel.sample.setCurrentText("iPod_imaging_85mm")
+        self.assertEqual(len(panel.selected_files()[1]), 2)
+        w.reference_combo.setCurrentText("Mean")
+        w.run_radiography()
+        self.wait_for_task()
+        self.assertEqual(list(w._live_result.products), ["iPod_imaging_85mm", "other_85mm"])
+        np.testing.assert_allclose(w._live_result.products["iPod_imaging_85mm"].transmission, .15)
+        with mock.patch.object(w, "_confirm_discard", return_value=True):
+            w.import_dataset_folder(self.root)
+            self.wait_for_task()
+        self.assertEqual(len(w.session["sources"]["projections"]), 3)
+        self.assertEqual(w.radio_grouping.currentData(), "uid")
+
+    def test_large_variant_asks_for_storage_separate_from_tomography(self):
+        w = self.window
+        w.add_source_paths("projections", [self.write("part.tif", 12)])
+        w.set_stage("Process", "Radiography")
+        folder = self.root / "variants"
+        with mock.patch("neutron_imaging_gui.processing.SMALL_INPUT_BYTES", 1), \
+                mock.patch.object(QtWidgets.QFileDialog, "getExistingDirectory", return_value=str(folder)) as ask:
+            w.radiography_process.test.click()
+            self.wait_for_task()
+            ask.assert_called_once()
+        variant = w.session["radiography_variants"][0]
+        self.assertTrue(Path(variant["checkpoint"]).is_relative_to(folder))
+        self.assertTrue(Path(variant["checkpoint"]).is_dir())
+        self.assertFalse((self.root / "run").exists())
+
     def test_radiography_step_compare_restores_one_setting_and_reopens_tab(self):
         w = self.window
         w.cpu_spin.setValue(1)
@@ -604,7 +763,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         panel = self.select_radiography_step("merge")
         for method, expected in (("Median", 20), ("Mean", 40)):
             w.reference_combo.setCurrentText(method)
-            panel.test_step.click()
+            panel.preview_step.click()
             self.wait_for_task()
             np.testing.assert_allclose(panel.canvases[1].image, expected)
 
@@ -616,13 +775,13 @@ class LiveWorkspaceTests(unittest.TestCase):
         panel.use_previous.click()
         self.assertEqual(w.reference_combo.currentText(), "Median")
         self.assertFalse(w.dose_check.isChecked())
-        panel.process_step.click()
+        panel.preview_step.click()
         self.wait_for_task()
         np.testing.assert_allclose(panel.canvases[1].image, 20)
 
         w.dose_check.setChecked(True)
         self.select_radiography_step("normalize")
-        panel.process_step.click()
+        panel.preview_step.click()
         self.wait_for_task()
         np.testing.assert_allclose(panel.canvases[1].image, 0.2)
         self.assertTrue(panel.canvases[2].isHidden())
@@ -745,7 +904,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.add_source_paths("projections", [self.write("sample_0000.tif", 60)])
         w.add_source_paths("white", [self.write("white.tif", 100)])
         w.set_stage("Process", "Radiography")
-        w.radio_save_checkpoint.setChecked(True)
+        self.enable_reduction_save()
         w.session_path = self.root / "radio-autosave.nig.json"
         self.assertTrue(w.save_workspace())
         expected_settings = w.session_path.read_bytes()
@@ -774,7 +933,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.dataset()
         w = self.window
         w.set_stage("Process", "Radiography")
-        w.radio_save_checkpoint.setChecked(True)
+        self.enable_reduction_save()
         w.run_radiography()
         self.wait_for_task()
         w.session["run_dir"] = str(self.root / "missing")
@@ -1059,7 +1218,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.window.add_source_paths("white", [self.write("white.tif", 100)])
         self.window.add_source_paths("projections", [self.write("sample_0000.tif", 50)])
         self.window.set_stage("Process", "Radiography")
-        self.window.radio_save_checkpoint.setChecked(True)
+        self.enable_reduction_save()
         index = self.window.radiography_denoise_method.findData("tv")
         self.assertTrue(self.window.radiography_denoise_method.model().item(index).isEnabled())
         self.window.radiography_denoise_method.setCurrentIndex(index)
@@ -1215,8 +1374,11 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.window._set_detector_crop([2, 10, 3, 12])
         self.assertEqual(self.window.session["pipeline"]["radiography_crop"], [2, 10, 3, 12])
         self.assertEqual(self.window.crop_edit.text(), "")
-        self.assertFalse(self.window.radio_crop_group.isHidden())
+        self.assertEqual(self.window.radiography_process.tabs.tabText(0), "Overview")
         self.assertFalse(self.window.reduce_button.isHidden())
+        self.select_radiography_step("crop")
+        self.assertFalse(self.window.radio_crop_group.isHidden())
+        self.assertTrue(self.window.reduce_button.isHidden())
         self.assertTrue(self.window._radio_display_group.isHidden())
         self.assertIs(self.window.views.currentWidget(), self.window.radiography_process.page)
         for _ in range(3):
@@ -1321,7 +1483,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.set_stage("Process", "Radiography")
         self.assertTrue(w.reduce_button.isEnabled())
         w.radio_output_combo.setCurrentText("Merged counts only")
-        w.radio_merge_all.setChecked(True)
+        w.radio_grouping.setCurrentIndex(w.radio_grouping.findData("all"))
         self.assertIn("1 sample group", w.radio_group_summary.text())
         self.assertFalse(w.dose_check.isEnabled())
         w.reference_combo.setCurrentText("Mean")
@@ -1346,7 +1508,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertFalse((self.root / "run" / "reductions").exists())
         self.assertFalse(w.jobs_toggle.isChecked())
         w.set_stage("Process", "Radiography")
-        w.radio_save_checkpoint.setChecked(True)
+        self.enable_reduction_save()
         w.run_radiography()
         self.wait_for_task()
         old_cache = Path(w.session["radiography_cache"])
@@ -2015,7 +2177,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.window.add_source_paths("white", [white])
         self.window.add_source_paths("projections", [sample])
         self.window.set_stage("Process", "Radiography")
-        self.window.radio_save_checkpoint.setChecked(True)
+        self.enable_reduction_save()
         self.window.raw_filter_check.setChecked(True)
         self.window.raw_filter_controls["backend"].setCurrentText("scipy")
         self.window.raw_filter_controls["size"].setValue(5)
@@ -2940,7 +3102,7 @@ class LiveWorkspaceTests(unittest.TestCase):
     def test_mixed_workflow_session_restores_both_caches_and_active_stage(self):
         self.dataset()
         self.window.set_stage("Process", "Radiography")
-        self.window.radio_save_checkpoint.setChecked(True)
+        self.enable_reduction_save()
         self.window.run_radiography()
         self.wait_for_task()
         self.assertIsNotNone(self.window._live_result)

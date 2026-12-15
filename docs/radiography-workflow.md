@@ -2,35 +2,40 @@
 
 1. **Dataset.** Add one or more sample exposures. Add white fields to produce
    normalized transmission. Dark fields are optional.
-2. **Process.** In **Normalize**, **Auto (use selected white fields)**
-   produces merged detector counts when only samples are selected. With white
-   fields it produces transmission using sample / white, or
-   (sample − dark) / (white − dark) if dark fields are present.
-   Select **Merged counts only** to skip reference processing even when
-   references are loaded. Select **Normalized transmission** to require whites.
-   By default, a final numeric suffix such as `part_0001.tif` groups repeat
-   exposures. Check the displayed number of groups. Select **Merge all selected
-   sample exposures together** to combine differently named files from one
-   fixed sample into a single image. Keep different positions or times separate.
-   Open the tab for the step you want to tune. Choose a sample group and run
-   **Test step** to see its input and output. Crop, Merge, and Raw outliers can
-   also show the white or dark reference. Change a setting and test again to
-   compare the previous and current outputs. A signed difference requires
-   matching detector grids and upstream inputs. **Use previous settings**
-   restores the settings for that step. **Process step** applies the current
-   settings to the selected sample group. Later steps can reuse compatible
-   results in memory. On **Dose**, use **Set open-beam ROI…** to place the
-   rectangle on pre-dose transmission and inspect it across sample groups.
-   On **Summary**, **Test current settings** runs the complete reduction on
-   one sample group and saves a numbered variant. **Compare saved variants…** can
-   inspect any two tests at the same display range, with a signed difference
-   for matching sample exposures, crop, and product. **Use left settings** or
-   **Use right settings** restores the selected processing settings. Tests are
-   visible under **Processing variants** in the project tree and reopen with
-   the workspace. Choose **Process dataset** to apply the current settings to
-   all sample groups and open Review. Full reductions stay in memory by default.
-   **Keep latest result on disk for reopening** writes a lossless result, and
-   saving the workspace pins a copy that later runs can reopen.
+   **Include subfolders** applies to opening a dataset and adding a folder.
+   Leave it off to skip nested scans and previously exported images.
+2. **Process.** Start in **Overview**. Check the exposure and group counts.
+   **Load settings…** and **Save settings…** transfer the processing recipe and
+   dose ROI as JSON. Sources, output locations and machine limits stay local.
+   Loading a file leaves existing results unchanged until **Process dataset**
+   runs the recipe for every sample group and opens Review.
+
+   **Merge** defaults to **Sample name + UID**. For example,
+   `iPod_imaging_85mm_3f245f6a_0001.tif` belongs to sample `iPod_imaging_85mm`,
+   scan `3f245f6a`. The trailing number is the exposure index. A simple name
+   such as `part_0001.tif` groups with `part_0002.tif`.
+   **Same name across UIDs** combines multiple scans of each sample.
+   **All samples together** combines every sample file. Only use it for a
+   single fixed sample. Adding sample files restores the default grouping.
+
+   **Normalize** defaults to **Auto (use selected white fields)**. With no
+   whites, processing returns merged counts. With whites it computes sample /
+   white, or (sample − dark) / (white − dark) when dark fields are present.
+   Choose **Merged counts only** to skip references or **Normalized transmission**
+   to require white fields.
+
+   Open a step and select a group. **Preview step** runs through that step and
+   compares the input and output. Crop, Merge and Raw outliers can also preview
+   white or dark fields. Preview again after changing a setting to compare
+   outputs. Differences require matching detector grids and upstream inputs.
+   **Use previous settings** restores that step. On **Dose**, use **Set open-beam
+   ROI…** to place the rectangle on pre-dose transmission across sample groups.
+
+   In Overview, **Save variant…** runs all steps for one group. **Compare
+   variants…** displays two results at the same scale. Use either variant's
+   settings to repeat the reduction. Processing needs no output folder by
+   default. Choose a folder when exporting, keeping a lossless checkpoint
+   or saving a variant too large for automatic replay.
 3. **Review.** Inspect the results with colormap, gamma, and min/max sliders.
    The display starts at the 1st and 99th percentiles. Choose **Raw** to use
    fixed limits in array units or **Reset** to restore the display. Compatible
@@ -59,7 +64,8 @@ filtering → optional transmission denoising → attenuation. A crop change mar
 the current result as requiring a new reduction; it does not change an already
 calculated result or its coordinate system.
 
-Local reduction keeps each repeat stack and its merged products in memory.
+Mean merging streams one exposure at a time. Median and MAD use a temporary
+stack per active worker. Only merged images and requested products remain in RAM.
 The processor checks the expected working size using TIFF headers before it
 decodes pixels. Use a detector crop or process independent groups separately
 if the estimate exceeds the workspace memory budget. Splitting a single group

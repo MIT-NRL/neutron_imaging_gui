@@ -22,8 +22,9 @@ import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
 
 from .processing import (RADIOGRAPHY_OUTPUTS, ReductionConfig, discover_tiffs,
-                         group_repeated_files, normalize_radiographs, run_reduction)
+                         normalize_radiographs, run_reduction)
 from .preparation_runs import preparation_directory
+from .radiography_settings import MERGE_METHODS, encode_settings, load_settings
 from .cluster_resources import ClusterResources, ClusterResourceControls, discover_cluster_resources
 from .reconstruction_plan import GIB, deskew_bounds, local_gpu_free_bytes, plan_reconstruction
 from .reconstruction_comparison import (
@@ -293,21 +294,25 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         )
         self._radio_reference_group = self.reference_combo.parentWidget()
         self.radio_output_combo = combo(RADIOGRAPHY_OUTPUTS)
-        self.radio_merge_all = QtWidgets.QCheckBox("Merge all selected sample exposures together")
+        self.radio_grouping = combo([])
+        self.radio_grouping.addItem("Sample name + UID", "uid")
+        self.radio_grouping.addItem("Same name across UIDs", "name")
+        self.radio_grouping.addItem("All samples together", "all")
+        self.radio_grouping.setAccessibleName("Group sample exposures")
         self.radio_save_checkpoint = QtWidgets.QCheckBox("Keep latest result on disk for reopening")
         # Radiography is a quick local reduction: results live in memory by default.
         self.radio_save_checkpoint.setChecked(False)
         self.radio_save_checkpoint.setToolTip(
-            "Save lossless results and tests. Otherwise small datasets rerun from TIFFs on reopen."
+            "Choose a folder when processing to keep a lossless copy."
         )
         self.radio_group_summary = label("", muted=True)
         form = self._radio_reference_group.layout()
         form.insertRow(0, self.radio_output_combo)
         self.radio_output_combo.setAccessibleName("Radiography output")
-        form.insertRow(1, self.radio_merge_all)
+        form.insertRow(1, self.radio_grouping)
         form.insertRow(2, self.radio_group_summary)
         self.radio_output_combo.currentIndexChanged.connect(self._radio_output_changed)
-        self.radio_merge_all.toggled.connect(self._radio_output_changed)
+        self.radio_grouping.currentIndexChanged.connect(self._radio_output_changed)
         self.radio_save_checkpoint.toggled.connect(self._radio_output_changed)
         self._radio_dose_widgets = [self.dose_check, self.roi_readout]
         self._radio_dose_widgets += [w for w in self._radio_reference_group.findChildren(QtWidgets.QPushButton) if "ROI" in w.text()]
@@ -399,7 +404,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.dataset_folder_button = button("Open TIFF dataset folder…", self.choose_dataset_folder)
         self.data_inspector.layout().insertWidget(1, group)
         self.data_inspector.layout().insertWidget(1, self.dataset_folder_button)
-        self.live_groups.extend([group, self.dataset_folder_button])
+        self.include_subfolders = QtWidgets.QCheckBox("Include subfolders")
+        self.include_subfolders.setToolTip("Search nested folders when opening a dataset or adding a folder.")
+        self.data_inspector.layout().insertWidget(2, self.include_subfolders)
+        self.live_groups.extend([group, self.dataset_folder_button, self.include_subfolders])
         group, form = form_group("Reference merging")
         self.prepare_reference_combo = QtWidgets.QComboBox()
         self.prepare_reference_combo.addItems(["MAD adaptive", "MAD average", "Median", "Mean"])
@@ -587,6 +595,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.live_groups.append(group)
 
         group, form = form_group("Workspace / checkpoints")
+        self.tomography_storage = group
         checkout = Path(__file__).resolve().parents[2]
         default_dir = (checkout if (checkout / "pyproject.toml").is_file() else Path.cwd()) / "runs"
         default_dir /= datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -800,7 +809,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         for control, tip in (
             (self.dataset_folder_button, "Detect sample and reference TIFFs in a folder."),
             (self.radio_crop_button, "Apply one detector crop to samples and references."),
-            (self.radio_merge_all, "Combine only exposures of the same sample and position."),
+            (self.radio_grouping, "Group repeated exposures by name and scan UID, by name, or all together."),
             (self.radio_output_combo, "Auto uses transmission when white fields are present."),
             (self.compare_check, "Choose two images to compare side by side."),
             (self.link_zoom_check, "Link pan and zoom on matching detector grids."),
@@ -937,7 +946,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if self._live_ready and not self._updating:
             pipeline = self.session["pipeline"]
             pipeline["radiography_output"] = self.radio_output_combo.currentText()
-            pipeline["merge_all_samples"] = self.radio_merge_all.isChecked()
+            pipeline["merge_all_samples"] = self.radio_grouping.currentData() == "all"
+            pipeline["combine_matching_scans"] = self.radio_grouping.currentData() == "name"
             pipeline["save_reduction_checkpoint"] = self.radio_save_checkpoint.isChecked()
             self.mark_dirty()
             self._apply_live_state()
@@ -976,6 +986,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.mark_dirty()
         if self._live_ready:
             self._collapse_off_steps()
+            if self.mode == "Radiography" and self.stage == "Process":
+                self.radiography_process.sync_settings()
 
     def _radiography_denoise_settings(self, expert):
         method = self.radiography_denoise_method.currentData()
@@ -1181,7 +1193,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
     def _load_radiography_controls(self):
         pipeline = self.session["pipeline"]
         self.radio_output_combo.setCurrentText(pipeline.get("radiography_output", RADIOGRAPHY_OUTPUTS[0]))
-        self.radio_merge_all.setChecked(pipeline.get("merge_all_samples", False))
+        grouping = ("all" if pipeline.get("merge_all_samples") else
+                    "name" if pipeline.get("combine_matching_scans") else "uid")
+        self.radio_grouping.setCurrentIndex(self.radio_grouping.findData(grouping))
         self.radio_save_checkpoint.setChecked(pipeline.get("save_reduction_checkpoint", False))
         denoise = pipeline.get("radiography_denoise", {})
         index = self.radiography_denoise_method.findData(denoise.get("method", "none"))
@@ -1474,7 +1488,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 self.stage_bar.setTabText(trial_index, "Reconstruction Tuning")
                 if self.stage == "Trials":
                     self.page_heading.setText("Reconstruction tuning")
-            self.page_context.setText("Scientific workspace · operations run only when requested")
             self._apply_live_state()
             if getattr(self, "_tree_mode", None) != self.mode:
                 self._rebuild_tree()
@@ -1601,6 +1614,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.preparation_action_group.setVisible(real and self.mode == "Tomography")
         self.method_preview_button.setVisible(not real)
         self.scientific_loading_group.setVisible(real and self.mode == "Tomography")
+        self.tomography_storage.setVisible(real and self.mode == "Tomography")
         self.storage_button.setVisible(real and self.mode == "Tomography")
         self.normalization_note.setVisible(real and self.mode == "Tomography")
         self.dose_group.setVisible(real and self.mode == "Tomography")
@@ -2053,7 +2067,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.radio_result_note.setText(
                 "Review and Export use the last full reduction. Process dataset applies the new settings."
             )
-        for widget in (self.radio_output_combo, self.radio_merge_all, self.radio_group_summary,
+        for widget in (self.radio_output_combo, self.radio_grouping, self.radio_group_summary,
                        self.radio_save_checkpoint):
             widget.setVisible(radio and self.stage == "Process")
         if not radio:
@@ -2076,11 +2090,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         corrected = self._radio_normalizes()
         self.radiography_denoise_group.setEnabled(corrected)
         self.normalized_filter_group.setEnabled(corrected)
-        if normalize:
-            samples = self.session["sources"]["projections"]
-            groups = group_repeated_files(samples, merge_all=self.radio_merge_all.isChecked())
-            quantity = "normalized transmission" if corrected else "merged detector counts"
-            self.radio_group_summary.setText(f"{len(samples)} exposures → {len(groups)} sample groups · {quantity}")
         self._radio_reference_group.setVisible(normalize)
         self.reference_combo.setVisible(normalize)
         self._radio_reference_group.setTitle("Sample and reference merging")
@@ -2483,15 +2492,18 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.live_status.setText("Cancellation requested; finishing the current block…")
 
     def choose_dataset_folder(self):
+        start = Path.home() / "orcd" / "scratch" / self.mode
         folder = QtWidgets.QFileDialog.getExistingDirectory(
             self,
             "Open TIFF dataset folder",
-            str(Path.home() / "orcd" / "scratch" / "Tomography"),
+            str(start if start.is_dir() else Path.home()),
         )
         if folder:
             self.import_dataset_folder(folder)
 
     def import_dataset_folder(self, folder):
+        recursive = self.include_subfolders.isChecked()
+
         def loaded(discovery):
             if not any(discovery["sources"].values()):
                 self.live_status.setText("No TIFF images found in the selected dataset folder.")
@@ -2513,6 +2525,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 for key in ("projections", "white", "dark")
             }
             self.session["pipeline"]["reference_method"] = "MAD adaptive"
+            self._reset_sample_grouping()
             self.session["trials"] = []
             self.session["variants"] = []
             self.session["geometry"]["adopted"] = False
@@ -2528,9 +2541,16 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
         self._start_operation(
             "Discovering TIFF dataset…",
-            lambda _p, _c: self._backend().discover_dataset(folder),
+            lambda _p, cancel: self._backend().discover_dataset(folder, recursive=recursive, cancel_event=cancel),
             loaded, show_activity=False,
         )
+
+    def _reset_sample_grouping(self):
+        # A previous dataset's explicit all-in-one override must never silently
+        # combine unrelated samples when new TIFFs are added.
+        self.session["pipeline"].update(merge_all_samples=False, combine_matching_scans=False)
+        with QtCore.QSignalBlocker(self.radio_grouping):
+            self.radio_grouping.setCurrentIndex(0)
 
     def _clear_real_data(self):
         if self._live_ready:
@@ -2558,6 +2578,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.session.pop("radiography_cache", None)
         self.session.pop("radiography_replay", None)
         self.session.pop("radiography_result_settings", None)
+        self.session.pop("radiography_variants", None)
+        self.session["display"].pop("radiography_process_step", None)
         self._radiography_step_state = self._radiography_step_session = None
         if self._live_ready:
             self.radiography_process.clear_stage_results()
@@ -2591,8 +2613,22 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return
         if role not in self.session["sources"]:
             raise ValueError("Unknown image role")
-        paths = discover_tiffs(paths)
-        if not paths or set(paths).issubset(self.session["sources"][role]):
+        paths = tuple(paths)
+        recursive = self._live_ready and self.include_subfolders.isChecked()
+        if self._live_ready and (len(paths) > 32 or any(Path(p).expanduser().is_dir() for p in paths)):
+            self._start_operation(
+                "Finding TIFF images…",
+                lambda _p, cancel: discover_tiffs(paths, recursive=recursive, cancel_event=cancel),
+                lambda found: self._add_discovered_sources(role, found), show_activity=False,
+            )
+            return
+        self._add_discovered_sources(role, discover_tiffs(paths, recursive=recursive))
+
+    def _add_discovered_sources(self, role, paths):
+        if not paths:
+            self.live_status.setText("No TIFF images found in that selection.")
+            return
+        if set(paths).issubset(self.session["sources"][role]):
             return
         if self.session["demo"] and not self._confirm_discard():
             return
@@ -2611,7 +2647,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.jobs.clear()
             self._job_timer.stop()
             self._preview = None
-        super().add_source_paths(role, paths)
+        if self._live_ready and role == "projections":
+            self._reset_sample_grouping()
+        super()._add_discovered_sources(role, paths)
         if self._live_ready:
             self._apply_capabilities()
             self._apply_live_state()
@@ -2703,13 +2741,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     def _radiography_config(self, *, preview=False, through=None):
         """Reduction settings from the controls; shared by Process and ROI placement."""
-        methods = {
-            "MAD adaptive": "mad_adaptive",
-            "Robust median": "median",
-            "MAD average": "mad",
-            "Median": "median",
-            "Mean": "mean",
-        }
         roi = self.session["display"].get("roi")
         pipeline = self.session["pipeline"]
         parameters = self._method_settings()
@@ -2733,8 +2764,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             dark_files=tuple(self.session["sources"]["dark"]),
             sample_files=tuple(self.session["sources"]["projections"]),
             normalize=normalize,
-            merge_all_samples=self.radio_merge_all.isChecked(),
-            merge_method=methods.get(self.reference_combo.currentText(), "mad_adaptive"),
+            merge_all_samples=self.radio_grouping.currentData() == "all",
+            combine_matching_scans=self.radio_grouping.currentData() == "name",
+            merge_method=MERGE_METHODS[self.reference_combo.currentText()],
             max_memory_mb=effective_resources["memory_gb"] * 1024,
             process_count=effective_resources["cpus"],
             use_multiprocessing=not preview and through is None and effective_resources["cpus"] > 1,
@@ -2766,7 +2798,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             "dose": self.dose_check.isChecked(),
             "radiography_crop": deepcopy(pipeline.get("radiography_crop")),
             "radiography_output": self.radio_output_combo.currentText(),
-            "merge_all_samples": self.radio_merge_all.isChecked(),
+            "merge_all_samples": self.radio_grouping.currentData() == "all",
+            "combine_matching_scans": self.radio_grouping.currentData() == "name",
             "radiography_denoise": deepcopy(pipeline.get("radiography_denoise", {})),
             "advanced_settings": self._method_settings(),
         }
@@ -2776,13 +2809,79 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         roi = self.session["display"].get("roi") if self._dose_roi_frame == "native" else None
         return {"pipeline": settings, "dose_roi": deepcopy(roi)}
 
-    def test_radiography_step(self, stage, comparison="sample"):
-        self._run_radiography_step(stage, comparison, apply=False)
+    def _radiography_directory(self):
+        if self.session_path:
+            return Path(self.session_path).parent
+        samples = self.session["sources"]["projections"]
+        return Path(samples[0]).parent if samples else Path.home()
 
-    def process_radiography_step(self, stage, comparison="sample"):
-        self._run_radiography_step(stage, comparison, apply=True)
+    def _choose_reduction_folder(self, title):
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            self, title, str(self._radiography_directory())
+        )
+        return Path(folder) / "reductions" if folder else None
 
-    def _run_radiography_step(self, stage, comparison, *, apply):
+    def save_radiography_settings(self):
+        if self._live_task is not None:
+            return
+        try:
+            data = encode_settings(self._radiography_settings_snapshot()).encode("utf-8")
+            name, _ = QtWidgets.QFileDialog.getSaveFileName(
+                self, "Save radiography settings",
+                str(self._radiography_directory() / "radiography-settings.json"), "JSON (*.json)",
+            )
+            if not name:
+                return
+            path = Path(name).expanduser()
+            if not path.suffix:
+                path = path.with_suffix(".json")
+                if path.exists():
+                    raise ValueError("Select the existing JSON file to confirm replacement.")
+            if path.suffix.lower() != ".json":
+                raise ValueError("Use a .json filename for radiography settings.")
+            if self.session_path and path.resolve() == Path(self.session_path).resolve():
+                raise ValueError("Choose a different name from the workspace.")
+            from .exporting import protect_input_files
+
+            protect_input_files([path], self.session["sources"].values())
+            output = QtCore.QSaveFile(str(path))
+            if not output.open(QtCore.QIODevice.WriteOnly):
+                raise OSError(output.errorString())
+            if output.write(data) != len(data) or not output.commit():
+                raise OSError(output.errorString())
+            self.live_status.setText(f"Saved radiography settings · {path.name}")
+        except (ValueError, OSError, TypeError, OverflowError) as exc:
+            self.live_status.setText(f"Could not save settings: {exc}")
+
+    def load_radiography_settings(self):
+        if self._live_task is not None:
+            return
+        name, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Load radiography settings", str(self._radiography_directory()), "JSON (*.json)"
+        )
+        if not name:
+            return
+        try:
+            settings = load_settings(name)
+            # Ring removal belongs to tomography and is absent from portable files.
+            try:
+                current = self._method_settings()
+            except ValueError:
+                current = self.session["pipeline"].get("advanced_settings", {})
+            if "ring" in current:
+                settings["pipeline"]["advanced_settings"]["ring"] = current["ring"]
+        except (ValueError, OSError, TypeError, OverflowError) as exc:
+            self.live_status.setText(f"Could not load settings: {exc}")
+            return
+        self._radiography_step_state = None
+        self.radiography_process.clear_stage_results()
+        self._use_radiography_settings({"settings": settings})
+        message = f"Loaded {Path(name).name} · Review settings before processing."
+        if settings["dose_roi"] or settings["pipeline"]["radiography_crop"]:
+            message = f"Loaded {Path(name).name} · Check crop and ROI on this detector."
+        self.live_status.setText(message)
+
+    def preview_radiography_step(self, stage, comparison="sample"):
         from neutron_imaging_tools.resources import resource_context
 
         from .radiography_stages import process_radiography_stage
@@ -2815,12 +2914,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self._radiography_step_session = session
             self._radiography_step_state = result.state
             self.radiography_process.stage_result(
-                sample, stage, comparison, replace(result, state=None), saved=apply, settings=settings,
+                sample, stage, comparison, replace(result, state=None), settings=settings,
             )
             self.live_status.setText(result.message)
 
-        action = "Processing" if apply else "Testing"
-        self._start_operation(f"{action} {step} · {sample}…", run, show, show_activity=False)
+        self._start_operation(f"Previewing {step} · {sample}…", run, show, show_activity=False)
 
     def use_radiography_step_settings(self, stage, settings):
         """Restore the compared step without replacing choices in other tabs."""
@@ -2828,7 +2926,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return
         fields, method = {
             "crop": (("radiography_crop",), None),
-            "merge": (("reference_method", "merge_all_samples"), "reference_params"),
+            "merge": (("reference_method", "merge_all_samples", "combine_matching_scans"), "reference_params"),
             "raw_filter": (("outliers", "raw_filter"), "outliers"),
             "normalize": (("radiography_output",), None),
             "dose": (("dose",), None),
@@ -2872,9 +2970,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return
         variants = self.session.get("radiography_variants", [])
         number = max((entry["number"] for entry in variants), default=0) + 1
-        target = (Path(self.output_edit.text()).expanduser().resolve() /
-                  "reductions" / "variants" / uuid.uuid4().hex)
-        filters = [config.merge_method.replace("_", " ").title()]
+        filters = [config.merge_method.replace("_", " ").title(), self.radio_grouping.currentText()]
         if config.gamma_filter:
             filters.append("raw outliers")
         if (config.normalized_filter or {}).get("enabled"):
@@ -2890,15 +2986,25 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         def run(progress, cancel):
             from neutron_imaging_tools.resources import resource_context
 
-            from .processing import save_reduction_checkpoint
-
             with resource_context(resources):
-                result = run_reduction(config, progress=progress, cancel_event=cancel,
-                                       interactive=True)
-                if not keep and result.replay is not None:
-                    return {"replay": result.replay}
-                progress(0.99, f"Saving variant {number:02d}…")
+                return run_reduction(config, progress=progress, cancel_event=cancel, interactive=True)
+
+        def store(result):
+            if not keep and result.replay is not None:
+                saved({"replay": result.replay})
+                return
+            root = self._choose_reduction_folder("Choose a folder for this lossless variant")
+            if root is None:
+                self.live_status.setText("Variant save cancelled.")
+                return
+            target = root / "variants" / uuid.uuid4().hex
+
+            def write(_progress, cancel):
+                from .processing import save_reduction_checkpoint
+
                 return {"checkpoint": save_reduction_checkpoint(result, target, cancel_event=cancel)}
+
+            self._start_operation(f"Saving variant {number:02d}…", write, saved, show_activity=False)
 
         def saved(storage):
             record.update(storage)
@@ -2907,7 +3013,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.mark_dirty()
             self.live_status.setText(f"Saved radiography variant {number:02d} · {sample}")
 
-        self._start_operation(f"Testing variant {number:02d} · {sample}…", run, saved,
+        self._start_operation(f"Running variant {number:02d} · {sample}…", run, store,
                               show_activity=False)
 
     def compare_radiography_variants(self, focused=None):
@@ -2925,6 +3031,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     def _use_radiography_settings(self, variant):
         settings = variant["settings"]
+        self.session["pipeline"]["combine_matching_scans"] = False
         self.session["pipeline"].update(deepcopy(settings["pipeline"]))
         roi = settings.get("dose_roi")
         if roi is None:
@@ -2969,11 +3076,13 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.live_status.setText(str(exc))
             return
         normalize = config.normalize
-        self._radiography_step_state = None
-
         cache_root = None
         if self.radio_save_checkpoint.isChecked():
-            cache_root = Path(self.output_edit.text()).expanduser().resolve() / "reductions"
+            cache_root = self._choose_reduction_folder("Choose a folder for the latest radiography result")
+            if cache_root is None:
+                self.live_status.setText("Processing cancelled. No result folder selected.")
+                return
+        self._radiography_step_state = None
 
         def reduce(progress, cancel):
             from .processing import save_latest_reduction
@@ -3385,7 +3494,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if self.mode == "Radiography":
             self.session["pipeline"]["radiography_crop"] = list(crop) if crop else None
             self.radio_crop_summary.setText(f"Native Y, X: {crop} (exclusive maxima)" if crop else "Full detector · crop disabled")
-            self.live_status.setText("Detector crop updated. Test the Crop step to inspect the retained area.")
+            self.live_status.setText("Detector crop updated. Preview Crop to inspect the retained area.")
             self._apply_radiography_stage()
             self.mark_dirty()
             return
@@ -3503,7 +3612,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                     + (" (within detector crop)" if crop else ""))
                 self.dose_check.setChecked(True)
                 self.mark_dirty()
-                self.live_status.setText("Open-beam ROI set. Test the Dose step to inspect the correction.")
+                self.live_status.setText("Open-beam ROI set. Preview the Dose step to inspect the correction.")
                 self._apply_live_state()
             dialog.deleteLater()
 
@@ -3684,7 +3793,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 "A", self.left_group_combo.currentText(), self.left_product_combo.currentText(), self.image_a.image,
                 manifest, crop=config.crop, spacing_mm=spacing, initial_roi=current_roi,
             ))
-        output = Path(self.output_edit.text()).expanduser()
+        output = self._radiography_directory()
         protected = [output / "reductions", output / "checkpoints"]
         if self._real_run_dir:
             protected.append(Path(self._real_run_dir) / "checkpoints")
@@ -3710,7 +3819,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
         result = self._live_result
         dialog = BatchExportDialog(
-            initial_directory=self.output_edit.text(), parent=self,
+            initial_directory=self._radiography_directory(), parent=self,
             result=result,
         )
         if dialog.exec() != QtWidgets.QDialog.Accepted:
@@ -6071,7 +6180,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
             self,
             "Export scientific array",
-            str(Path(self.output_edit.text()) / filename),
+            str((self._radiography_directory() if self.mode == "Radiography" else Path(self.output_edit.text())) / filename),
             "TIFF (*.tif *.tiff)",
         )
         if not path:

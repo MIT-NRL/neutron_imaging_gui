@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neutron-imaging-gui"
-version = "0.2.0"
+version = "0.3.0"
 description = "Interactive neutron-imaging data reduction workflow."
 readme = "README.md"
 license = { file = "LICENSE" }

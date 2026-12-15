@@ -71,14 +71,14 @@ def test_stage_cache_reuses_upstream_merge_and_notices_rewritten_tiff(tmp_path, 
         dose_normalization=True, denoise_method="unavailable-later-method",
     )
     merged = stages.process_radiography_stage(config, "merge")
-    loader = stages._load_stack
+    loader = stages._merge_files
     reads = []
 
     def counted(*args, **kwargs):
         reads.append(args[0])
         return loader(*args, **kwargs)
 
-    monkeypatch.setattr(stages, "_load_stack", counted)
+    monkeypatch.setattr(stages, "_merge_files", counted)
     filtered = stages.process_radiography_stage(config, "raw_filter", state=merged.state)
     retested = stages.process_radiography_stage(
         replace(config, raw_filter={**config.raw_filter, "dif": 1000}),

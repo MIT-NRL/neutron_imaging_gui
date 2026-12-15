@@ -1371,7 +1371,9 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
     def add_source_paths(self, role, paths):
         if role not in self.session["sources"]:
             raise ValueError("Unknown image role")
-        discovered = discover_tiffs(paths)
+        self._add_discovered_sources(role, discover_tiffs(paths))
+
+    def _add_discovered_sources(self, role, discovered):
         if not discovered:
             self.log("No TIFF images found in that selection.")
             return

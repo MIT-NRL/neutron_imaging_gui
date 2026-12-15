@@ -16,8 +16,7 @@ from .processing import (
     _denoise_transmission,
     _filter_enabled,
     _filter_merged,
-    _load_stack,
-    _merge_stack,
+    _merge_files,
     _normalize_sample,
     _preflight_reduction_memory,
     _radiography_memory_budget,
@@ -202,8 +201,7 @@ class _StageWork:
                 raw_filter=None, gamma_filter=False, normalized_filter=None, denoise_method="none",
             )
             _preflight_reduction_memory(stack_config, self.cancel_event, retained_extra_bytes=self._retained_bytes())
-            stack = _load_stack(files, self.cancel_event, self.update, role, crop=config.crop)
-            return _merge_stack(stack, config, self.update, role, _ROLE_NAMES[role]), ""
+            return _merge_files(files, config, self.cancel_event, self.update, role, _ROLE_NAMES[role]), ""
 
         return self._image((role, "merge"), identity, compute)
 

@@ -50,7 +50,7 @@ class StageDocks:
         panel = w.radiography_process
         for stage, widgets in {
             "Dataset": [],
-            "Process": [panel.step_actions, panel.summary_actions, w.reduce_button],
+            "Process": [panel.preview_step, w.reduce_button],
             "Review": [self.radiography_analysis["Review"]],
             "Export": [self.radiography_analysis["Export"], w.radiography_export_button, w.export_image_button],
         }.items():
@@ -60,7 +60,7 @@ class StageDocks:
             target = RADIOGRAPHY_NEXT.get(stage)
             if target:
                 step = button(f"Continue · {target} ▸",
-                              lambda _=False, s=target: w.set_stage(s, "Radiography"))
+                              lambda _=False, s=target: self._continue_radiography(s))
                 page.layout().addWidget(step, alignment=QtCore.Qt.AlignRight)
                 step.setToolTip({
                     "Dataset": "Choose processing settings for these exposures.",
@@ -116,6 +116,11 @@ class StageDocks:
         widget.style().unpolish(widget)
         widget.style().polish(widget)
 
+    def _continue_radiography(self, target):
+        if target == "Process":
+            self.window.session["display"]["radiography_process_step"] = "summary"
+        self.window.set_stage(target, "Radiography")
+
     def _sync_radiography(self, *, real, busy):
         w = self.window
         active = w.stage if w.stage in self.radiography_pages else None
@@ -140,18 +145,13 @@ class StageDocks:
         result = w._live_result is not None
         samples = bool(w.session["sources"]["projections"])
         normalizes = w._radio_normalizes()
-        needs_white = normalizes and not w.session["sources"]["white"]
         needs_roi = (normalizes and w.dose_check.isChecked()
                      and (w._dose_roi_frame != "native" or not w.session["display"].get("roi")))
         text, ready = {
             "Dataset": ("Add sample images, and white (and optionally dark) fields for "
                         "transmission, then Continue." if not samples else
                         "Sources ready. Continue to processing.", samples),
-            "Process": ("Add sample images first." if not samples else
-                        "Add white fields to produce normalized transmission." if needs_white else
-                        "Set an open-beam ROI first, or turn off dose correction." if needs_roi else
-                        "Process the dataset to refresh Review with the chosen settings." if result else
-                        "Process the dataset after comparing settings on a sample group.", result),
+            "Process": ("", result),  # Step-specific guidance below.
             "Review": ("Process the dataset first." if not result else
                        "Display settings change appearance only. Continue to export.", result),
             "Export": ("Process the dataset first." if not result else
@@ -160,7 +160,7 @@ class StageDocks:
         self.radiography_status[active].setText(text)
         if step is not None:
             step.setEnabled(ready and not busy)
-            self._primary(step, ready)
+            self._primary(step, ready and active != "Process")
         if active == "Process":
             w.reduce_button.setEnabled(w.reduce_button.isEnabled() and not needs_roi)
             panel = w.radiography_process
@@ -173,8 +173,22 @@ class StageDocks:
     def sync_process_actions(self):
         w = self.window
         summary = w.radiography_process.selected_stage() == "summary"
-        self.radiography_continue["Process"].setVisible(summary)
-        self._primary(w.reduce_button, summary)
+        self.radiography_continue["Process"].setVisible(summary and w._live_result is not None)
+        w.reduce_button.setVisible(summary)
+        note = self.radiography_status["Process"]
+        if not summary:
+            note.setText("Preview one group here. Return to Overview to process all groups.")
+        elif not w.session["sources"]["projections"]:
+            note.setText("Add sample images in Dataset.")
+        elif w._radio_normalizes() and not w.session["sources"]["white"]:
+            note.setText("Add white fields or choose merged counts in Normalize.")
+        elif w._radio_normalizes() and w.dose_check.isChecked() and (
+            w._dose_roi_frame != "native" or not w.session["display"].get("roi")
+        ):
+            note.setText("Set an open-beam ROI in Dose or turn off dose correction.")
+        else:
+            note.setText("Process all groups to update Review." if w._live_result is not None
+                         else "Process all groups with the current settings.")
 
     def sync(self, *, real, prepared, current, busy):
         w = self.window

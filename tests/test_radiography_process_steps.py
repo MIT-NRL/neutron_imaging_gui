@@ -18,13 +18,14 @@ def step_panel():
             "projections": ["sample_001.tif"], "white": ["white_001.tif"], "dark": [],
         }},
         views=QtWidgets.QStackedWidget(),
-        radio_merge_all=QtWidgets.QCheckBox(), expert_toggle=QtWidgets.QCheckBox(),
+        radio_grouping=QtWidgets.QComboBox(), radio_group_summary=QtWidgets.QLabel(), expert_toggle=QtWidgets.QCheckBox(),
         _radio_dose_widgets=[QtWidgets.QCheckBox()],
         _radio_normalizes=lambda: True,
         test_radiography_settings=lambda: None,
         compare_radiography_variants=lambda: None,
-        test_radiography_step=lambda *_: None,
-        process_radiography_step=lambda *_: None,
+        preview_radiography_step=lambda *_: None,
+        load_radiography_settings=lambda: None,
+        save_radiography_settings=lambda: None,
         use_radiography_step_settings=lambda *_: None,
         mark_dirty=lambda: None,
     )
@@ -90,12 +91,12 @@ def test_step_controls_follow_the_active_tab_and_counts_mode(step_panel):
     _open_step(panel, "dose")
     assert not window._radio_dose_widgets[0].isHidden()
     assert window.radio_output_combo.isHidden()
-    assert not panel.test_step.isEnabled()
+    assert not panel.preview_step.isEnabled()
     assert panel.next_step.isEnabled()
     assert "normalized transmission" in panel.status.text()
 
 
-def test_process_accepts_the_tested_output_and_keeps_the_previous_candidate(step_panel):
+def test_repeating_preview_keeps_the_previous_candidate(step_panel):
     panel = step_panel
     sample, _ = panel.selected_files()
     _open_step(panel, "merge")
@@ -103,13 +104,24 @@ def test_process_accepts_the_tested_output_and_keeps_the_previous_candidate(step
     second = {"method": "mean"}
     panel.stage_result(sample, "merge", "sample", _result(4), settings=first)
     panel.stage_result(sample, "merge", "sample", _result(6), settings=second)
-    panel.stage_result(sample, "merge", "sample", _result(6), saved=True, settings=second)
+    panel.stage_result(sample, "merge", "sample", _result(6), settings=second)
     panel.view_mode.setCurrentIndex(panel.view_mode.findData("previous"))
     np.testing.assert_array_equal(panel.canvases[2].image, np.full((3, 4), 2))
     _open_step(panel, "summary")
-    assert panel.summary.topLevelItem(1).text(1) == "Processed"
-    panel.stage_result(sample, "merge", "sample", _result(8), settings={"method": "mad"})
-    assert panel.summary.topLevelItem(1).text(1) == "Tested"
+    assert panel.tabs.currentIndex() == 0
+    assert panel.preview_step.isHidden()
+    panel.summary.itemWidget(panel.summary.topLevelItem(1), 2).click()
+    assert panel.selected_stage() == "merge"
+    _open_step(panel, "attenuation")
+    panel.next_step.click()
+    assert panel.selected_stage() == "summary"
+
+
+def test_counts_return_to_overview_after_normalize(step_panel):
+    step_panel.window._radio_normalizes = lambda: False
+    _open_step(step_panel, "normalize")
+    step_panel.next_step.click()
+    assert step_panel.selected_stage() == "summary"
 
 
 def test_counts_steps_are_available_before_white_fields(step_panel):
@@ -118,9 +130,7 @@ def test_counts_steps_are_available_before_white_fields(step_panel):
     panel.sync_actions(ready=False, busy=False, real=True)
     for step in ("crop", "merge", "raw_filter"):
         _open_step(panel, step)
-        assert panel.test_step.isEnabled()
-        assert panel.process_step.isEnabled()
+        assert panel.preview_step.isEnabled()
     _open_step(panel, "normalize")
-    assert not panel.test_step.isEnabled()
-    assert not panel.process_step.isEnabled()
+    assert not panel.preview_step.isEnabled()
     assert "white-field exposure" in panel.status.text()

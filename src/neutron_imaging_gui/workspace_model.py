@@ -290,7 +290,7 @@ def _validate_session(session: Any) -> dict[str, Any]:
             from .processing import RADIOGRAPHY_OUTPUTS
 
             choice(value["radiography_output"], RADIOGRAPHY_OUTPUTS, f"{label}.radiography_output")
-        for key in ("merge_all_samples", "save_reduction_checkpoint"):
+        for key in ("merge_all_samples", "combine_matching_scans", "save_reduction_checkpoint"):
             if key in value:
                 check(value[key], False, f"{label}.{key}")
         crop = value.get("radiography_crop")

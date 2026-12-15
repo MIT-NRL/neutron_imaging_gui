@@ -113,29 +113,34 @@ class ReductionConfig:
         from neutron_imaging_tools.denoising import validate_denoising
 
         validate_denoising(self.denoise_method, self.denoise_params)
-        if self.reference_params is not None:
-            if not isinstance(self.reference_params, dict):
-                raise ValueError("Reference merge parameters must be a dictionary.")
-            common = {"local_window", "scale_floor", "local_std_floor", "chunk_rows"}
-            allowed = (common | {"clip_sigma"} if self.merge_method == "mad" else
-                       common | {"bright_clip_sigma", "dark_clip_sigma", "edge_threshold_sigma",
-                                 "instability_ratio", "edge_guard_size", "noise_sample_stride", "noise_factor"}
-                       if self.merge_method == "mad_adaptive" else set())
-            unknown = self.reference_params.keys() - allowed
-            if unknown:
-                raise ValueError(f"Unsupported reference merge parameters: {sorted(unknown)}")
-            for key, value in self.reference_params.items():
-                if key == "noise_factor" and value is None:
-                    continue
-                if key in {"local_window", "edge_guard_size", "noise_sample_stride", "chunk_rows"}:
-                    minimum = 3 if key == "local_window" else 1
-                    valid = isinstance(value, (int, np.integer)) and value >= minimum
-                    if key in {"local_window", "edge_guard_size"}:
-                        valid = valid and value % 2 == 1
-                else:
-                    valid = isinstance(value, (int, float)) and np.isfinite(value) and value > 0
-                if not valid:
-                    raise ValueError(f"Invalid reference merge parameter: {key}")
+        validate_reference_params(self.merge_method, self.reference_params)
+
+
+def validate_reference_params(merge_method, params):
+    """Check merge options before applying a settings file or running a reduction."""
+    if params is not None:
+        if not isinstance(params, dict):
+            raise ValueError("Reference merge parameters must be a dictionary.")
+        common = {"local_window", "scale_floor", "local_std_floor", "chunk_rows"}
+        allowed = (common | {"clip_sigma"} if merge_method == "mad" else
+                   common | {"bright_clip_sigma", "dark_clip_sigma", "edge_threshold_sigma",
+                             "instability_ratio", "edge_guard_size", "noise_sample_stride", "noise_factor"}
+                   if merge_method == "mad_adaptive" else set())
+        unknown = params.keys() - allowed
+        if unknown:
+            raise ValueError(f"Unsupported reference merge parameters: {sorted(unknown)}")
+        for key, value in params.items():
+            if key == "noise_factor" and value is None:
+                continue
+            if key in {"local_window", "edge_guard_size", "noise_sample_stride", "chunk_rows"}:
+                minimum = 3 if key == "local_window" else 1
+                valid = isinstance(value, (int, np.integer)) and value >= minimum
+                if key in {"local_window", "edge_guard_size"}:
+                    valid = valid and value % 2 == 1
+            else:
+                valid = isinstance(value, (int, float)) and np.isfinite(value) and value > 0
+            if not valid:
+                raise ValueError(f"Invalid reference merge parameter: {key}")
 
 
 @dataclass
@@ -172,17 +177,20 @@ class ReductionResult:
 ProgressCallback = Callable[[str, int, int, str], None]
 
 
-def discover_tiffs(paths: Iterable[str | Path]) -> list[str]:
-    discovered: list[Path] = []
+def discover_tiffs(paths: Iterable[str | Path], *, recursive=False, cancel_event=None) -> list[str]:
+    """Expand folders once and avoid counting the same TIFF twice via overlapping selections."""
+    discovered = set()
     for value in paths:
         path = Path(value).expanduser()
         if path.is_dir():
-            discovered.extend(
-                item for item in path.iterdir() if item.is_file() and item.suffix.lower() in TIFF_SUFFIXES
-            )
-        elif path.is_file() and path.suffix.lower() in TIFF_SUFFIXES:
-            discovered.append(path)
-    return [str(path.resolve()) for path in sorted(set(discovered), key=_natural_key)]
+            candidates = path.rglob("*") if recursive else path.iterdir()
+        else:
+            candidates = (path,)
+        for item in candidates:
+            _check_cancelled(cancel_event)
+            if item.suffix.lower() in TIFF_SUFFIXES and item.is_file():
+                discovered.add(str(item.resolve()))
+    return sorted(discovered, key=_natural_key)
 
 
 def group_repeated_files(
@@ -193,15 +201,20 @@ def group_repeated_files(
     if merge_all and ordered:
         return OrderedDict([("merged_sample", tuple(ordered))])
     for value in ordered:
-        path = Path(value)
-        match = _REPEATED_EXPOSURE.match(path.stem)
-        name = match.group("group") if match else path.stem
-        if combine_scans:
-            uid_match = _SCAN_UID_SUFFIX.match(name)
-            if uid_match:
-                name = uid_match.group("sample")
-        groups.setdefault(name, []).append(str(path))
-    return OrderedDict((name, tuple(files)) for name, files in sorted(groups.items()))
+        stem = Path(value).stem
+        # Acquisition names end in _<8 hex UID>_<exposure>. Keep numeric
+        # sample labels before the UID intact, even for all-numeric UIDs.
+        match = _REPEATED_EXPOSURE.match(stem)
+        name = match.group("group") if match else stem
+        uid = _SCAN_UID_SUFFIX.match(name)
+        if uid is None and match and len(match.group("index")) == 8:
+            uid = _SCAN_UID_SUFFIX.match(stem)
+        if uid:
+            name = uid.group("sample")
+            if not combine_scans:
+                name += "_" + uid.group("uid").lower()
+        groups.setdefault(name, []).append(value)
+    return OrderedDict((name, tuple(groups[name])) for name in sorted(groups, key=_natural_key))
 
 
 def load_image(path: str | Path, crop=None) -> np.ndarray:
@@ -231,7 +244,9 @@ def run_reduction(
     _check_cancelled(cancel_event)
     started_at = datetime.now(timezone.utc)
     started_clock = time.perf_counter()
-    memory_plan = _preflight_reduction_memory(runtime_config, cancel_event, interactive=interactive)
+    metadata = {}
+    memory_plan = _preflight_reduction_memory(runtime_config, cancel_event, interactive=interactive,
+                                               metadata=metadata)
     replay = None
     if interactive and memory_plan["small_input"]:
         from neutron_imaging_tools.workflow import source_identity
@@ -267,7 +282,7 @@ def run_reduction(
 
     # Bind provenance to the finished calculation, before files can move or
     # subsequent UI edits change the acquisition metadata used by an export.
-    result.source_manifest = build_export_manifest(result)
+    result.source_manifest = build_export_manifest(result, metadata=metadata)
     result.source_manifest["execution"] = memory_plan
     roles = "sample_white_dark" if config.normalize else "sample"
     processing_order = [f"crop_{roles}"] if config.crop is not None else []
@@ -307,8 +322,7 @@ class RadiographyRoiPreview:
         _preflight_reduction_memory(config, cancel_event, preview=True)
 
         def load(files, stage):
-            stack = _load_stack(files, cancel_event, None, stage, crop=config.crop)
-            return _prepare_stack(stack, config, ncore=config.process_count)
+            return _prepare_files(files, config, cancel_event, None, stage, stage, ncore=config.process_count)
 
         white = load(config.white_files, "white")
         dark = load(config.dark_files, "dark") if config.dark_files else np.zeros_like(white)
@@ -321,9 +335,8 @@ class RadiographyRoiPreview:
     def transmission(self, index, cancel_event=None):
         name, files = self.groups[index]
         white, dark, denominator, valid = self._refs
-        combined = _prepare_stack(
-            _load_stack(files, cancel_event, None, "samples", crop=self.config.crop), self.config,
-            ncore=self.config.process_count)
+        combined = _prepare_files(files, self.config, cancel_event, None, "samples", name,
+                                  ncore=self.config.process_count)
         product = _sample_product(name, files, combined, white, dark, denominator, valid,
                                   self.config, lambda *_a, **_k: None, cancel_event=cancel_event)
         return {"image": np.asarray(product.transmission, np.float32), "index": int(index),
@@ -346,7 +359,7 @@ def _radiography_memory_budget(config):
     return int(available * .8)
 
 
-def _source_image_layouts(paths, cancel_event=None):
+def _source_image_layouts(paths, cancel_event=None, *, metadata=None):
     """Inspect dimensions and non-mappable TIFF decoding costs without reading pixels."""
     shapes = {}
     decode_peaks = {}
@@ -354,6 +367,9 @@ def _source_image_layouts(paths, cancel_event=None):
     for path in dict.fromkeys(paths):
         _check_cancelled(cancel_event)
         with tifffile.TiffFile(path) as tif:
+            if metadata is not None:
+                from .exporting import read_tiff_metadata
+                metadata[path] = read_tiff_metadata(path, opened=tif)
             series = tif.series[0]
             shape, axes = tuple(series.shape), series.axes
             pixels = int(np.prod(shape, dtype=object))
@@ -386,12 +402,12 @@ SMALL_INPUT_FILES = 128
 
 
 def _preflight_reduction_memory(config, cancel_event=None, *, preview=False,
-                                retained_extra_bytes=0, interactive=False):
+                                retained_extra_bytes=0, interactive=False, metadata=None):
     """Bound in-memory stacks/products from TIFF headers before decoding pixels."""
     groups = config.sample_groups()
     file_groups = [files for files in (config.white_files, config.dark_files, *groups.values()) if files]
     shapes, decode_peaks, expected = _source_image_layouts(
-        (path for files in file_groups for path in files), cancel_event,
+        (path for files in file_groups for path in files), cancel_event, metadata=metadata,
     )
     if config.crop is not None:
         y0, y1, x0, x1 = config.crop
@@ -415,10 +431,12 @@ def _preflight_reduction_memory(config, cancel_event=None, *, preview=False,
     retained += retained_extra_bytes
     # Bound the input stack plus robust merge temporaries and image-sized filter arrays.
     stack_factor = 4 if _raw_filter_enabled(config) else 3
-    task_peaks = sorted((max(
-        image_bytes * (stack_factor * len(files) + 20),
-        image_bytes * (len(files) + 2) + max(decode_peaks[path] for path in files),
-    ) for files in file_groups), reverse=True)
+    def task_peak(files):
+        planes = min(2, len(files)) if config.merge_method == "mean" else len(files)
+        return max(image_bytes * (stack_factor * planes + 20),
+                   image_bytes * (planes + 2) + max(decode_peaks[path] for path in files))
+
+    task_peaks = sorted(map(task_peak, file_groups), reverse=True)
     normalization_peak = 8 * image_bytes if config.normalize else 0  # float64 clipping/log temporaries
     serial_peak = retained + max(task_peaks[0], normalization_peak)
     budget = _radiography_memory_budget(config)
@@ -430,10 +448,10 @@ def _preflight_reduction_memory(config, cancel_event=None, *, preview=False,
             "Images have not been decoded; no binning was applied."
         )
     file_count = sum(map(len, file_groups))
-    small = (file_count <= SMALL_INPUT_FILES
-             and file_count * expected[0] * expected[1] * 4 <= SMALL_INPUT_BYTES)
+    lightweight = file_count * expected[0] * expected[1] * 4 <= SMALL_INPUT_BYTES
+    small = file_count <= SMALL_INPUT_FILES and lightweight
     workers = 1
-    if config.use_multiprocessing and not (interactive and small):
+    if config.use_multiprocessing and not (interactive and lightweight):
         from neutron_imaging_tools.resources import resolve_local_resources
 
         limit = resolve_local_resources({"cpus": config.process_count, "memory_gb": 1},
@@ -511,14 +529,9 @@ def _run_reduction_serial(
 
     white = dark = None
     if config.normalize:
-        white_stack = _load_stack(config.white_files, cancel_event, update, "white", crop=config.crop)
-        white = _prepare_stack(white_stack, config, update, "white", "white field", ncore=1)
-        del white_stack
-
+        white = _prepare_files(config.white_files, config, cancel_event, update, "white", "white field")
         if config.dark_files:
-            dark_stack = _load_stack(config.dark_files, cancel_event, update, "dark", crop=config.crop)
-            dark = _prepare_stack(dark_stack, config, update, "dark", "dark field", ncore=1)
-            del dark_stack
+            dark = _prepare_files(config.dark_files, config, cancel_event, update, "dark", "dark field")
         else:
             dark = np.zeros_like(white)
             update("dark", "Dark correction omitted; normalizing sample / white")
@@ -528,9 +541,7 @@ def _run_reduction_serial(
     products: "OrderedDict[str, ImageProducts]" = OrderedDict()
     for group_name, files in groups.items():
         update("samples", f"Loading {group_name}")
-        stack = _load_stack(files, cancel_event, update, "samples", crop=config.crop)
-        combined = _prepare_stack(stack, config, update, "samples", group_name, ncore=1)
-        del stack
+        combined = _prepare_files(files, config, cancel_event, update, "samples", group_name)
         products[group_name] = _sample_product(
             group_name, files, combined, white, dark, denominator,
             valid_denominator, config, update, cancel_event=cancel_event, ncore=1,
@@ -576,8 +587,7 @@ def _process_update(stage: str, message: str, increment: int = 0) -> None:
 def _prepare_files_process(stage: str, label: str, files, config: ReductionConfig):
     """Load and prepare one independent image group inside a child process."""
     _process_update(stage, f"Loading {label}")
-    stack = _load_stack(files, _PROCESS_CANCEL_EVENT, _process_update, stage, crop=config.crop)
-    return _prepare_stack(stack, config, _process_update, stage, label, ncore=1)
+    return _prepare_files(files, config, _PROCESS_CANCEL_EVENT, _process_update, stage, label)
 
 
 def _run_reduction_parallel(
@@ -826,43 +836,54 @@ def _calculate_attenuation(transmission, minimum):
     return np.asarray(attenuation, dtype=np.float32)
 
 
-def _load_stack(files, cancel_event, update, stage, crop=None):
-    stack = None
-    for index, file_path in enumerate(files):
-        _check_cancelled(cancel_event)
-        image = load_image(file_path, **({"crop": crop} if crop is not None else {}))
-        if len(files) == 1:
-            if update is not None:
-                update(stage, f"Loaded {Path(file_path).name}", 1)
-            return image[None, ...]
-        if stack is None:
-            stack = np.empty((len(files), *image.shape), dtype=image.dtype)
-        elif image.shape != stack.shape[1:]:
-            raise ValueError(f"Image shape mismatch: {image.shape} versus {stack.shape[1:]} for {file_path}.")
-        stack[index] = image
-        if update is not None:
-            update(stage, f"Loaded {Path(file_path).name}", 1)
-    if stack is None:
-        raise ValueError("Cannot load an empty exposure group.")
-    return stack
-
-
-def _prepare_stack(stack, config, update=None, stage="processing", label="image group", *, ncore=None):
-    merged = _merge_stack(stack, config, update, stage, label)
+def _prepare_files(files, config, cancel_event, update, stage, label, *, ncore=1):
+    # Release the temporal stack before allocating any spatial filter buffers.
+    merged = _merge_files(files, config, cancel_event, update, stage, label)
     return _filter_merged(merged, config, update, stage, label, ncore=ncore)
 
 
-def _merge_stack(stack, config, update, stage, label):
+def _merge_files(files, config, cancel_event, update, stage, label):
+    """Stream means, retaining a stack only for methods that need every exposure."""
     from neutron_imaging_tools.merging import combine_images
 
+    if not files:
+        raise ValueError("Cannot load an empty exposure group.")
+    mean = config.merge_method == "mean"
+    crop = {"crop": config.crop} if config.crop is not None else {}
+    for index, file_path in enumerate(files):
+        _check_cancelled(cancel_event)
+        image = load_image(file_path, **crop)
+        if index == 0:
+            shape = image.shape
+            if len(files) == 1:
+                merged = image
+            elif mean:
+                # Never mutate an input view or a memory-mapped detector file.
+                merged = np.array(image, dtype=np.float32, copy=True)
+            else:
+                stack = np.empty((len(files), *shape), dtype=image.dtype)
+                stack[0] = image
+        elif image.shape != shape:
+            raise ValueError(f"Image shape mismatch: {image.shape} versus {shape} for {file_path}.")
+        elif mean:
+            np.add(merged, image, out=merged)
+        else:
+            stack[index] = image
+        del image
+        if update is not None:
+            update(stage, f"Loaded {Path(file_path).name}", 1)
+    _check_cancelled(cancel_event)
     if update is not None:
         update(stage, f"Merging {label} with {config.merge_method}")
-    merged = combine_images(stack, method=config.merge_method, axis=0,
-                            **(config.reference_params or {}))
-    merged = np.asarray(merged, dtype=np.float32)
+    if len(files) > 1:
+        if mean:
+            merged /= len(files)
+        else:
+            merged = combine_images(stack, method=config.merge_method, axis=0,
+                                    **(config.reference_params or {}))
     if update is not None:
         update(stage, f"Merged {label}", 1)
-    return merged
+    return np.asarray(merged, dtype=np.float32)
 
 
 def _filter_merged(merged, config, update, stage, label, *, ncore=None):
