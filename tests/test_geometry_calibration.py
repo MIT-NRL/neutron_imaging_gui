@@ -91,7 +91,18 @@ class GeometryCalibrationTests(unittest.TestCase):
         handle.sinogram.assert_not_called()
 
     @unittest.skipUnless(importlib.util.find_spec("tomopy"), "TomoPy optional")
-    def test_vo_reads_central_sinograms_and_retains_roll(self):
+    def test_unbudgeted_geometry_still_respects_allocation_headroom(self):
+        handle = SimpleNamespace(angles_deg=np.arange(360.), shape=(360, 48, 123), sinogram=mock.Mock())
+        with tempfile.TemporaryDirectory() as folder, mock.patch(
+            "neutron_imaging_gui.live_backend.open_dataset", return_value=handle
+        ), mock.patch("neutron_imaging_tools.resources.detect_local_limits",
+                      return_value={"memory_bytes": 1024**2}):
+            with self.assertRaisesRegex(MemoryError, "1.00 MiB available"):
+                estimate_dataset_geometry(folder, "vo", {})
+        handle.sinogram.assert_not_called()
+
+    @mock.patch("neutron_imaging_tools.preparation_memory.process_resident_bytes", return_value=2 * 1024**3)
+    def test_vo_reads_central_sinograms_and_retains_roll(self, _resident):
         angles = np.arange(0., 360., 1.5)
         center = 66.55
         data = np.exp(-attenuation_phantom(angles, (48, 123), center, 3.))

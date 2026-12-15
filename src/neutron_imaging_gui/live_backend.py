@@ -923,12 +923,20 @@ def estimate_dataset_geometry(run_dir, method, settings, progress=None, cancel_e
     height, width = handle.shape[1:]
 
     def check_memory(estimated_bytes):
-        available = preparation_available_bytes(settings.get("memory_gb", 1))
+        if "memory_gb" in settings:
+            # An explicit workspace budget includes the current process.
+            available = preparation_available_bytes(settings["memory_gb"])
+        else:
+            # For standalone callers, limit scratch space to 1 GiB and the
+            # remaining local/allocation headroom, which already excludes RSS.
+            from neutron_imaging_tools.resources import detect_local_limits
+
+            available = min(1024**3, detect_local_limits()["memory_bytes"])
         if estimated_bytes > available:
-            gib = 1024**3
+            unit, scale = ("MiB", 1024**2) if estimated_bytes < 1024**3 else ("GiB", 1024**3)
             raise MemoryError(
-                f"Geometry calibration needs about {estimated_bytes / gib:.2f} GiB of additional "
-                f"working RAM with {available / gib:.2f} GiB available. "
+                f"Geometry calibration needs about {estimated_bytes / scale:.2f} {unit} of additional "
+                f"working RAM with {available / scale:.2f} {unit} available. "
                 "Increase binning or allocate more RAM."
             )
 
