@@ -1262,6 +1262,46 @@ class LiveWorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unavailable"):
             window._radiography_denoise_settings({})
 
+    def test_radiography_exports_prefer_import_folder_and_keep_figure_style(self):
+        from neutron_imaging_gui.export_dialogs import CurrentImageExportDialog, BatchExportDialog
+        from neutron_imaging_gui.radiography_analysis import RadiographyAnalysisDialog
+        from neutron_imaging_gui.workspace_model import load_session
+
+        w = self.window
+        w.add_source_paths("white", [self.write("white.tif", 100)])
+        w.add_source_paths("projections", [self.write("a.tif", 70), self.write("b.tif", 90)])
+        w.set_stage("Process", "Radiography")
+        w.run_radiography()
+        self.wait_for_task()
+        w.session_path = self.root / "workspace" / "session.json"
+        w.session_path.parent.mkdir()
+        w.set_stage("Export", "Radiography")
+        w.product_combo.setCurrentText("Transmission")
+
+        def choose(dialog):
+            self.assertEqual(dialog._output_dir, self.root)
+            self.assertEqual(len(dialog._batch_groups()), 2)
+            dialog._export(figure=True, batch=True)
+            return QtWidgets.QDialog.Rejected
+
+        def save(dialog):
+            dialog.colormap_combo.setCurrentIndex(dialog.colormap_combo.findData("magma"))
+            dialog.dpi_spin.setValue(95)
+            return QtWidgets.QDialog.Accepted
+
+        with mock.patch.object(RadiographyAnalysisDialog, "exec", choose), mock.patch.object(
+                CurrentImageExportDialog, "exec_", save):
+            w._analyze_radiography()
+        for name in ("a", "b"):
+            self.assertTrue((self.root / f"{name}_transmission.png").exists())
+        self.assertTrue(w.save_workspace())
+        self.assertEqual(load_session(w.session_path)["display"]["radiography_figure"]["cmap"], "magma")
+        with mock.patch.object(BatchExportDialog, "exec", lambda dialog: QtWidgets.QDialog.Accepted):
+            w.export_radiography()
+            self.wait_for_task()
+        self.assertTrue((self.root / "transmission" / "b_transmission.tif").exists(), w.live_status.text())
+        self.assertFalse((self.root / "neutron_imaging_export").exists())
+
     def test_radiography_export_denoised_categories_require_products(self):
         from neutron_imaging_gui.export_dialogs import BatchExportDialog
         for available in (False, True):

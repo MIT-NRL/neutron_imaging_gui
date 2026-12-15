@@ -34,17 +34,17 @@ class StageDocks:
         self.radiography_pages = {}
         self.radiography_status = {}
         self.radiography_continue = {}
-        w.export_image_button.setText("Export displayed image…")
+        w.export_image_button.setText("Save displayed TIFF…")
         w.export_image_button.setProperty("primary", False)
-        w.radiography_export_button.setText("Export all products…")
+        w.radiography_export_button.setText("Export processed TIFFs…")
         w.radiography_export_button.setProperty("primary", True)
         w.image_save_workspace_button.hide()  # File → Save workspace.
         self.radiography_analysis = {
-            stage: button("Analyze and export…", w._analyze_radiography)
+            stage: button("Analyze && export figures…", w._analyze_radiography)
             for stage in ("Review", "Export")
         }
         for action in self.radiography_analysis.values():
-            action.setToolTip("Measure a profile or export the selected image or ROI.")
+            action.setToolTip("Measure an ROI, save data or style figures for one or all samples.")
         w.radiography_export_button.setToolTip("Choose products and metadata for all sample groups.")
         w.export_image_button.setToolTip("Save the right image in scientific units.")
         panel = w.radiography_process
@@ -156,7 +156,7 @@ class StageDocks:
             "Review": ("Process the dataset first." if not result else
                        "Display settings change appearance only. Continue to export.", result),
             "Export": ("Process the dataset first." if not result else
-                       "Export all products with metadata, or only the image on display.", False),
+                       "Style figures for one or all samples, or save full-resolution TIFFs.", False),
         }[active]
         self.radiography_status[active].setText(text)
         if step is not None:

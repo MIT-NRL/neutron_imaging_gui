@@ -1,7 +1,7 @@
 """Analyze and export scientific radiography images from Review."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 
@@ -10,7 +10,7 @@ from qtpy import QtCore, QtWidgets
 import tifffile
 
 from .export_dialogs import CurrentImageExportDialog, FIGURE_EXPORT_FORMATS
-from .exporting import image_export_metadata, protect_input_files, safe_name
+from .exporting import crop_image, image_export_metadata, protect_input_files, safe_name, write_styled_figure
 from .image_analysis import (
     ProfileFigureData,
     image_extent,
@@ -31,6 +31,8 @@ _PRODUCTS = {
     "Denoising difference": ("denoising_difference", "Δ transmission"),
     "Attenuation": ("attenuation", "Attenuation"),
 }
+
+
 @dataclass(frozen=True)
 class RadiographyAnalysisSource:
     pane: str
@@ -42,6 +44,7 @@ class RadiographyAnalysisSource:
     origin_xy: tuple[int, int] = (0, 0)
     spacing_mm: tuple[float, float] | None = None
     initial_roi: tuple[int, int, int, int] | None = None
+    product: str = ""
 
     @classmethod
     def from_reduction(cls, pane, group, product, image, manifest, *, crop=None, **kwargs):
@@ -50,7 +53,7 @@ class RadiographyAnalysisSource:
         name = f"reference_{code}" if reference else f"{group}_{code}"
         label = product if reference else f"{group} · {product}"
         origin = (crop[2], crop[0]) if crop is not None else (0, 0)
-        return cls(pane, label, image, name, units, manifest, origin_xy=origin, **kwargs)
+        return cls(pane, label, image, name, units, manifest, origin_xy=origin, product=product, **kwargs)
 
     @property
     def coordinate_units(self):
@@ -72,15 +75,20 @@ class RadiographyAnalysisSource:
 class RadiographyAnalysisDialog(QtWidgets.QDialog):
     """Measure a rectangle in a selected image and export the original values or a figure."""
 
-    def __init__(self, sources, *, output_dir, source_groups, protected_paths=(), display=None, parent=None):
+    figureSaved = QtCore.Signal()
+
+    def __init__(self, sources, *, output_dir, source_groups, protected_paths=(), display=None,
+                 products=None, figure_settings=None, parent=None):
         super().__init__(parent)
+        self._products = products or {}
+        self._figure_settings = figure_settings if figure_settings is not None else {}
         self._sources = tuple(sources)
         if not self._sources:
             raise ValueError("Open a radiography result before analyzing it.")
         self._output_dir = Path(output_dir).expanduser()
         self._source_groups = tuple(tuple(group) for group in source_groups)
         self._protected_paths = tuple(Path(path).expanduser().resolve() for path in protected_paths)
-        self.setWindowTitle("Analyze radiography")
+        self.setWindowTitle("Radiography · Analysis and export")
         self.resize(930, 740)
         layout = QtWidgets.QVBoxLayout(self)
         if len(self._sources) > 1:
@@ -112,6 +120,8 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
         self.statistic = QtWidgets.QComboBox()
         self.statistic.addItem("Mean", "mean")
         self.statistic.addItem("Sum", "sum")
+        self.axis.setCurrentText(self._figure_settings.get("axis", "X"))
+        self.statistic.setCurrentIndex(max(0, self.statistic.findData(self._figure_settings.get("statistic"))))
         options.addWidget(QtWidgets.QLabel("Profile along"))
         options.addWidget(self.axis)
         options.addWidget(self.statistic)
@@ -128,8 +138,10 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
         layout.addWidget(self.status)
 
         actions = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
-        export_data = actions.addButton("Export data…", QtWidgets.QDialogButtonBox.ActionRole)
-        export_figure = actions.addButton("Export figure…", QtWidgets.QDialogButtonBox.ActionRole)
+        export_data = actions.addButton("Save TIFF or profile CSV…", QtWidgets.QDialogButtonBox.ActionRole)
+        export_figure = actions.addButton("Save one figure…", QtWidgets.QDialogButtonBox.ActionRole)
+        self.batch_button = actions.addButton("Save figures for all samples…", QtWidgets.QDialogButtonBox.ActionRole)
+        self.batch_button.clicked.connect(lambda: self._export(figure=True, batch=True))
         export_data.clicked.connect(lambda: self._export(figure=False))
         export_figure.clicked.connect(lambda: self._export(figure=True))
         actions.rejected.connect(self.reject)
@@ -151,7 +163,7 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
         with QtCore.QSignalBlocker(self.canvas.roi):
             self.canvas.set_image(source.image, title=source.label, reset=True)
             self.canvas.set_roi_visible(True, "profile")
-            if source.initial_roi is not None:
+            if source.initial_roi is not None and self._display_quantity is None:
                 x, y, width, height = source.initial_roi
                 self.canvas.roi.setPos((x, y))
                 self.canvas.roi.setSize((width, height))
@@ -163,7 +175,12 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
             self.levels.restore(self._display_by_quantity.get(source.units, initial))
             self._display_quantity = source.units
         self.levels.set_images([source.image])
-        self.status.clear()
+        count = len(self._batch_groups())
+        self.batch_button.setEnabled(count > 0)
+        self.batch_button.setText(f"Save all sample figures ({count})…" if count else "Save all sample figures…")
+        self.batch_button.setToolTip(f"Save {source.product} for each sample using the same style and ROI."
+                                     if count else "Choose a sample product instead of a reference image.")
+        self.status.setText("The rectangle defines the profile. Choose the image area when saving.")
         self._update_profile()
 
     def _limits(self):
@@ -196,13 +213,23 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
         x, y, width, height = self.source.native_bounds(self.canvas.roi_bounds())
         self.roi_label.setText(f"ROI x={x}, y={y} · {width} × {height} px")
 
-    def _export(self, *, figure):
+    def _batch_groups(self):
+        code = _PRODUCTS.get(self.source.product, (None,))[0]
+        if code in (None, "dark", "white"):
+            return []
+        attr = "denoised_transmission" if code == "denoising_difference" else code
+        return [name for name, product in self._products.items() if getattr(product, attr) is not None]
+
+    def _export(self, *, figure, batch=False):
         source = self.source
         height, width = source.image.shape
         bounds = self.canvas.roi_bounds()
         coordinates, _, profile, _ = self._profile()
         formats = FIGURE_EXPORT_FORMATS if figure else ("tiff", "profile_csv")
+        groups = self._batch_groups() if batch else []
+        names = [safe_name(f"{group}_{_PRODUCTS[source.product][0]}") for group in groups]
         dialog = CurrentImageExportDialog(
+            analysis=True, batch_names=names,
             image=source.image, image_name=safe_name(source.product_name),
             initial_directory=self._output_dir, colormap=self.levels.colormap,
             viewer_levels=self._limits(), profile_bounds=bounds,
@@ -216,14 +243,24 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
             initial_format=formats[0], allowed_formats=formats,
             companion_json=False, allow_metadata_options=False, parent=self,
         )
-        dialog.title_edit.setText(source.label)
         try:
+            if figure:
+                dialog.restore_figure_settings(self._figure_settings, source.label, source.units)
+            else:
+                dialog.setWindowTitle("Save scientific TIFF or ROI profile")
             if dialog.exec_() != QtWidgets.QDialog.Accepted:
                 return
             options = dialog.options()
             if figure:
-                self._protect_output(options.path)
-                dialog.write_figure()
+                if batch:
+                    if not self._write_batch(dialog, groups, bounds):
+                        return
+                else:
+                    self._protect_outputs([options.path])
+                    dialog.write_figure()
+                self._figure_settings.update(dialog.figure_settings(source.label, source.units))
+                self._figure_settings.update(axis=self.axis.currentText(), statistic=self.statistic.currentData())
+                self.figureSaved.emit()
             elif options.format == "profile_csv":
                 self._write_export(options.path, "profile")
             elif options.crop_bounds is not None:
@@ -233,19 +270,58 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
         except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
             self.status.setText(f"Export failed. {exc}")
         else:
-            self.status.setText(f"Saved {options.path.name}")
+            self.status.setText(f"Saved {len(groups)} figures in {options.path.parent}" if batch
+                                else f"Saved {options.path}")
         finally:
             dialog.deleteLater()
 
-    def _protect_output(self, path):
-        path = Path(path).expanduser()
-        if any(path.resolve().is_relative_to(root) for root in self._protected_paths):
-            raise ValueError("Choose a location outside the immutable checkpoints.")
-        protect_input_files((path,), self._source_groups)
-        return path
+    def _write_batch(self, dialog, groups, bounds):
+        paths = dialog.batch_paths()
+        if len({str(path.resolve()).casefold() for path in paths}) != len(paths):
+            raise ValueError("Sample names produce duplicate filenames. Rename the groups before exporting.")
+        self._protect_outputs(paths)
+        source = self.source
+        code = _PRODUCTS[source.product][0]
+        options = dialog.options()
+        x, y, w, h = bounds
+        progress = QtWidgets.QProgressDialog("Saving figures…", "Cancel", 0, len(paths), self)
+        progress.setWindowModality(QtCore.Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        try:
+            for index, (group, path) in enumerate(zip(groups, paths)):
+                progress.setLabelText(f"Saving {index + 1} of {len(paths)} · {group}")
+                progress.setValue(index)
+                if progress.wasCanceled():
+                    self.status.setText(f"Canceled after saving {index} of {len(paths)} figures.")
+                    return False
+                product = self._products[group]
+                image = (product.denoised_transmission - product.transmission
+                         if code == "denoising_difference" else getattr(product, code))
+                appearance = dialog._appearance()
+                if options.title == source.label:
+                    appearance["title"] = f"{group} · {source.product}"
+                if (profile := appearance["profile"]) is not None:
+                    values = roi_profile(image[y:y+h, x:x+w], profile.axis, profile.statistic)
+                    appearance["profile"] = replace(profile, values=values)
+                write_styled_figure(path, crop_image(image, options.crop_bounds),
+                                    figure_size=options.figure_size, dpi=options.dpi,
+                                    extent=dialog._crop_extent(options.crop_bounds), **appearance)
+                del image
+            progress.setValue(len(paths))
+            return True
+        finally:
+            progress.close()
+            progress.deleteLater()
+
+    def _protect_outputs(self, paths):
+        for path in paths:
+            if any(path.resolve().is_relative_to(root) for root in self._protected_paths):
+                raise ValueError("Choose a location outside the immutable checkpoints.")
+        protect_input_files(paths, self._source_groups)
 
     def _write_export(self, path, kind, *, crop_bounds=None):
-        path = self._protect_output(path)
+        path = Path(path).expanduser()
+        self._protect_outputs([path])
         source = self.source
         bounds = self.canvas.roi_bounds()
         height, width = source.image.shape

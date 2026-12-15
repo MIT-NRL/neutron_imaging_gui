@@ -163,3 +163,89 @@ def test_export_dialog_confirms_existing_companion_once(tmp_path, monkeypatch):
     finally:
         dialog.deleteLater()
         app.processEvents()
+
+
+def test_batch_figures_restore_style_and_recompute_profiles(analysis, tmp_path, monkeypatch):
+    from neutron_imaging_gui.processing import ImageProducts
+    from neutron_imaging_gui import radiography_analysis as module
+
+    dialog, image, _ = analysis
+    dialog._products = {name: ImageProducts(name, (), a, a, None)
+                        for name, a in (("sample", image), ("next", image + 3))}
+    dialog._show_source()
+    assert dialog.batch_button.isEnabled()
+
+    def style(export):
+        assert export.area.currentData() == "full"
+        assert not export.profile_check.isChecked()
+        export.area.setCurrentIndex(export.area.findData("roi"))
+        export.profile_check.setChecked(True)
+        export.colormap_combo.setCurrentIndex(export.colormap_combo.findData("inferno"))
+        export.format_combo.setCurrentIndex(export.format_combo.findData("svg_styled"))
+        export.viewer_levels_check.setChecked(False)
+        export.minimum_spin.setValue(0)
+        export.maximum_spin.setValue(60)
+        export.dpi_spin.setValue(110)
+        export.tick_labels_check.setChecked(False)
+        export.path_edit.setText(str(tmp_path / "one.svg"))
+        return QtWidgets.QDialog.Accepted
+
+    monkeypatch.setattr(CurrentImageExportDialog, "exec_", style)
+    dialog._export(figure=True)
+    assert (tmp_path / "one.svg").exists()
+    saved = json.loads(json.dumps(dialog._figure_settings))
+    reopened = RadiographyAnalysisDialog(dialog._sources, output_dir=tmp_path, source_groups=(),
+                                         products=dialog._products, figure_settings=saved)
+
+    def confirm(export):
+        assert export.area.currentData() == "roi"
+        assert export.profile_check.isChecked()
+        assert export.format_combo.currentData() == "svg_styled"
+        assert export.batch_paths()[1] == tmp_path / "next_transmission.svg"
+        return QtWidgets.QDialog.Accepted
+
+    monkeypatch.setattr(CurrentImageExportDialog, "exec_", confirm)
+    outputs = []
+    writer = module.write_styled_figure
+
+    def write(path, array, **kwargs):
+        outputs.append((path, array, kwargs))
+        writer(path, array, **kwargs)
+
+    monkeypatch.setattr(module, "write_styled_figure", write)
+    reopened._export(figure=True, batch=True)
+    assert len(outputs) == 2, reopened.status.text()
+    for (path, array, style), name, offset in zip(outputs, ("sample", "next"), (0, 3)):
+        assert path.read_bytes().startswith(b"<?xml")
+        assert style["title"] == f"{name} · Transmission"
+        assert style["cmap"] == "inferno" and not style["show_ticks"]
+        assert style["dpi"] == 110 and style["levels"] == (0, 60)
+        np.testing.assert_array_equal(array, image[1:3, 2:5] + offset)
+        np.testing.assert_allclose(style["profile"].values, np.nanmean(array, axis=0))
+    reopened.close()
+    reopened.deleteLater()
+
+
+def test_batch_figures_preflight_names_before_any_write(analysis, tmp_path, monkeypatch):
+    from neutron_imaging_gui.processing import ImageProducts
+
+    dialog, image, _ = analysis
+    dialog._products = {key: ImageProducts(key, (), image, image, None) for key in ("a b", "a_b")}
+    monkeypatch.setattr(CurrentImageExportDialog, "exec_", lambda self: QtWidgets.QDialog.Accepted)
+    dialog._export(figure=True, batch=True)
+    assert "duplicate" in dialog.status.text()
+    assert not list(tmp_path.glob("*.png"))
+
+
+def test_tiff_destination_folder_is_independent_of_categories(analysis, tmp_path):
+    from neutron_imaging_gui.export_dialogs import BatchExportDialog
+
+    dialog = BatchExportDialog(initial_directory=tmp_path)
+    for wrapped in (False, True):
+        for categories in (False, True):
+            dialog.wrapper_check.setChecked(wrapped)
+            dialog.subfolders_check.setChecked(categories)
+            options = dialog.options()
+            assert options.directory == (tmp_path / "neutron_imaging_export" if wrapped else tmp_path)
+            assert options.use_subfolders == categories
+    dialog.deleteLater()

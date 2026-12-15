@@ -2848,6 +2848,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         samples = self.session["sources"]["projections"]
         return Path(samples[0]).parent if samples else Path.home()
 
+    def _radiography_export_directory(self):
+        config = getattr(self._live_result, "config", None)
+        files = getattr(config, "sample_files", ()) or self.session["sources"]["projections"]
+        return Path(files[0]).expanduser().parent if files else self._radiography_directory()
+
     def _choose_reduction_folder(self, title):
         folder = QtWidgets.QFileDialog.getExistingDirectory(
             self, title, str(self._radiography_directory())
@@ -3812,8 +3817,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         add_source("", "White field", result.white)
         if result.dark_correction_applied:
             add_source("", "Dark field", result.dark)
-        output = self._radiography_directory()
-        protected = [output / "reductions", output / "checkpoints"]
+        output = self._radiography_export_directory()
+        protected = [root / folder for root in {output, self._radiography_directory()}
+                     for folder in ("reductions", "checkpoints")]
         if self._real_run_dir:
             protected.append(Path(self._real_run_dir) / "checkpoints")
         if cache := self.session.get("radiography_cache"):
@@ -3821,11 +3827,14 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         protected.extend(item["checkpoint"] for item in self.session.get("radiography_variants", ())
                          if "checkpoint" in item)
         dialog = RadiographyAnalysisDialog(
-            sources, output_dir=output, source_groups=(
+            sources, output_dir=output, products=result.products,
+            figure_settings=self.session["display"].setdefault("radiography_figure", {}),
+            source_groups=(
                 *self.session["sources"].values(), config.sample_files, config.white_files, config.dark_files,
             ), protected_paths=protected, display=self.radiography_viewer.levels.snapshot(), parent=self,
         )
         try:
+            dialog.figureSaved.connect(self.mark_dirty)
             dialog.exec()
         finally:
             dialog.deleteLater()
@@ -3838,7 +3847,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
         result = self._live_result
         dialog = BatchExportDialog(
-            initial_directory=self._radiography_directory(), parent=self,
+            initial_directory=self._radiography_export_directory(), parent=self,
             result=result,
         )
         if dialog.exec() != QtWidgets.QDialog.Accepted:
@@ -6199,7 +6208,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
             self,
             "Export scientific array",
-            str((self._radiography_directory() if self.mode == "Radiography" else Path(self.output_edit.text())) / filename),
+            str((self._radiography_export_directory() if self.mode == "Radiography" else Path(self.output_edit.text())) / filename),
             "TIFF (*.tif *.tiff)",
         )
         if not path:

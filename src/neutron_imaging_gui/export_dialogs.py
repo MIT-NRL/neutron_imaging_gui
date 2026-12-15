@@ -88,6 +88,8 @@ class CurrentImageExportDialog(QtWidgets.QDialog):
         intensity_label="Intensity",
         gamma=1.0,
         profile=None,
+        analysis=False,
+        batch_names=(),
         initial_format="tiff",
         allowed_formats=None,
         allow_crop=True,
@@ -96,7 +98,9 @@ class CurrentImageExportDialog(QtWidgets.QDialog):
         parent=None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("Export current image")
+        self._batch_names = tuple(batch_names)
+        self._analysis = analysis
+        self.setWindowTitle("Export sample figures" if batch_names else "Export current image")
         self.resize(1120, 720)
         self.setMinimumSize(980, 590)
         if image is None:
@@ -142,6 +146,7 @@ class CurrentImageExportDialog(QtWidgets.QDialog):
         destination_layout = QtWidgets.QHBoxLayout(destination_row)
         destination_layout.setContentsMargins(0, 0, 0, 0)
         self.path_edit = QtWidgets.QLineEdit(
+            str(initial_directory) if batch_names else
             str(Path(initial_directory) / f"{image_name}{_IMAGE_EXPORT_FORMATS[initial_format][1]}")
         )
         self.browse_button = QtWidgets.QPushButton("Browse…")
@@ -151,8 +156,21 @@ class CurrentImageExportDialog(QtWidgets.QDialog):
         for kind in formats:
             self.format_combo.addItem(_IMAGE_EXPORT_FORMATS[kind][0], kind)
         self.format_combo.setCurrentIndex(self.format_combo.findData(initial_format))
-        destination_form.addRow("Output", destination_row)
+        destination_form.addRow("Folder" if batch_names else "Output", destination_row)
         destination_form.addRow("File type", self.format_combo)
+        if batch_names:
+            self.batch_note = QtWidgets.QLabel()
+            self.batch_note.setWordWrap(True)
+            self.batch_note.setToolTip("\n".join(self._batch_names))
+            destination_form.addRow(self.batch_note)
+        if analysis:
+            self.area = QtWidgets.QComboBox()
+            self.area.addItem(f"Full image · {self._image_shape[1]} × {self._image_shape[0]} px", "full")
+            self.area.addItem(f"Selected ROI only · {profile_bounds[2]} × {profile_bounds[3]} px", "roi")
+            self.area.addItem("Custom crop…", "custom")
+            self.area_label = QtWidgets.QLabel("Image area")
+            destination_form.addRow(self.area_label, self.area)
+            self.area.currentIndexChanged.connect(self._area_changed)
         controls.addWidget(destination_group)
 
         self.crop_group = QtWidgets.QGroupBox("Crop image")
@@ -243,8 +261,12 @@ class CurrentImageExportDialog(QtWidgets.QDialog):
         axis_layout.addWidget(self.tick_labels_check)
         axis_layout.addStretch()
         self.profile_check = QtWidgets.QCheckBox("Include ROI profile")
-        self.profile_check.setChecked(profile is not None)
+        self.profile_check.setChecked(profile is not None and not analysis)
+        if analysis:
+            self.profile_check.setText("Show ROI outline and profile below image")
         self.title_edit = QtWidgets.QLineEdit(str(image_name))
+        if batch_names:
+            self.title_edit.setToolTip("Keep the default for individual sample titles. A custom title applies to all.")
         self.dpi_spin = self._integer_spin(72, 600, 200 if profile else 150)
         self.figure_width_spin = self._dimension_spin(7.5 if profile else 6.0)
         self.figure_height_spin = self._dimension_spin(7.0 if profile else 5.0)
@@ -261,7 +283,10 @@ class CurrentImageExportDialog(QtWidgets.QDialog):
         appearance_form.addRow("Manual range", manual_levels_row)
         appearance_form.addRow(self.colorbar_check, self.colorbar_label_edit)
         appearance_form.addRow(axis_options)
-        appearance_form.addRow(self.profile_check)
+        if analysis:
+            destination_form.addRow(self.profile_check)
+        else:
+            appearance_form.addRow(self.profile_check)
         self.profile_check.setVisible(profile is not None)
         appearance_form.addRow("Figure title", self.title_edit)
         appearance_form.addRow("Size (inches)", size_row)
@@ -311,6 +336,8 @@ class CurrentImageExportDialog(QtWidgets.QDialog):
         buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel
         )
+        if batch_names:
+            buttons.button(QtWidgets.QDialogButtonBox.Save).setText(f"Save {len(batch_names)} figures")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
@@ -387,10 +414,18 @@ class CurrentImageExportDialog(QtWidgets.QDialog):
         kind = str(self.format_combo.currentData())
         suffix = _IMAGE_EXPORT_FORMATS[kind][1]
         path = Path(self.path_edit.text().strip())
-        if path.suffix.lower() in {".tif", ".tiff", ".png", ".pdf", ".svg", ".csv"}:
+        if self._batch_names:
+            self.batch_note.setText(
+                f"{len(self._batch_names)} files · sample_product{suffix}\n"
+                "Each sample uses this color scale and image area."
+            )
+        elif path.suffix.lower() in {".tif", ".tiff", ".png", ".pdf", ".svg", ".csv"}:
             self.path_edit.setText(str(path.with_suffix(suffix)))
         self.crop_group.setVisible(self._allow_crop and kind != "profile_csv")
-        self.appearance_group.setVisible(kind != "profile_csv")
+        self.appearance_group.setVisible(kind != "profile_csv" and (not self._analysis or kind != "tiff"))
+        if self._analysis:
+            self._area_changed()
+            self.profile_check.setVisible(kind in FIGURE_EXPORT_FORMATS)
         self.colormap_combo.setEnabled(kind != "tiff")
         self.embed_metadata_check.setEnabled(kind == "tiff")
         self._update_style_controls()
@@ -400,6 +435,16 @@ class CurrentImageExportDialog(QtWidgets.QDialog):
             "profile_csv": "The CSV includes positions, values, and profile provenance.",
         }
         self.preview_note.setText(notes.get(kind, "The export uses the selected figure layout and display range."))
+        self._schedule_preview()
+
+    def _area_changed(self, *_):
+        image = self.format_combo.currentData() != "profile_csv"
+        self.area.setVisible(image)
+        self.area_label.setVisible(image)
+        custom = self.area.currentData() == "custom"
+        self.crop_group.setVisible(image and custom)
+        self.crop_check.hide()
+        self.crop_check.setChecked(custom)
         self._schedule_preview()
 
     def _update_style_controls(self, *_args):
@@ -413,6 +458,11 @@ class CurrentImageExportDialog(QtWidgets.QDialog):
         self.colorbar_label_edit.setEnabled(styled and self.colorbar_check.isChecked())
 
     def _browse(self):
+        if self._batch_names:
+            folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Save sample figures", self.path_edit.text())
+            if folder:
+                self.path_edit.setText(folder)
+            return
         kind = str(self.format_combo.currentData())
         file_filter = _IMAGE_EXPORT_FORMATS[kind][2]
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
@@ -461,6 +511,8 @@ class CurrentImageExportDialog(QtWidgets.QDialog):
         self._preview_timer.start()
 
     def _preview_crop_bounds(self):
+        if self._analysis and self.area.currentData() == "roi":
+            return self._profile_bounds
         if not self._allow_crop or not self.crop_check.isChecked():
             return None
         return (
@@ -585,6 +637,8 @@ class CurrentImageExportDialog(QtWidgets.QDialog):
         else:
             size = format_export_bytes(image.nbytes)
             detail = f"{width:,} × {height:,} px · about {size} plus TIFF metadata"
+        if self._batch_names:
+            files = f"{len(self._batch_names)} figures · each"
         self.estimate_note.setText(f"{files} · {detail}")
 
     def write_figure(self, path=None):
@@ -608,27 +662,85 @@ class CurrentImageExportDialog(QtWidgets.QDialog):
             self.path_edit.setFocus()
             return
         try:
-            if Path(entered).expanduser().is_dir():
+            if self._batch_names:
+                if Path(entered).expanduser().is_file():
+                    raise ValueError("Choose a folder.")
+            elif Path(entered).expanduser().is_dir():
                 raise ValueError("Choose a file name.")
             options = self.options()
         except (OSError, ValueError) as exc:
             QtWidgets.QMessageBox.warning(self, "Invalid export path", str(exc))
             return
-        targets = [options.path]
+        targets = self.batch_paths() if self._batch_names else [options.path]
         if options.companion_json:
             targets.append(options.path.with_suffix(".json"))
         if any(path.is_dir() for path in targets):
             QtWidgets.QMessageBox.warning(self, "Invalid export path", "Choose a file name.")
             return
         existing = [str(path) for path in targets if path.exists()]
+        conflicts = "\n".join(existing[:5])
+        if len(existing) > 5:
+            conflicts += f"\n… and {len(existing) - 5} more files"
         if existing and QtWidgets.QMessageBox.question(
-            self, "Replace existing export?", "\n".join(existing),
+            self, "Replace existing export?", conflicts,
             QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No,
         ) != QtWidgets.QMessageBox.Yes:
             return
         super().accept()
 
+    def figure_settings(self, source_title, units):
+        options = self.options()
+        return {
+            "format": options.format, "cmap": options.cmap, "area": self.area.currentData(),
+            "crop": options.crop_bounds if self.area.currentData() == "custom" else None,
+            "profile": self.profile_check.isChecked(), "dpi": options.dpi,
+            "size": options.figure_size, "colorbar": options.colorbar,
+            "labels": options.show_axis_labels, "ticks": options.show_ticks,
+            "title": options.title if options.title != source_title else None,
+            "units": units, "colorbar_label": options.colorbar_label,
+            "limits": None if options.use_viewer_levels else options.manual_levels,
+        }
+
+    def restore_figure_settings(self, prefs, source_title, units):
+        self.title_edit.setText(source_title)
+        if not prefs:
+            return
+        for combo, key in ((self.format_combo, "format"), (self.colormap_combo, "cmap"), (self.area, "area")):
+            index = combo.findData(prefs.get(key))
+            if index >= 0:
+                combo.setCurrentIndex(index)
+        if prefs.get("crop"):
+            x, y, w, h = prefs["crop"]
+            if x + w <= self._image_shape[1] and y + h <= self._image_shape[0]:
+                for spin, value in zip((self.crop_x_spin, self.crop_y_spin, self.crop_width_spin,
+                                        self.crop_height_spin), (x, y, w, h)):
+                    spin.setValue(value)
+            else:
+                self.area.setCurrentIndex(0)
+        for check, key in ((self.profile_check, "profile"), (self.colorbar_check, "colorbar"),
+                           (self.axis_labels_check, "labels"), (self.tick_labels_check, "ticks")):
+            check.setChecked(prefs[key])
+        self.dpi_spin.setValue(prefs["dpi"])
+        self.figure_width_spin.setValue(prefs["size"][0])
+        self.figure_height_spin.setValue(prefs["size"][1])
+        if prefs.get("title") is not None:
+            self.title_edit.setText(prefs["title"])
+        if prefs.get("units") == units:
+            self.colorbar_label_edit.setText(prefs["colorbar_label"])
+            if prefs.get("limits"):
+                self.viewer_levels_check.setChecked(False)
+                self.minimum_spin.setValue(prefs["limits"][0])
+                self.maximum_spin.setValue(prefs["limits"][1])
+
+    def batch_paths(self):
+        folder = Path(self.path_edit.text().strip()).expanduser()
+        suffix = _IMAGE_EXPORT_FORMATS[self.format_combo.currentData()][1]
+        return [folder / (name + suffix) for name in self._batch_names]
+
     def _use_profile_roi(self):
+        if self._analysis:
+            self.area.setCurrentIndex(self.area.findData("roi"))
+            return
         if not self._profile_bounds:
             return
         x, y, width, height = self._profile_bounds
@@ -643,7 +755,9 @@ class CurrentImageExportDialog(QtWidgets.QDialog):
         path = Path(self.path_edit.text().strip()).expanduser()
         expected_suffix = _IMAGE_EXPORT_FORMATS[kind][1]
         suffixes = {".tif", ".tiff"} if kind == "tiff" else {expected_suffix}
-        if path.suffix.lower() not in suffixes:
+        if self._batch_names:
+            path = self.batch_paths()[0]
+        elif path.suffix.lower() not in suffixes:
             path = path.with_suffix(expected_suffix)
         crop = self._preview_crop_bounds() if kind != "profile_csv" else None
         return CurrentExportOptions(
@@ -670,14 +784,14 @@ class BatchExportDialog(QtWidgets.QDialog):
 
     def __init__(self, *, initial_directory, parent=None, has_denoised=False, result=None):
         super().__init__(parent)
-        self.setWindowTitle("Export all reduction results")
+        self.setWindowTitle("Export processed TIFFs")
         self.resize(560, 420)
         root = QtWidgets.QVBoxLayout(self)
 
         destination_group = QtWidgets.QGroupBox("Destination")
         destination_layout = QtWidgets.QHBoxLayout(destination_group)
         self.directory_edit = QtWidgets.QLineEdit(
-            str(Path(initial_directory) / "neutron_imaging_export")
+            str(initial_directory)
         )
         self.browse_button = QtWidgets.QPushButton("Browse…")
         destination_layout.addWidget(self.directory_edit, 1)
@@ -716,6 +830,12 @@ class BatchExportDialog(QtWidgets.QDialog):
 
         organization_group = QtWidgets.QGroupBox("Organization and metadata")
         organization_layout = QtWidgets.QVBoxLayout(organization_group)
+        self.wrapper_check = QtWidgets.QCheckBox("Create neutron_imaging_export folder")
+        self.destination_note = QtWidgets.QLabel()
+        self.destination_note.setWordWrap(True)
+        self.directory_edit.textChanged.connect(self._show_destination)
+        self.wrapper_check.toggled.connect(self._show_destination)
+        self._show_destination()
         self.subfolders_check = QtWidgets.QCheckBox(
             "Create a subfolder for each product category"
         )
@@ -726,7 +846,9 @@ class BatchExportDialog(QtWidgets.QDialog):
         self.companion_json_check.setChecked(True)
         self.overwrite_check = QtWidgets.QCheckBox("Overwrite existing files")
         self.overwrite_check.setChecked(False)
+        organization_layout.addWidget(self.wrapper_check)
         organization_layout.addWidget(self.subfolders_check)
+        organization_layout.addWidget(self.destination_note)
         organization_layout.addWidget(self.embed_metadata_check)
         organization_layout.addWidget(self.companion_json_check)
         organization_layout.addWidget(self.overwrite_check)
@@ -751,19 +873,41 @@ class BatchExportDialog(QtWidgets.QDialog):
     def _browse(self):
         directory = QtWidgets.QFileDialog.getExistingDirectory(
             self,
-            "Choose export parent directory",
-            str(Path(self.directory_edit.text()).expanduser().parent),
+            "Choose TIFF export directory",
+            str(Path(self.directory_edit.text()).expanduser()),
         )
         if directory:
-            self.directory_edit.setText(str(Path(directory) / "neutron_imaging_export"))
+            self.directory_edit.setText(directory)
             self.directorySelected.emit(str(Path(directory).expanduser().resolve()))
+
+    def _destination(self):
+        directory = Path(self.directory_edit.text().strip()).expanduser().resolve()
+        return directory / "neutron_imaging_export" if self.wrapper_check.isChecked() else directory
+
+    def _show_destination(self, *_):
+        try:
+            path = str(self._destination()) if self.directory_edit.text().strip() else ""
+        except (ValueError, OSError, RuntimeError):
+            path = ""
+        self._valid_destination = bool(path)
+        self.destination_note.setToolTip(path)
+        self.destination_note.setText("Save to " + path.replace("/", "/\u200b") if path else "Choose an output folder.")
+
+    def accept(self):
+        if not self._valid_destination or self._destination().is_file():
+            QtWidgets.QMessageBox.warning(self, "Invalid destination", "Choose an output folder.")
+            return
+        if not self.options().categories:
+            QtWidgets.QMessageBox.warning(self, "No products", "Select at least one product.")
+            return
+        super().accept()
 
     def options(self):
         categories = tuple(
             key for key, checkbox in self.category_checks.items() if checkbox.isChecked()
         )
         return BatchExportOptions(
-            directory=Path(self.directory_edit.text().strip()).expanduser().resolve(),
+            directory=self._destination(),
             categories=categories,
             use_subfolders=self.subfolders_check.isChecked(),
             embed_tiff_metadata=self.embed_metadata_check.isChecked(),

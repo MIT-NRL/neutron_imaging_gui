@@ -98,15 +98,26 @@
    its last open height within the session. Plot visibility is saved in the
    workspace. The charts start open in a new workspace.
    Double-click an image to fit the complete image in its canvas.
-4. **Export.** **Analyze and export…** is available in Review and Export.
-   The image menu lists the displayed panes first, followed by the remaining
-   groups and products. **Merged counts** includes any enabled raw filtering
-   and precedes normalization. Drag an ROI to plot mean or summed X/Y profiles.
-   Export styled PNG, PDF, or SVG figures, full-image or ROI TIFF, or profile
-   CSV with coordinates. **Export all products…** opens a dialog to select scientific
-   products and metadata. **Export displayed image…** writes the array selected
-   on the right. Both use scientific values before display contrast and gamma.
-   Save the workspace to keep settings and its checkpoint reference for later review.
+4. **Export.** Exports start in the folder of the first sample TIFF used in
+   the reduction, even if the workspace is saved elsewhere.
+
+   - **Analyze & export figures…** in Review or Export lists the displayed
+     panes first, then the remaining groups and products. Drag a rectangle
+     to measure a mean or summed X/Y profile. **Image area** selects the full
+     image, just that ROI, or a custom crop. The separate outline and profile
+     option adds the measurement to a figure. **Save TIFF or profile CSV…**
+     preserves numeric image data or writes the profile with coordinates.
+   - Choose **Save one figure…** or **Save all sample figures** for PNG,
+     PDF or SVG. A batch uses the selected product, color map, intensity
+     limits and image area for every available sample. The default title
+     follows each sample. A custom title repeats across the batch. Each
+     profile comes from that sample's own pixels. Successful figure exports
+     carry their style forward. Save the workspace to keep it between sessions.
+   - **Export processed TIFFs…** selects scientific products and metadata.
+     **Create neutron_imaging_export folder** is off by default. Product
+     subfolders are independent and on by default. Clear both to save directly
+     in the chosen directory. **Save displayed TIFF…** writes the right image.
+     Both paths preserve the data before display contrast and gamma.
 
 The processing order is crop every role → merge → matched raw outlier filtering
 → optional white-field alignment → normalization with optional dose scaling → optional normalized outlier
