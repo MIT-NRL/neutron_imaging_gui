@@ -1404,20 +1404,22 @@ class LiveWorkspaceTests(unittest.TestCase):
         tifffile.imwrite(self.root / "b.tif", image)
         w.add_source_paths("projections", [self.write("a.tif", 75), self.root / "b.tif"])
         w.set_stage("Process", "Radiography")
-        self.set_inline_roi(1, 1, 4, 4)
+        self.set_inline_roi(57, 41, 4, 4)
         panel = w.radiography_process
+        self.assertEqual(panel.canvases[0].roi_bounds(), (57, 41, 4, 4))
         panel.slider.setValue(1)
         panel.preview_step.click()
         self.wait_for_task()
+        self.assertEqual(panel.canvases[0].roi_bounds(), (57, 41, 4, 4))
         panel.dose.individual.setChecked(True)
         self.set_inline_roi(12, 13, 5, 5)
         path = self.root / "settings.json"
         path.write_text(encode_settings(w._radiography_settings_snapshot()))
         saved = load_settings(path)
         self.assertEqual(saved["pipeline"]["radiography_dose_rois"], {"b": [12, 13, 5, 5]})
-        self.assertEqual(saved["dose_roi"], [1, 1, 4, 4])
+        self.assertEqual(saved["dose_roi"], [57, 41, 4, 4])
         panel.dose.reset.click()
-        self.assertEqual(panel.canvases[0].roi_bounds(), (1, 1, 4, 4))
+        self.assertEqual(panel.canvases[0].roi_bounds(), (57, 41, 4, 4))
         w._use_radiography_settings({"settings": saved})
         w.run_radiography()
         self.wait_for_task()
@@ -1433,7 +1435,7 @@ class LiveWorkspaceTests(unittest.TestCase):
             image = np.full((48, 64), 100, dtype=np.float32)
             image[:8, :8] = 200
             path = self.root / f"sample_{index:04d}.tif"
-            tifffile.imwrite(path, image)
+            tifffile.imwrite(path, image, extratags=[(65070, "s", 0, "ReactorPower:5.4", False)])
             frames.append(str(path))
         tifffile.imwrite(self.root / "other.tif", image * 0.75)
         frames.append(str(self.root / "other.tif"))
@@ -1459,11 +1461,27 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(panel.slider.maximum(), 1)
         self.assertIsNone(self.window.session["display"].get("roi"))
         self.assertEqual(panel.canvases[0].image.shape, (48, 64))
-        self.set_inline_roi(1, 1, 4, 4)
+        panel.dose._place(1, 1, 5, 5)
+        panel.dose.commit()
+        deadline = time.monotonic() + 5
+        while panel.timer.isActive() and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(.005)
+        self.wait_for_task()
+        trend = panel.dose.trend
+        np.testing.assert_allclose(trend.before, [1.5, 2])
+        np.testing.assert_allclose(trend.after, [1, 1])
+        check, curve = panel.dose.chart.choices["ReactorPower"]
+        check.setChecked(True)
+        self.assertTrue(curve.isVisible())
+        np.testing.assert_allclose(curve.getData()[1], [np.nan, 5.4])
         self.assertIn("median 1.5", panel.dose.statistics.text())
         panel.slider.setValue(1)
         panel.preview_step.click()
         self.wait_for_task()
+        self.assertIs(panel.dose.trend, trend)
+        self.assertTrue(panel.canvases[0].roi.isVisible())
+        self.assertEqual(panel.dose.chart.marker.value(), 2)
         self.assertEqual(panel.sample.currentText(), "sample")
         self.assertIn("median 2", panel.dose.statistics.text())
         self.assertEqual(panel.canvases[0].roi_bounds(), (1, 1, 4, 4))
@@ -1511,7 +1529,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(result.config.dose_roi, (4, 3, 2, 2))
         self.assertEqual(self.window.image_b.image.shape, (8, 9))
         self.assertFalse(self.window.compare_check.isChecked())
-        self.window._roi_changed((1, 1, 2, 2))
+        self.window._roi_changed((5, 4, 3, 3))
         self.assertEqual(self.window.session["display"]["roi"], [4, 3, 2, 2])
 
     def test_radiography_stages_crop_and_independent_viewers(self):

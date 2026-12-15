@@ -36,6 +36,10 @@ def normalize_radiographs(output, white_files):
     return output == RADIOGRAPHY_OUTPUTS[2] or (output == RADIOGRAPHY_OUTPUTS[0] and bool(white_files))
 
 
+class DoseRegionError(ValueError):
+    """The open-beam region must be changed before processing this group."""
+
+
 class ProcessingCancelled(RuntimeError):
     """Raised when a queued reduction is cancelled cooperatively."""
 
@@ -907,13 +911,13 @@ def _normalize_sample(group_name, combined, white, dark, denominator, valid_deno
         # Estimate dose from the same usable detector pixels in both fields.
         paired_valid = valid_denominator[roi] & np.isfinite(sample_minus_dark[roi])
         if not np.any(paired_valid):
-            raise ValueError(f"Dose ROI is invalid for sample group '{group_name}'.")
+            raise DoseRegionError(f"Dose ROI is invalid for sample group '{group_name}'.")
         dose_valid_count = int(np.count_nonzero(paired_valid))
         sample_dose = float(statistic(sample_minus_dark[roi][paired_valid]))
         white_dose = float(statistic(denominator[roi][paired_valid]))
         dose_scale = sample_dose / white_dose
         if not np.isfinite(dose_scale) or dose_scale <= 0:
-            raise ValueError(f"Dose scale is not positive for sample group '{group_name}'.")
+            raise DoseRegionError(f"Dose scale is not positive for sample group '{group_name}'.")
         sample_minus_dark = sample_minus_dark / dose_scale
 
     update("normalize", f"Normalizing {group_name}")
@@ -1138,7 +1142,7 @@ def _roi_slice(roi, shape):
     x0, y0 = max(0, x), max(0, y)
     x1, y1 = min(shape[1], x + width), min(shape[0], y + height)
     if x1 <= x0 or y1 <= y0:
-        raise ValueError("Dose ROI does not overlap the image.")
+        raise DoseRegionError("Dose ROI does not overlap the image.")
     return np.s_[y0:y1, x0:x1]
 
 

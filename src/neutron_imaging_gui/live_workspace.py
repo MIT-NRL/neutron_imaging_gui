@@ -2775,18 +2775,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         effective_resources = resolve_local_resources(self._resources(), process_cap=True)
         dose = normalize and not preview and "dose" in included_steps and self.dose_check.isChecked()
         overrides = pipeline.get("radiography_dose_rois", {})
-        if placing_dose:
-            # The left pane must remain available before the first ROI is set
-            # or after moving the crop away from a previous open-beam region.
-            region = overrides.get(self.radiography_process.sample.currentText(), roi)
-            crop = pipeline.get("radiography_crop")
-            if self._dose_roi_frame != "native" or not region:
-                dose = False
-            elif crop:
-                x, y, width, height = region
-                if x >= crop[3] or y >= crop[1] or x+width <= crop[2] or y+height <= crop[0]:
-                    dose = False
-        if dose and (self._dose_roi_frame != "native" or not roi):
+        if self._dose_roi_frame != "native":
+            roi = None
+        if placing_dose and not roi:
+            dose = False
+        if dose and not roi:
             raise ValueError(
                 "Set open-beam ROI on the left image in Dose first."
             )
@@ -2823,7 +2816,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             denoise_params=denoise_params,
             dose_normalization=dose,
             dose_roi=tuple(int(v) for v in roi) if roi and not preview else None,
-            dose_rois={name: tuple(bounds) for name, bounds in overrides.items()} if dose and overrides else None,
+            dose_rois={name: tuple(bounds) for name, bounds in overrides.items()} if overrides and (dose or through == "dose") else None,
             crop=pipeline.get("radiography_crop"),
         )
         return config, effective_resources
@@ -2945,22 +2938,30 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return
         session = self.session
         cache = self._stage_cache()
+        previous = self.radiography_process.dose.trend
         step = stage.replace("_", " ")
 
         def run(progress, cancel):
             with resource_context(resources):
+                if stage == "dose" and config.dose_roi is not None:
+                    from .dose_trend import preview_dose
+
+                    return preview_dose(config, sample, cache, previous, progress, cancel, advance=advance)
                 if advance:
                     process_all_groups(config, stage, cache, progress, cancel)
                 return process_radiography_stage(
                     config, stage, sample=sample, comparison=comparison, cache=cache,
                     progress=None if advance else progress, cancel_event=cancel,
-                )
+                ), None
 
-        def show(result):
+        def show(output):
+            result, trend = output
             if self.session is not session or self.radiography_process.selected_files() != (sample, paths):
                 return
             self._radiography_step_session = session
             self._radiography_step_state = cache
+            if stage == "dose":
+                self.radiography_process.dose.trend = trend
             self.radiography_process.stage_result(
                 sample, stage, comparison, replace(result, state=None), settings=settings,
             )
@@ -2971,6 +2972,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 self.live_status.setText(f"{step.capitalize()} complete for {len(config.sample_groups())} groups.")
 
         title = f"Processing {step} for all groups…" if advance else f"Previewing {step} · {sample}…"
+        if stage == "dose" and config.dose_roi:
+            title = "Checking open-beam transmission across sample groups…"
         self.radiography_process.status.setText(title)
         self._start_operation(title, run, show, show_activity=False)
 
@@ -3697,6 +3700,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     def _roi_changed(self, bounds):
         if self._placing_dose_roi:
+            return
+        if (self._live_ready and not self.session["demo"] and self.mode == "Radiography"
+                and self._live_result is not None and self._dose_roi_preview is None
+                and self._dose_roi_frame == "native" and self.session["display"].get("roi")):
+            # The Review profile must not overwrite the shared detector ROI.
+            self._update_roi_profile(bounds)
             return
         if (
             self._live_ready

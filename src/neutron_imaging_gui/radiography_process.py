@@ -361,7 +361,14 @@ class RadiographyProcess:
         self.links = LinkedImageViews()
         self._linked = False
         step_layout.addWidget(self.crop_row)
-        step_layout.addWidget(views, 1)
+        self.preview_split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        self.preview_split.addWidget(views)
+        self.preview_split.addWidget(self.dose.chart)
+        self.preview_split.setCollapsible(0, False)
+        self.preview_split.setCollapsible(1, False)
+        self.preview_split.setStretchFactor(0, 1)
+        self.preview_split.setStretchFactor(1, 0)
+        step_layout.addWidget(self.preview_split, 1)
         step_layout.addWidget(self.norm_row, 1)
         self.status = QtWidgets.QLabel()
         self.status.setWordWrap(True)
@@ -463,7 +470,7 @@ class RadiographyProcess:
     def settings_changed(self, *_):
         w = self.window
         if (w._live_ready and not w._updating and w.mode == "Radiography"
-                and w.stage == "Process" and self.mode.currentIndex() == 0):
+                and w.stage == "Process" and (self.mode.currentIndex() == 0 or self.selected_stage() == "dose")):
             self._schedule()
 
     def _schedule(self, *_):
@@ -627,6 +634,7 @@ class RadiographyProcess:
             name = self.sample.currentText()
             self._groups, self._references = groups, references
             self.completed.clear()
+            self.dose.trend = None
             w._radiography_step_state = None
             self.clear_stage_results()
             self._schedule()

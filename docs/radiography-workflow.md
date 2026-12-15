@@ -63,6 +63,17 @@
    percentile range describe the displayed pixels. The scale below the images
    uses native detector data. The corrected image appears on the right.
 
+   Editing the rectangle recalculates the trend for all groups in slider
+   order. The plot shows median transmission in each full-resolution ROI
+   before and after dose correction. Click a group on the plot to inspect
+   it. Drag the divider to resize the plot. The median can differ slightly
+   from the dose scale, which uses separate sample and reference statistics.
+
+   Select recorded reactor power channels such as **ReactorPower** or
+   **ReactorPowerThm** to overlay them on the right axis. Each point averages
+   the available sample TIFF readings in that group. Missing groups leave
+   gaps. Values retain their recorded units where supplied.
+
    The first rectangle is shared. To handle a group with a different background,
    select **This group only** and move its rectangle. Uncheck it to revert that
    group or choose **Use shared ROI for all** to remove all overrides. Settings

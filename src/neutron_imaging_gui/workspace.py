@@ -1509,6 +1509,9 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         self.roi_readout.setText("x=%d, y=%d · %d × %d preview pixels" % tuple(bounds))
         self.session["display"]["roi"] = list(bounds)
         self.mark_dirty()
+        self._update_roi_profile(bounds)
+
+    def _update_roi_profile(self, bounds):
         image = self.image_b.image
         if image is None:
             return

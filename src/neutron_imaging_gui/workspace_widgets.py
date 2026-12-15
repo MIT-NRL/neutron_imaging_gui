@@ -513,10 +513,9 @@ class ImageCanvas(QtWidgets.QFrame):
         if not self._roi_initialized:
             height, width = self._image.shape
             roi_width, roi_height = max(1, width * 0.4), max(1, height * 0.4)
-            self.roi.blockSignals(True)
-            self.roi.setPos(((width - roi_width) / 2, (height - roi_height) / 2))
-            self.roi.setSize((roi_width, roi_height))
-            self.roi.blockSignals(False)
+            with QtCore.QSignalBlocker(self.roi):
+                self.roi.setPos(((width - roi_width) / 2, (height - roi_height) / 2))
+                self.roi.setSize((roi_width, roi_height))
             self._roi_initialized = True
             self._roi_changed()
 
@@ -538,10 +537,9 @@ class ImageCanvas(QtWidgets.QFrame):
             rw, rh = min(width, max(1, size.x())), min(height, max(1, size.y()))
             x, y = min(width - rw, max(0, pos.x())), min(height - rh, max(0, pos.y()))
             if (x, y, rw, rh) != (pos.x(), pos.y(), size.x(), size.y()):
-                self.roi.blockSignals(True)
-                self.roi.setPos((x, y))
-                self.roi.setSize((rw, rh))
-                self.roi.blockSignals(False)
+                with QtCore.QSignalBlocker(self.roi):
+                    self.roi.setPos((x, y))
+                    self.roi.setSize((rw, rh))
             self.roiChanged.emit(self.roi_bounds())
 
     def set_measure_visible(self, enabled: bool) -> None:
