@@ -13,7 +13,7 @@ from neutron_imaging_tools.normalization import NORMALIZATION_POLICY, normalize
 from neutron_imaging_tools.preparation_memory import (
     REFERENCE_ROWS,
     preparation_working_bytes,
-    process_resident_bytes,
+    preparation_available_bytes,
 )
 from neutron_imaging_tools.resources import detect_local_limits
 from neutron_imaging_tools.workflow import (
@@ -164,6 +164,7 @@ class PreparePreviewInputs:
         self.binning = tuple(self.recipe["loading"]["binning"])
         self.memory_gb = self.recipe["execution"]["memory_gb"]
         self.process_cap = process_cap
+        self.trial_headroom = None
         self.ncore = self.recipe["execution"]["cpus"]
         self.run_dir = Path(run_dir).resolve() if run_dir else None
         self._arrays = OrderedDict()
@@ -238,12 +239,23 @@ class PreparePreviewInputs:
         return self._selected_angles[index]
 
     def _preview_available_bytes(self, limits=None):
+        if self.process_cap:
+            remaining = preparation_available_bytes(self.memory_gb)
+            return remaining if self.trial_headroom is None else min(remaining, self.trial_headroom)
         if limits is None:
             limits = detect_local_limits()
-        budget = int(self.memory_gb * _GIB)
-        if self.process_cap:
-            budget -= process_resident_bytes()
-        return max(0, min(budget, limits["memory_bytes"]))
+        return max(0, min(int(self.memory_gb * _GIB), limits["memory_bytes"]))
+
+    def _denoise_options(self):
+        from neutron_imaging_tools import preparation_memory
+
+        available = self._preview_available_bytes()
+        if not available:
+            raise MemoryError("Application memory budget exhausted before projection denoising.")
+        options = {"memory_budget_mb": available / _MIB}
+        if self.process_cap and hasattr(preparation_memory, "application_headroom"):
+            options["planned_headroom"] = True
+        return options
 
     def _require_preview_memory(self, required, title, available=None):
         if available is None:
@@ -1292,11 +1304,10 @@ class PreparePreviewInputs:
     def _bm3d_preview(self, before, params, progress, cancel):
         from neutron_imaging_tools.denoising import denoise_image
 
-        budget_mb = self.memory_gb * 1024
         _emit(progress, 0, f"Denoising the selected projection · {self.ncore} Rayon threads")
         try:
             return denoise_image(before, "bm3d_cpu", params, cancel_event=cancel,
-                                 memory_budget_mb=budget_mb), None
+                                 **self._denoise_options()), None
         except MemoryError:
             # Keep the same transmission-space noise calibration and evaluate
             # every pixel in overlapping native-width areas.
@@ -1319,7 +1330,7 @@ class PreparePreviewInputs:
                 low, high = max(0, start - halo), min(h, stop + halo)
                 try:
                     denoised = denoise_image(before[low:high], "bm3d_cpu", settings,
-                                             cancel_event=cancel, memory_budget_mb=budget_mb)
+                                             cancel_event=cancel, **self._denoise_options())
                 except MemoryError:
                     if rows <= 32:
                         raise
@@ -1341,11 +1352,11 @@ class PreparePreviewInputs:
 
             _emit(progress, 0, "Denoising the selected projection · 1 CUDA GPU")
             return denoise_image(before, method, params, cancel_event=cancel,
-                                 memory_budget_mb=self.memory_gb * 1024), None
+                                 **self._denoise_options()), None
         self._require_preview_memory(before.nbytes * 6 + 48 * _MIB, "Projection denoising")
         values, _ = preprocess_projections(before[None], {
             "denoise": method, "denoise_params": params,
-            "denoise_memory_budget_mb": self.memory_gb * 1024,
+            "denoise_memory_budget_mb": self._preview_available_bytes() / _MIB,
         }, cancel_event=cancel)
         return values[0], None
 

@@ -45,8 +45,9 @@ def ram_stage(recipe, section, request, progress, cancel):
         retained = 0
         peak = int(np.prod(source.frame_shape))*80 + 128*1024**2
     source._require_preview_memory(peak, "RAM trial including retained output")
-    source.memory_gb -= retained/1024**3
-    source._cache_limit = min(source._cache_limit, int(source.memory_gb*1024**3/8))
+    # Preserve the output reservation without charging it again as RSS grows.
+    source.trial_headroom = max(0, source._preview_available_bytes() - retained)
+    source._cache_limit = min(source._cache_limit, source.trial_headroom // 8)
     if section == "raw":
         white, dark = source._normalization_references(progress, cancel)
         return {"white":white, "dark":dark}, "Merged references"

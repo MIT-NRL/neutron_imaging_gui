@@ -189,3 +189,13 @@ class VolumePostprocessingDialogTests(unittest.TestCase):
                 return True
             QtTest.QTest.qWait(5)
         return False
+
+
+def test_volume_filter_checks_budget_before_reading(monkeypatch):
+    from neutron_imaging_tools import preparation_memory
+    monkeypatch.setattr(preparation_memory, "preparation_available_bytes", lambda gb: 0)
+    handle = SimpleNamespace(volume=SimpleNamespace(shape=(4, 16, 16), dtype=np.float32),
+                             volume_spacing_mm=(1,) * 3)
+    settings = {"method": "gaussian", "parameters": {"sigma": 1}, "memory_gb": 1}
+    with pytest.raises(MemoryError, match="remaining application budget"):
+        preview_volume_postprocessing(handle, 0, settings)

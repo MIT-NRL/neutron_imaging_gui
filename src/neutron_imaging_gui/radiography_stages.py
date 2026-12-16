@@ -146,8 +146,13 @@ class _StageWork:
         self.images = OrderedDict(self.previous)
         self.progress = progress
         self.cancel_event = cancel_event
-        self.budget = _radiography_memory_budget(config)
-        self.cache_limit = min(_MAX_CACHE_BYTES, self.budget // 4)
+        initial = _radiography_memory_budget(config)
+        self.cache_limit = min(_MAX_CACHE_BYTES, initial // 4)
+        # Previous planes are included in initial RSS. Add them to the
+        # baseline only for the independent check that counts all planes.
+        self.budget = initial + self._retained_bytes()
+        if config.max_memory_mb is not None:
+            self.budget = min(self.budget, int(config.max_memory_mb * 1024**2))
         self.total = sum(map(len, sources.values())) + 12
         self.completed = 0
         self.origin = (0, 0) if config.crop is None else (config.crop[0], config.crop[2])
@@ -163,11 +168,12 @@ class _StageWork:
                              *(item.array for item in self.images.values()), *live])
 
     def _check_memory(self, scratch, *live):
-        needed = self._retained_bytes(*live) + scratch
-        if needed > self.budget:
+        remaining = min(_radiography_memory_budget(self.config),
+                        self.budget - self._retained_bytes(*live))
+        if scratch > remaining:
             raise MemoryError(
-                f"This stage needs about {needed / 1024**3:.2f} GiB with cached images, "
-                f"exceeding its {self.budget / 1024**3:.2f} GiB working budget. "
+                f"This stage needs about {scratch / 1024**3:.2f} GiB of additional memory, "
+                f"exceeding its remaining budget of {max(0, remaining) / 1024**3:.2f} GiB. "
                 "Choose a smaller detector crop or increase the memory budget."
             )
 
@@ -221,7 +227,10 @@ class _StageWork:
                 normalize=False, white_alignment=None, dose_normalization=False, calculate_attenuation=False,
                 raw_filter=None, gamma_filter=False, normalized_filter=None, denoise_method="none",
             )
-            _preflight_reduction_memory(stack_config, self.cancel_event, retained_extra_bytes=self._retained_bytes())
+            _preflight_reduction_memory(
+                stack_config, self.cancel_event, retained_extra_bytes=self._retained_bytes(),
+                stage_budget=self.budget,
+            )
             return _merge_files(files, config, self.cancel_event, self.update, role, _ROLE_NAMES[role]), ""
 
         return self._image((role, "merge"), identity, compute)

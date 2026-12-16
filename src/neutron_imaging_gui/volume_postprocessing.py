@@ -155,7 +155,20 @@ class _RadialRingCorrection:
         return result
 
 
-def _plane_filter(shape, spacing, method, parameters, *, cancel_event=None):
+def _filter_budget(settings, shape, dtype):
+    """Check new read and scratch buffers before decoding the next block."""
+    if "memory_gb" not in settings:
+        return
+    from neutron_imaging_tools.preparation_memory import preparation_available_bytes
+
+    pixels = int(np.prod(shape))
+    plane = int(np.prod(shape[-2:]))
+    required = (2 * pixels + 8 * plane) * np.dtype(dtype).itemsize
+    if required > preparation_available_bytes(settings["memory_gb"]):
+        raise MemoryError("Volume filter buffers exceed the remaining application budget.")
+
+
+def _plane_filter(shape, spacing, method, parameters, *, cancel_event=None, memory_gb=None):
     if method == "ring":
         return _RadialRingCorrection(shape, spacing, **parameters)
     if method in _DENOISING_PARAMETERS:
@@ -170,7 +183,17 @@ def _plane_filter(shape, spacing, method, parameters, *, cancel_event=None):
 
         def denoise(image):
             try:
-                filtered = denoise_image(image, method, parameters, cancel_event=cancel_event)
+                options = {}
+                if memory_gb is not None:
+                    from neutron_imaging_tools import preparation_memory
+
+                    available = preparation_memory.preparation_available_bytes(memory_gb)
+                    if not available:
+                        raise MemoryError("No application budget remains for denoising.")
+                    options["memory_budget_mb"] = available / 1024**2
+                    if hasattr(preparation_memory, "application_headroom"):
+                        options["planned_headroom"] = True
+                filtered = denoise_image(image, method, parameters, cancel_event=cancel_event, **options)
             except InterruptedError:
                 _cancel(cancel_event)
                 raise
@@ -213,8 +236,9 @@ def preview_volume_postprocessing(handle, index, settings, *, cancel_event=None)
     method, parameters = _normalize_settings(settings)
     process = _plane_filter(
         volume.shape[1:], handle.volume_spacing_mm[1:], method, parameters,
-        cancel_event=cancel_event,
+        cancel_event=cancel_event, memory_gb=settings.get("memory_gb"),
     )
+    _filter_budget(settings, volume.shape[1:], _processing_dtype(volume.dtype))
     before = np.asarray(volume[index, :, :], dtype=_processing_dtype(volume.dtype))
     with postprocessing_worker(method):
         after = process(before)
@@ -254,7 +278,8 @@ def save_volume_postprocessing(handle, settings, *, progress=None, cancel_event=
         volume = volume_read_array(store.open_stage(source_stage)["volume"])
         shape = volume.shape
         dtype = _processing_dtype(volume.dtype)
-        process = _plane_filter(shape[1:], spacing[1:], method, parameters, cancel_event=cancel_event)
+        process = _plane_filter(shape[1:], spacing[1:], method, parameters,
+                                cancel_event=cancel_event, memory_gb=settings.get("memory_gb"))
         spec = volume_checkpoint_spec(shape, dtype)
         depth = spec["chunks"][0]
         writer = store.create_stage(
@@ -265,6 +290,7 @@ def save_volume_postprocessing(handle, settings, *, progress=None, cancel_event=
                 for start in range(0, shape[0], depth):
                     _cancel(cancel_event)
                     stop = min(start + depth, shape[0])
+                    _filter_budget(settings, (stop - start, *shape[1:]), dtype)
                     block = np.asarray(volume[start:stop], dtype=dtype)
                     for offset, plane in enumerate(block):
                         _cancel(cancel_event)
@@ -350,9 +376,10 @@ class VolumeFilterPanel(QtWidgets.QWidget):
     saveRequested = QtCore.Signal()
     analyzeRequested = QtCore.Signal()
 
-    def __init__(self, handle, slice_index=0, parent=None, *, methods=None, auto_preview=False):
+    def __init__(self, handle, slice_index=0, parent=None, *, methods=None, auto_preview=False, memory_budget=None):
         super().__init__(parent)
         self.handle = handle
+        self.memory_budget = memory_budget
         self._auto_preview = auto_preview
         self._busy = False
         shape = handle.volume.shape
@@ -500,7 +527,10 @@ class VolumeFilterPanel(QtWidgets.QWidget):
                           "center_y": self.center_y.value(), "center_x": self.center_x.value()}
         else:
             parameters = {}
-        return {"method": method, "parameters": parameters}
+        settings = {"method": method, "parameters": parameters}
+        if self.memory_budget is not None:
+            settings["memory_gb"] = self.memory_budget()
+        return settings
 
     def _method_changed(self, *_):
         method = self.method.currentData()

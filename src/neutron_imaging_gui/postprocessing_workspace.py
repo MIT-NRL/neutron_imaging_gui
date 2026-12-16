@@ -303,7 +303,8 @@ class PostprocessingWorkspace(QtWidgets.QTabWidget):
         indices = self.viewer.native_indices()
         if key in ("filter", "rings"):
             methods = ("ring",) if key == "rings" else tuple(m for m in POSTPROCESS_METHODS if m != "ring")
-            panel = VolumeFilterPanel(self.handle, indices[0], methods=methods)
+            panel = VolumeFilterPanel(self.handle, indices[0], methods=methods,
+                                      memory_budget=self.window.memory_spin.value)
             panel.set_busy(self._busy)
             panel.saveRequested.connect(lambda: self.window._save_volume_filter(panel))
             panel.analyzeRequested.connect(lambda: self._open_analysis_preview(panel))

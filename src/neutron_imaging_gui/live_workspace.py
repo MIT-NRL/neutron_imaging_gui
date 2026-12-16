@@ -1406,17 +1406,19 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                     f"Use detected ({detected['cpus']} cores · {detected['memory_gb']} GiB)",
                     use_detected,
                 ))
-            note = self._backend().local_memory_summary(self.memory_spin.value(), limits) + f" · {limits['cpus']} local CPUs."
-        except Exception as exc:
-            note = f"Local availability could not be detected: {exc}"
-        note += " Cluster jobs request the chosen stage budget. Reserving GPUs does not accelerate CPU methods."
-        if sys.platform == "darwin":
-            from neutron_imaging_tools import denoising
+            description = label("", muted=True)
 
-            if hasattr(denoising, "macos_bm3d_budget_mb"):
-                note += (" Local radiography CPU BM3D can use up to the selected budget or 80% of "
-                         "physical RAM, whichever is lower. macOS may compress memory or swap to disk.")
-        description = label(note, muted=True)
+            def update_description(value):
+                summary = self._backend().local_memory_summary(value)
+                description.setText(
+                    f"{summary} {limits['cpus']} local CPUs. Estimates include the GUI and workers. "
+                    "Cluster jobs request the chosen stage budget."
+                )
+
+            memory_control.valueChanged.connect(update_description)
+            update_description(memory_control.value())
+        except Exception as exc:
+            description = label(f"Local availability could not be detected: {exc}", muted=True)
         description.setWordWrap(True)
         form.addRow(description)
         buttons = QtWidgets.QDialogButtonBox(
@@ -5351,7 +5353,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         ram_gib = self.memory_spin.value()
         if local:
             try:
-                ram_gib = self._backend().local_resources(self._resources())["memory_gb"]
+                from neutron_imaging_tools.preparation_memory import preparation_available_bytes
+
+                ram_gib = preparation_available_bytes(ram_gib) / GIB
             except (MemoryError, ValueError, RuntimeError) as exc:
                 self.slab_plan_note.setText(str(exc))
                 return
@@ -5385,7 +5389,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         lines = [
             f"Save {depth} × {saved_y} × {saved_x} voxels · {depth * saved_y * saved_x * 4/GIB:.2f} GiB uncompressed",
             f"{plan.blocks} checkpoint block(s) · recommended RAM {self._ram_suggestion} GiB",
-            f"Estimated peak RAM {plan.ram_bytes/GIB:.2f} GiB / {ram_gib} GiB · "
+            f"Estimated peak RAM {plan.ram_bytes/GIB:.2f} GiB / {ram_gib:.2f} GiB · "
             f"VRAM {plan.vram_bytes/GIB:.2f} GiB on one GPU / {gpu_budget}",
             f"Interruption repeats up to {redo} core slice(s)"
             + (f" (~{redo * rate:.0f} s at the entered rate)." if rate else "."),

@@ -1300,6 +1300,8 @@ class LiveWorkspaceTests(unittest.TestCase):
             self.assertEqual(dialog.windowTitle(), "Resource budget")
             dialog.findChild(QtWidgets.QSpinBox, "budget_cpus").setValue(2)
             dialog.findChild(QtWidgets.QSpinBox, "budget_memory").setValue(6)
+            self.assertTrue(any("remaining under a 6 GiB budget" in item.text()
+                                for item in dialog.findChildren(QtWidgets.QLabel)))
             dialog.findChild(QtWidgets.QSpinBox, "budget_gpus").setValue(0)
             dialog.findChild(QtWidgets.QSpinBox, "budget_prepare_gpus").setValue(1)
             dialog.accept() if accept else dialog.reject()

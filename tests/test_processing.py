@@ -67,7 +67,8 @@ class ProcessingTests(unittest.TestCase):
         groups = group_repeated_files(paths, combine_scans=True)
         self.assertEqual({k: len(v) for k, v in groups.items()}, {"run_1": 3, "run_2": 1})
 
-    def test_streaming_mean_uses_bounded_memory_and_preserves_sources(self):
+    @patch("neutron_imaging_tools.preparation_memory.application_resident_bytes", return_value=0)
+    def test_streaming_mean_uses_bounded_memory_and_preserves_sources(self, _empty_baseline):
         files = tuple(_write(self.temp_path / f"sample_{i:04d}.tif",
                              np.full((64, 64), i, np.float32)) for i in range(32))
         config = ReductionConfig(white_files=(), dark_files=(), sample_files=files,
@@ -658,6 +659,22 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(plan["actual_process_count"], 1)
         self.assertEqual(plan["requested_process_count"], 4)
         self.assertLessEqual(plan["estimated_peak_memory_bytes"], plan["memory_budget_bytes"])
+
+    def test_budget_counts_application_including_workers_before_preflight(self):
+        from neutron_imaging_gui.processing import _radiography_memory_budget
+
+        gib = 1024**3
+        config = ReductionConfig(white_files=("white",), dark_files=(), sample_files=("sample",),
+                                 max_memory_mb=13 * 1024)
+        limits = dict(memory_bytes=4 * gib, allocation_bytes=16 * gib, cpus=10)
+        with patch.dict("os.environ", {}, clear=True), patch(
+            "neutron_imaging_tools.resources.detect_local_limits", return_value=limits
+        ), patch("neutron_imaging_tools.preparation_memory.application_resident_bytes", return_value=5 * gib):
+            self.assertEqual(_radiography_memory_budget(config), 8 * gib)
+            self.assertEqual(_radiography_memory_budget(replace(config, max_memory_mb=None)), 8 * gib)
+            self.assertEqual(_radiography_memory_budget(replace(config, max_memory_mb=4096)), 0)
+            limits["memory_bytes"] = gib // 2
+            self.assertEqual(_radiography_memory_budget(config), gib // 4)
 
     def test_explicit_memory_cap_cannot_exceed_slurm_allocation(self):
         from neutron_imaging_gui.processing import _radiography_memory_budget

@@ -71,18 +71,19 @@ def test_none_preserves_old_product_layout_and_invalid_settings_fail_before_load
         replace(config, denoise_method="bm3d_gpu", denoise_params={"imaginary":1}).validate()
 
 
-def test_bm3d_local_budget_deducts_retained_images(tmp_path, monkeypatch):
+@pytest.mark.parametrize("method", ["bm3d_cpu", "nlm"])
+def test_denoising_uses_tighter_of_live_and_retained_checks(tmp_path, monkeypatch, method):
     from neutron_imaging_tools import denoising
-    from neutron_imaging_gui.processing import _denoise_transmission
+    from neutron_imaging_gui import processing
 
-    config, image = make_config(tmp_path, "bm3d_cpu")
-    config = replace(config, max_memory_mb=8192)
-    monkeypatch.setattr(denoising, "macos_bm3d_budget_mb", lambda mb, limits: mb, raising=False)
+    config, image = make_config(tmp_path, method)
+    mib = 1024**2
     monkeypatch.setattr(denoising, "denoise_image", lambda *args, **kw: kw)
-    params = _denoise_transmission(image, config, None, stage_budget=3 * 1024**3, retained=256 * 1024**2)
-    assert params["memory_budget_mb"] == 8192 - 256
-    assert params["allow_macos_reclaim"]
-    monkeypatch.delattr(denoising, "macos_bm3d_budget_mb")
-    params = _denoise_transmission(image, config, None, stage_budget=3 * 1024**3, retained=256 * 1024**2)
-    assert params["memory_budget_mb"] == 3072 - 256
-    assert "allow_macos_reclaim" not in params
+    monkeypatch.setattr(processing, "_radiography_memory_budget", lambda cfg: 6144 * mib)
+    for retained, expected in [(2048, 6144), (4096, 4096), (512, 6144)]:
+        params = processing._denoise_transmission(
+            image, config, None, stage_budget=8192 * mib, retained=retained * mib)
+        assert params["memory_budget_mb"] == expected
+        assert params["planned_headroom"]
+    with pytest.raises(MemoryError):
+        processing._denoise_transmission(image, config, None, stage_budget=mib, retained=mib)

@@ -48,8 +48,9 @@ retain the final transmission and clear earlier checkpoints. New datasets defaul
 [Selected-row iPod comparison](docs/research/ipod-stripe-preview.md)
 Choose **Local / Cluster** in **Preprocessing**, and use **View → Resource budget…** for shared
 CPU/memory/GPU settings. Previews use this CPU budget for independent views
-and detector rows, subject to available memory. Local work uses
-working-memory preflight; this is not a hard OS RAM or GPU VRAM cap.
+and detector rows. The [local memory budget](docs/real-workflows.md#local-memory-planning)
+covers the GUI, cached images and workers together. It defaults to 85% of
+the detected allocation rounded down to whole GiB.
 In **Preprocessing → Stripes**, choose **Vo · combined (GPU)** for CUDA ring removal.
 A local preview or run needs CuPy and a visible NVIDIA GPU. A **Cluster**
 preparation with this method requests at least one GPU and uses CuPy from

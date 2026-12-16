@@ -480,8 +480,21 @@ def local_memory_summary(request_gib, limits=None):
     gib = 1024**3
     available = limits.get("memory_bytes", limits["memory_gb"] * gib) / gib
     allocation = limits.get("allocation_bytes", available * gib) / gib
-    return (f"Allocation {allocation:.1f} GiB · available now ~{available:.1f} GiB "
-            f"(includes reclaimable file cache) · requested cap {request_gib} GiB")
+    from neutron_imaging_tools import preparation_memory as memory
+
+    if not hasattr(memory, "application_headroom"):
+        return (f"Allocation {allocation:.1f} GiB · available now ~{available:.1f} GiB "
+                f"· requested cap {request_gib} GiB")
+    used = memory.application_resident_bytes()
+    remaining = memory.application_headroom(request_gib * gib, limits, used) / gib
+    summary = (f"Application ~{used / gib:.1f} GiB used · {remaining:.1f} GiB remaining "
+               f"under a {request_gib} GiB budget. Allocation {allocation:.1f} GiB · "
+               f"available now ~{available:.1f} GiB.")
+    if remaining > available:
+        summary += " Using the full budget may cause swapping or memory pressure."
+    elif remaining < max(0, min(request_gib, allocation) - used / gib):
+        summary += " System or allocation safeguards limit new work."
+    return summary
 
 
 def _local_recipe(recipe):

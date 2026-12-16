@@ -426,3 +426,21 @@ bitwise comparison after restarting an interrupted reconstruction.
 The [workflow audit](workflow-audit.md) records the verified paths, scientific
 corrections, scheduler preflight, and remaining limits. Double-click an image or
 figure to view all; this leaves quantitative values and ROI coordinates unchanged.
+
+## Local memory planning
+
+**View → Resource budget** sets the total application allowance. New local
+workspaces use 85% of the detected allocation rounded down to whole GiB
+(13 GiB on a 16 GiB machine). Existing workspace choices are preserved.
+With a 13 GiB budget and 5 GiB in use, up to 8 GiB remains for new work.
+
+The estimate includes the main process's resident memory and private pages
+of accessible workers. Shared pages, mapped data and short-lived allocations
+make the estimate approximate. The planner also checks anticipated buffers
+and concurrency before processing. Memory use can change between checks.
+
+Local planning leaves the smaller of 1 GiB and 10% of physical RAM for the
+system even if the requested budget is higher. System availability normally
+informs a warning. When it drops below that reserve, new work is limited to
+half the available memory. Slurm and cgroup headroom remain binding. GPU
+memory is checked separately. These checks do not enforce an OS-level limit.

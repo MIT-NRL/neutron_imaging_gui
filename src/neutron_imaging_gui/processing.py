@@ -404,19 +404,13 @@ class RadiographyRoiPreview:
 
 
 def _radiography_memory_budget(config):
-    """Return an allocation-aware budget, retaining 20% for the GUI/runtime."""
-    from neutron_imaging_tools.resources import detect_local_limits
+    """Application allowance for new work before the image/worker preflight."""
+    from neutron_imaging_tools.preparation_memory import preparation_available_bytes
+    from neutron_imaging_tools.resources import recommended_resources
 
-    try:
-        limits = detect_local_limits()
-    except RuntimeError:
-        limits = {"memory_bytes": 4 * 1024 ** 3, "allocation_constrained": False}
-    available = limits["memory_bytes"]
-    if config.max_memory_mb is not None:
-        available = min(available, int(config.max_memory_mb * 1024 ** 2))
-    elif not limits.get("allocation_constrained", False):
-        available = min(available, 4 * 1024 ** 3)
-    return int(available * .8)
+    gb = (config.max_memory_mb / 1024 if config.max_memory_mb is not None
+          else recommended_resources()["memory_gb"])
+    return preparation_available_bytes(gb)
 
 
 def _source_image_layouts(paths, cancel_event=None, *, metadata=None):
@@ -462,7 +456,7 @@ SMALL_INPUT_FILES = 128
 
 
 def _preflight_reduction_memory(config, cancel_event=None, *, preview=False,
-                                retained_extra_bytes=0, interactive=False, metadata=None, staged=False):
+                                retained_extra_bytes=0, stage_budget=None, interactive=False, metadata=None, staged=False):
     """Bound in-memory stacks/products from TIFF headers before decoding pixels."""
     groups = config.sample_groups()
     file_groups = [files for files in (config.white_files, config.dark_files, *groups.values()) if files]
@@ -495,7 +489,12 @@ def _preflight_reduction_memory(config, cancel_event=None, *, preview=False,
     retained = image_bytes * (4 * int(config.normalize) + planes * (1 if disk_backed else len(groups)))
     if preview:
         retained = image_bytes * 6
-    retained += retained_extra_bytes
+    # Use the tighter of the live measurement and the stage's explicit
+    # retained-plane accounting. The same bytes appear in both estimates.
+    if stage_budget is None:
+        retained += retained_extra_bytes
+    else:
+        budget = min(budget, max(0, stage_budget - retained_extra_bytes))
 
     def task_peak(files):
         decode = max(decode_peaks[path] for path in files)
@@ -529,7 +528,7 @@ def _preflight_reduction_memory(config, cancel_event=None, *, preview=False,
     if serial_peak > budget:
         raise MemoryError(
             f"Radiography needs an estimated {serial_peak / 1024**3:.2f} GiB, "
-            f"exceeding its {budget / 1024**3:.2f} GiB working budget after a 20% reserve. "
+            f"exceeding its {budget / 1024**3:.2f} GiB remaining application budget. "
             "Process smaller batches or use the tomography workflow for projection series. "
             "Images have not been decoded; no binning was applied."
         )
@@ -569,7 +568,7 @@ def _preflight_reduction_memory(config, cancel_event=None, *, preview=False,
             "actual_process_count": int(workers),
             "sample_workers": int(sample_workers),
             "requested_process_count": int(config.process_count if config.use_multiprocessing else 1),
-            "memory_estimate_policy": "TIFF headers; retained products + stack, decode, workspace and IPC peaks; 20% reserve"}
+            "memory_estimate_policy": "TIFF headers; retained products + stack, decode, workspace and IPC peaks against remaining application budget"}
 
 
 def _reduction_step_count(config, groups):
@@ -937,25 +936,17 @@ def _normalize_sample(group_name, combined, white, dark, denominator, valid_deno
 
 
 def _denoise_transmission(transmission, config, cancel_event, *, stage_budget=None, retained=0):
-    from neutron_imaging_tools import denoising
-    from neutron_imaging_tools.resources import detect_local_limits
+    from neutron_imaging_tools import denoising, preparation_memory
 
-    budget = config.max_memory_mb
-    options = {}
-    # Older Tools releases only support the strict available-memory check.
-    policy = getattr(denoising, "macos_bm3d_budget_mb", None)
-    if config.denoise_method == "bm3d_cpu" and policy and budget is not None:
-        local_mb = policy(budget, detect_local_limits())
-        if local_mb is not None:
-            stage_budget = local_mb * 1024**2
-            options["allow_macos_reclaim"] = True
+    remaining = _radiography_memory_budget(config)
     if stage_budget is not None:
-        budget = (stage_budget - retained) / 1024**2
-        if budget <= 0:
-            raise MemoryError("Retained images exceed the denoising budget.")
+        remaining = min(remaining, stage_budget - retained)
+    if remaining <= 0:
+        raise MemoryError("Application memory budget exhausted before denoising.")
+    options = {"planned_headroom": True} if hasattr(preparation_memory, "application_headroom") else {}
     return denoising.denoise_image(
         transmission, config.denoise_method, config.denoise_params,
-        return_diagnostics=True, memory_budget_mb=budget, cancel_event=cancel_event, **options,
+        return_diagnostics=True, memory_budget_mb=remaining / 1024**2, cancel_event=cancel_event, **options,
     )
 
 

@@ -398,10 +398,16 @@ class PreparePreviewInputsTests(unittest.TestCase):
     def test_prepare_preview_process_cap_bounds_remaining_working_memory(self):
         self.recipe["execution"]["memory_gb"] = 1
         source = PreparePreviewInputs(self.recipe, process_cap=True)
-        with patch.object(prepare_preview_inputs, "process_resident_bytes", return_value=1000 * 1024**2):
+        with patch("neutron_imaging_tools.preparation_memory.application_resident_bytes", return_value=1000 * 1024**2):
             self.assertEqual(source._preview_available_bytes({"memory_bytes": 512 * 1024**2}), 24 * 1024**2)
             with self.assertRaisesRegex(MemoryError, "allow 24 MiB"):
                 source.compare("raw")
+
+    def test_trial_uses_tighter_of_reserved_output_and_live_budget(self):
+        source = PreparePreviewInputs(self.recipe, process_cap=True)
+        source.trial_headroom = 500
+        with patch.object(prepare_preview_inputs, "preparation_available_bytes", side_effect=[700, 500, 400]):
+            self.assertEqual([source._preview_available_bytes() for _ in range(3)], [500, 500, 400])
 
     def test_selected_preview_only_reads_one_angle_from_tiff_metadata(self):
         self.recipe["input"]["angles_deg"] = None
