@@ -58,7 +58,6 @@ class StageDocks:
             if stage == "Process":
                 actions_row = QtWidgets.QHBoxLayout()
                 actions_row.setSpacing(6)
-                actions_row.addStretch()
                 actions_row.addWidget(panel.process_step)
                 actions_row.addWidget(panel.next_step)
                 page.layout().addLayout(actions_row)
