@@ -122,6 +122,7 @@ class _StagePreview:
     outlier_map: np.ndarray | None
     alignment_views: tuple | None
     input_only: bool = False
+    registration: dict | None = None
 
     @classmethod
     def from_result(cls, result, settings):
@@ -131,7 +132,7 @@ class _StagePreview:
             (result.before_shape, result.before_origin, result.before_stride),
             (result.after_shape, result.after_origin, result.after_stride),
             result.comparable, result.message, settings, getattr(result, "outlier_map", None),
-            getattr(result, "alignment_views", None), getattr(result, "input_only", False),
+            getattr(result, "alignment_views", None), getattr(result, "input_only", False), getattr(result, "registration", None),
         )
 
     @property
@@ -181,7 +182,18 @@ class WhiteAlignmentControls(QtWidgets.QGroupBox):
         self.subpixel = QtWidgets.QCheckBox("Subpixel refinement")
         self.subpixel.setToolTip("Refine each minimum between detector pixels.")
         form.addRow(self.subpixel)
+        self.method = QtWidgets.QComboBox()
+        self.method.addItem("Match local texture", "patch")
+        self.method.addItem("Automatic grid", "grid")
+        self.method.addItem("Darkest minimum", "minimum")
+        self.method.setToolTip("Automatic grid uses 49 patches instead of your picks.")
+        form.addRow("Match", self.method)
+        self.tilt = QtWidgets.QCheckBox("Correct in-plane tilt")
+        self.tilt.setToolTip("Use two or more widely separated spots or the automatic grid.")
+        form.addRow(self.tilt)
         self.restore({})
+        self.method.currentIndexChanged.connect(self._changed)
+        self.tilt.toggled.connect(self._changed)
         self.enabled_check.toggled.connect(self._changed)
         self.half.valueChanged.connect(self._changed)
         self.sigma.valueChanged.connect(self._changed)
@@ -190,10 +202,12 @@ class WhiteAlignmentControls(QtWidgets.QGroupBox):
     def settings(self):
         return {"enabled": self.enabled_check.isChecked(), "points_yx": [list(p) for p in self.points],
                 "half": self.half.value(), "smooth_sigma": self.sigma.value(),
-                "subpixel": self.subpixel.isChecked()}
+                "subpixel": self.subpixel.isChecked(), "method": self.method.currentData(), "tilt": self.tilt.isChecked()}
 
     def restore(self, options):
         with QtCore.QSignalBlocker(self):
+            self.method.setCurrentIndex(self.method.findData(options.get("method", "minimum" if options else "patch")))
+            self.tilt.setChecked(options.get("tilt", False))
             self.points = [list(p) for p in options.get("points_yx", [])]
             self.enabled_check.setChecked(options.get("enabled", False))
             self.half.setValue(options.get("half", 32))
@@ -211,7 +225,7 @@ class WhiteAlignmentControls(QtWidgets.QGroupBox):
     def _undo(self):
         if self.points:
             self.points.pop()
-            if not self.points:
+            if not self.points and self.method.currentData() != "grid":
                 with QtCore.QSignalBlocker(self.enabled_check):
                     self.enabled_check.setChecked(False)
             self._changed()
@@ -235,9 +249,11 @@ class RadiographyProcess:
         self._group_key = None
         self._references = ()
         self._history = OrderedDict()
+        self.native = None
         self._visible_comparison = None
         self._busy = False
         self.completed = set()
+        self.processed = {}
         self.tested = set()
         self._pending_sample = False
         self._align_preview = False
@@ -363,6 +379,10 @@ class RadiographyProcess:
         step_layout.addWidget(self.dose.row)
         self.alignment = WhiteAlignmentControls()
         self.spots = pg.ScatterPlotItem(symbol="o", size=16, pen=pg.mkPen("#fdb64d", width=2), brush=None)
+        self.matches = pg.ScatterPlotItem(symbol="o", size=17, brush=None, hoverable=True,
+                                          tip=lambda x,y,data: data)
+        self.matches.setZValue(25)
+        self.canvases[1].view_box.addItem(self.matches, ignoreBounds=True)
         self.spots.setZValue(25)
         self.canvases[0].view_box.addItem(self.spots, ignoreBounds=True)
         self.canvases[0].plot.scene().sigMouseClicked.connect(self._pick_spot)
@@ -380,6 +400,10 @@ class RadiographyProcess:
         self.preview_split.setStretchFactor(1, 0)
         step_layout.addWidget(self.preview_split, 1)
         step_layout.addWidget(self.norm_row, 1)
+        from .analysis_panel import AnalysisPanel
+        self.analysis = AnalysisPanel(self.canvases[:2], w)
+        self.preview_split.addWidget(self.analysis)
+        self.preview_split.setCollapsible(self.preview_split.indexOf(self.analysis), False)
         self.status = QtWidgets.QLabel()
         self.status.setWordWrap(True)
         step_layout.addWidget(self.status)
@@ -467,9 +491,30 @@ class RadiographyProcess:
     def _last(self, stage):
         return stage == ("attenuation" if self.window._radio_normalizes() else "raw_filter")
 
+    def _resolve_changes(self, stage):
+        dialog = QtWidgets.QMessageBox(self.page)
+        dialog.setWindowTitle("Unprocessed changes")
+        dialog.setText(f"{_STEPS[stage]} settings changed after processing. How should we continue?")
+        process = dialog.addButton("Reprocess first", QtWidgets.QMessageBox.AcceptRole)
+        discard = dialog.addButton("Discard changes", QtWidgets.QMessageBox.DestructiveRole)
+        cancel = dialog.addButton(QtWidgets.QMessageBox.Cancel)
+        dialog.setDefaultButton(cancel)
+        dialog.exec()
+        if dialog.clickedButton() is process:
+            self._process_step(continue_after=True)
+        elif dialog.clickedButton() is discard:
+            if self.window.use_radiography_step_settings(stage, self.processed[stage]):
+                self.completed.add(stage)
+                self._configure_step()
+                return True
+        return False
+
     def _continue_settings(self):
         self.timer.stop()
         stage = self.selected_stage()
+        if self.mode.currentIndex() == 0 and stage in self.processed and stage not in self.completed:
+            if not self._resolve_changes(stage):
+                return
         if self.mode.currentIndex() == 0 and self._last(stage) and not self._unavailable_reason(stage):
             if stage in self.completed and self.window._live_result is not None:
                 self.window.set_stage("Review", "Radiography")
@@ -483,28 +528,35 @@ class RadiographyProcess:
                 return
         self.tabs.setCurrentIndex(self._next_index)
 
-    def _process_step(self):
+    def _process_step(self, *, continue_after=False):
         self.timer.stop()
         stage = self.selected_stage()
         if stage == "crop" and not self.crop_row.isHidden() and not self.apply_crop(preview=False):
             return
         if self._last(stage):
-            self.window.run_radiography(inspect=True)
+            self.window.run_radiography(inspect=not continue_after)
         else:
-            self.window.preview_radiography_step(stage, self.comparison(), advance=True)
+            self.window.preview_radiography_step(stage, self.comparison(), advance=True, continue_after=continue_after)
 
     def completed_all(self):
         self.timer.stop()
         self.completed = set(_STEPS) - {"summary"} if self.window._radio_normalizes() else set(_REFERENCE_STEPS)
 
+        snapshot = self.window._radiography_settings_snapshot()
+        self.processed = dict.fromkeys(self.completed, snapshot)
+
     def completed_through(self, stage):
         steps = tuple(_STEPS)
-        self.completed.update(steps[1:steps.index(stage) + 1])
+        done = steps[1:steps.index(stage) + 1]
+        self.completed.update(done)
+        self.processed.update(dict.fromkeys(done, self.window._radiography_settings_snapshot()))
 
     def invalidate(self, stage):
         stages = tuple(_STEPS)
         affected = set(stages[stages.index(stage):])
         self.completed.difference_update(affected)
+        for downstream in affected - {stage}:
+            self.processed.pop(downstream, None)
         self.tested = {key for key in self.tested if key[1] not in affected}
         if "dose" in affected:
             self.dose.trend = None
@@ -535,6 +587,8 @@ class RadiographyProcess:
     def _alignment_changed(self):
         if self.selected_stage() == "alignment" and not self.window._updating:
             self.invalidate("alignment")
+            self.matches.hide()
+            self._configure_step()
             self._align_preview = True
             self.timer.start(200)
 
@@ -664,12 +718,34 @@ class RadiographyProcess:
         point = canvas.view_box.mapSceneToView(event.scenePos())
         _, (y0, x0), stride = grid
         if 0 <= point.y() < canvas.image.shape[0] and 0 <= point.x() < canvas.image.shape[1]:
+            if self.alignment.method.currentData() == "grid":
+                self.alignment.method.setCurrentIndex(0)
             self.alignment.add_point(y0 + int(point.y()) * stride, x0 + int(point.x()) * stride)
             self.status.setText("Spot selected. Check both transmissions below. Each group gets its own shift.")
 
     def _show_spots(self):
         grid = self._spot_grid()
         self.spots.hide()
+        self.matches.hide()
+        if grid is not None:
+            result = self._history["alignment", "sample"][-1].registration
+            if result and "alignment" in self.completed.union({k[1] for k in self.tested}):
+                stride = grid[2]
+                matches = result["matches"]
+                def positions(key):
+                    return [(m[key][1]/stride+.5, m[key][0]/stride+.5) for m in matches]
+                oy, ox = grid[1]
+                tips = []
+                for i, m in enumerate(matches, 1):
+                    y,x = m["sample_yx"]
+                    score = "" if m["score"] is None else f" · r {m['score']:.3f}"
+                    tips.append(f"#{i} · X {x+ox:.2f}, Y {y+oy:.2f}{score} · residual {m['error_px']:.2f} px")
+                self.matches.setData(pos=positions("sample_yx"), data=tips, pen=[
+                    pg.mkPen("#30de91" if m["used"] else "#ff5060", width=2) for m in matches])
+                self.matches.show()
+                self.spots.setData(pos=positions("white_yx"))
+                self.spots.show()
+                return
         if grid is not None and self.alignment.points:
             _, (y0, x0), stride = grid
             self.spots.setData(pos=[((x - x0) / stride + .5, (y - y0) / stride + .5)
@@ -834,7 +910,8 @@ class RadiographyProcess:
                 self.source.setCurrentIndex(max(0, self.source.findData(previous)))
         enabled = bool(self.selected_files()[1]) and not self._busy
         self.source.setEnabled(enabled)
-        self.next_step.setEnabled(enabled and (summary or not guided or skipped or stage in self.completed))
+        self.process_step.setText("Reprocess" if stage in self.processed else "Process all")
+        self.next_step.setEnabled(enabled and (summary or not guided or skipped or stage in self.completed or stage in self.processed))
         unavailable = self._unavailable_reason(stage)
         self.preview_step.setEnabled(enabled and not unavailable)
         self.process_step.setEnabled(enabled and not unavailable)
@@ -847,12 +924,17 @@ class RadiographyProcess:
         self.timer.stop()
         self._pending_sample = False
         self.completed.clear()
+        self.processed.clear()
         self.tested.clear()
         self.dose.trend = None
         self.dose.chart.data = None
         self.dose.close()
         self.crop_row.hide()
         self._history.clear()
+        self.native = None
+        self.analysis.set_pair()
+        for canvas in self.canvases:
+            canvas.pixel_blocks = None
         self._visible_comparison = None
         self.display.clear()
         self._set_linked(False)
@@ -873,6 +955,7 @@ class RadiographyProcess:
         if (earlier and settings is not None and earlier[-1].settings == settings
                 and earlier[-1].input_identity == result.input_identity):
             earlier = earlier[:-1]
+        self.native = (key, getattr(result, "native_pair", None))
         self._history[key] = (*earlier[-1:], _StagePreview.from_result(result, settings))
         total_bytes = sum(preview.nbytes for records in self._history.values() for preview in records)
         while total_bytes > _PREVIEW_BUDGET and len(self._history) > 1:
@@ -914,7 +997,8 @@ class RadiographyProcess:
                     "crop": (f"Y {crop[0]}–{crop[1]-1} · X {crop[2]}–{crop[3]-1}"
                              if crop else "Full detector"),
                     "merge": f"{pipe['reference_method']} · {grouping}",
-                    "alignment": (f"{len(alignment['points_yx'])} spots · ±{alignment['half']} px · "
+                    "alignment": (f"{alignment.get('method','minimum')} · "
+                                  f"{'rigid' if alignment.get('tilt') else 'shift'} · ±{alignment['half']} px · "
                                   f"σ {alignment['smooth_sigma']:g} px" if alignment["enabled"] else "Off"),
                     "normalize": output,
                     "dose": (f"X {roi[0]} · Y {roi[1]} · {roi[2]} × {roi[3]} px" if roi
@@ -984,6 +1068,9 @@ class RadiographyProcess:
         if display_key == self._visible_comparison:
             return
         self._visible_comparison = display_key
+        self.analysis.set_pair()
+        for canvas in self.canvases:
+            canvas.pixel_blocks = None
         self._show_spots()
         self.canvases[1].setVisible(not current or viewed or not current.input_only)
         if key[0] != "dose":
@@ -1059,6 +1146,28 @@ class RadiographyProcess:
             self.display.set_images(self.canvases, left, right, difference,
                                     titles=titles, comparable=comparable, outlier_map=flags,
                                     shared_scale=not viewed and key[0] in {"crop", "dose"})
+        pair = self.native[1] if self.native and self.native[0] == key and not viewed else None
+        if pair and aligned and key[0] != "crop":
+            group, files = self.selected_files()
+            _, origin, stride = current.before_grid
+            batch = []
+            if key[1] == "sample" and key[0] in self.completed:
+                cache = self.window._stage_cache()
+                for name in self._groups:
+                    item = cache.get((name, "sample", key[0]))
+                    batch.append((name, item.array if item else None))
+            self.analysis.set_pair(pair[:1] if current.input_only else pair, stride=(stride,stride),
+                                   origin=origin, group=group, context=f"{group} · {key[0]} · {key[1]}",
+                                   files=files if key == ("merge", "sample") else None, batch=batch,
+                                   navigate=self.sample.setCurrentIndex)
+        if flags is not None and pair:
+            from .image_analysis import PixelBlocks
+            _, origin, stride = current.before_grid
+            blocks = PixelBlocks(pair, stride, origin)
+            for canvas in self.canvases:
+                canvas.pixel_blocks = blocks
+            if stride > 1:
+                self.canvases[2].title_label.setText(f"Replacement blocks · {stride} × {stride} · click to inspect")
         self.display.show()
         if not viewed and (current.input_only or (left is right and key[0] not in {"crop", "merge"})):
             self.canvases[1].hide()

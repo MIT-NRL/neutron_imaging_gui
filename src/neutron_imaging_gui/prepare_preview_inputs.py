@@ -65,11 +65,25 @@ class _FieldComparison:
         self.after = np.empty_like(self.before)
         self.comparable = comparable
         self.samples = self.changed = 0
+        self.native_pair = None
         self.sum = self.square_sum = 0.0
         self.outlier_map = np.zeros(display_shape, np.uint8) if map_outliers else None
         self.unchanged_abs_max = 0.0
 
     def add(self, start, before, after):
+        if self.stride > 1 and self.native_pair is None:
+            if len(before) == self.shape[0]:
+                self.native_pair = before, after
+            else:
+                from tempfile import TemporaryFile
+                def plane():
+                    with TemporaryFile() as stream:
+                        return np.memmap(stream, mode="w+", dtype=np.float32, shape=self.shape)
+                self.native_pair = plane(), plane()
+                self._copy_tiles = True
+        if getattr(self, "_copy_tiles", False):
+            for target, data in zip(self.native_pair, (before, after)):
+                target[start:start+len(data)] = data
         stride = self.stride
         selected = (-start) % stride
         target = (start + selected) // stride
@@ -99,6 +113,7 @@ class _FieldComparison:
         stats.update(metrics or {})
         h, w = self.shape
         result = {
+            "native_pair": self.native_pair or (self.before, self.after),
             "before": self.before, "after": self.after, "before_label": before_label,
             "after_label": after_label, "metrics": stats, "comparable": self.comparable,
             "display_stride": (self.stride, self.stride), "frame_shape": self.shape,
@@ -121,6 +136,7 @@ class _FieldComparison:
 def _image_comparison(before, after, labels, *, comparable=True, metrics=None, trace=None, note=None,
                       map_outliers=False):
     comparison = _FieldComparison(before.shape, comparable=comparable, map_outliers=map_outliers)
+    comparison.native_pair = (before, after)
     for start in range(0, before.shape[0], 128):
         stop = start + 128
         comparison.add(start, before[start:stop], after[start:stop])
@@ -1353,6 +1369,7 @@ class PreparePreviewInputs:
                 metrics={"Nonpositive transmission samples": int(np.count_nonzero(after <= 0))},
                 note=note,
             )
+            result.update(origin=(self.crop[0], self.crop[2]), binning=self.binning)
             results.append(result)
             del after
         _cancel(cancel)
@@ -1424,5 +1441,6 @@ class PreparePreviewInputs:
         _cancel(cancel)
         if self._source_stats() != self._fingerprint:
             raise RuntimeError("Input TIFFs changed while reading the preview. Refresh the source and try again.")
+        result.update(origin=(self.crop[0], self.crop[2]), binning=self.binning)
         _emit(progress, 1.0, "Preview comparison ready")
         return result

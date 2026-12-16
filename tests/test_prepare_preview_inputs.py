@@ -48,6 +48,28 @@ class PreparePreviewInputsTests(unittest.TestCase):
             "outliers": {"enabled": True, "dif": 50.0, "size": 3, "backend": "scipy"},
         })
 
+    def test_ram_subset_equivalence_and_transfer(self):
+        from neutron_imaging_gui.processing_resources import ram_stage
+        from neutron_imaging_gui.portable_trial import manifest, verify
+        recipe = deepcopy(self.recipe)
+        recipe["preparation"]["ring_method"] = "none"
+        source = PreparePreviewInputs(recipe)
+        def progress(*args):
+            pass
+        cancel = Event()
+        data, _ = ram_stage(recipe,"normalized_outliers",("Detector rows",0,2,5),progress,cancel)
+        np.testing.assert_allclose(data["projections"],source.sinogram_rows(2,5))
+        data, _ = ram_stage(recipe,"dose",("Selected projection",2,0,1),progress,cancel)
+        np.testing.assert_allclose(data["projections"][0],source.compare("normalization",2)["after"])
+        root, entries = manifest(recipe,progress,cancel)
+        bundle = dict(version=1,recipe=recipe,sources=entries)
+        args = bundle,root,recipe["execution"],str(self.root/"out"),progress,cancel
+        verified = verify(*args)
+        self.assertEqual(verified["input"]["angles_deg"], recipe["input"]["angles_deg"])
+        Path(recipe["input"]["projection_files"][0]).write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            verify(*args)
+
     def test_live_previews_match_full_storage_and_checkpoint_reopens(self):
         recipe = self.recipe
         prep = recipe["preparation"]

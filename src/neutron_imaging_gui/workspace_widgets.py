@@ -297,6 +297,7 @@ class ImageCanvas(QtWidgets.QFrame):
         self._gamma = 1.0
         self._signed_asinh = False
         self.pixel_stride = (1, 1)
+        self.pixel_blocks = None
         self._percentiles = (0.5, 99.5)
         self._fixed_levels: tuple[float, float] | None = None
         self._roi_enabled = False
@@ -379,6 +380,7 @@ class ImageCanvas(QtWidgets.QFrame):
         # Bound QObject slots are disconnected automatically when the canvas is
         # destroyed; no deferred scene callbacks outlive a closed workspace.
         self.plot.scene().sigMouseMoved.connect(self._hover)
+        self.plot.scene().sigMouseClicked.connect(self._inspect_block)
 
     @property
     def image(self) -> np.ndarray | None:
@@ -577,6 +579,29 @@ class ImageCanvas(QtWidgets.QFrame):
         self.measurement_label.setText(text)
         self.measurementChanged.emit(text)
 
+    def _inspect_block(self, event):
+        if self.pixel_blocks is None or event.button() != QtCore.Qt.LeftButton:
+            return
+        if not self.view_box.sceneBoundingRect().contains(event.scenePos()):
+            return
+        point = self.view_box.mapSceneToView(event.scenePos())
+        x, y = math.floor(point.x()), math.floor(point.y())
+        if self.image is None or not (0 <= y < len(self.image) and 0 <= x < self.image.shape[1]):
+            return
+        summary, lines = self.pixel_blocks.inspect(x, y)
+        if lines:
+            dialog = QtWidgets.QDialog(self)
+            dialog.setWindowTitle("Replacements · detector coordinates")
+            layout = QtWidgets.QVBoxLayout(dialog)
+            layout.addWidget(QtWidgets.QLabel(summary))
+            text = QtWidgets.QPlainTextEdit()
+            text.setReadOnly(True)
+            text.setPlainText("\n".join(lines))
+            layout.addWidget(text)
+            dialog.resize(580, 240)
+            dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+            dialog.show()
+
     def _hover(self, scene_pos) -> None:
         if self._image is None or not self.view_box.sceneBoundingRect().contains(scene_pos):
             return
@@ -584,6 +609,13 @@ class ImageCanvas(QtWidgets.QFrame):
         x, y = math.floor(point.x()), math.floor(point.y())
         height, width = self._image.shape
         if 0 <= x < width and 0 <= y < height:
+            if self.pixel_blocks is not None:
+                summary, lines = self.pixel_blocks.inspect(x, y)
+                if lines:
+                    self.readout_label.setText(summary + " · click for values")
+                    self.readout_label.setToolTip("\n".join(lines))
+                    return
+                self.readout_label.setToolTip("")
             value = self._image[y, x]
             self.readout_label.setText(f"x {x * self.pixel_stride[1]} · y {y * self.pixel_stride[0]}  |  {value:.5g}")
         else:

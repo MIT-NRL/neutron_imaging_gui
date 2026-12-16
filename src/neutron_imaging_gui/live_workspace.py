@@ -139,6 +139,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         export = QtGui.QAction("Export scientific recipe…", self)
         export.triggered.connect(self.save_scientific_recipe)
         file_menu.insertAction(self.demo_workspace_action, export)
+        from .portable_trial import import_trial, export_trial
+        for text, action in (("Export portable trial…",export_trial), ("Import portable trial…",import_trial)):
+            item = QtGui.QAction(text, self)
+            item.triggered.connect(lambda _, fn=action: fn(self))
+            file_menu.insertAction(self.demo_workspace_action, item)
         self.resource_budget_action = view_menu.addAction(
             "Resource budget…", self.show_resource_budget
         )
@@ -229,6 +234,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.radiography_viewer = RadiographyViewer(self.image_a, self.image_b)
         self.image_page.layout().insertWidget(1, self.radiography_viewer.controls)
         self.radiography_viewer.controls.hide()
+        from .analysis_panel import AnalysisPanel
+        self.review_analysis = AnalysisPanel([self.image_a,self.image_b], self)
+        self.image_page.layout().addWidget(self.review_analysis)
+        self.review_analysis.hide()
         self.radiography_viewer.levels.settingsChanged.connect(self._radiography_view_changed)
         self.link_zoom_check.toggled.connect(self._radiography_view_changed)
         self.left_product_combo = combo(["Transmission"])
@@ -608,6 +617,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
         group, form = form_group("Workspace / checkpoints")
         self.tomography_storage = group
+        from .processing_resources import ProcessingResources
+        self.processing_resources = ProcessingResources(self)
+        form.addRow(self.processing_resources)
         checkout = Path(__file__).resolve().parents[2]
         default_dir = (checkout if (checkout / "pyproject.toml").is_file() else Path.cwd()) / "runs"
         default_dir /= datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -639,6 +651,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.prepare_target_combo = QtWidgets.QComboBox()
         self.prepare_target_combo.addItems(["Local", "Cluster"])
         form.addRow("Prepare on", self.prepare_target_combo)
+        self.processing_resources.target.currentIndexChanged.connect(self.prepare_target_combo.setCurrentIndex)
+        self.processing_resources.target.currentIndexChanged.connect(self.processing_resources.update_estimate)
+        self.prepare_target_combo.currentIndexChanged.connect(self.processing_resources.target.setCurrentIndex)
         self.prepare_cpu_spin = integer(self.cpu_spin.value(), 1, 1024)
         self.prepare_memory_spin = integer(self.memory_spin.value(), 1, 100000)
         for source, mirror in (
@@ -1167,6 +1182,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         output = options.get("output_dir") or self.session.get("run_dir") or self.session.get("workspace_dir")
         if output:
             self.output_edit.setText(output)
+        self.processing_resources.restore(self.session.get("processing_resources", [0,0,0,0,0,1]))
         self.prepare_target_combo.setCurrentText(self.session.get("prepare_target", "Local"))
         self.prepare_gpu_spin.setValue(self.session.get("prepare_gpus", 0))
         self._update_prepare_budget_note()
@@ -1637,6 +1653,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.method_preview_button.setVisible(not real)
         self.scientific_loading_group.setVisible(real and self.mode == "Tomography")
         self.tomography_storage.setVisible(real and self.mode == "Tomography")
+        self.processing_resources.setEnabled(not busy)
+        if real and self.mode == "Tomography" and self.stage == "Dataset":
+            self.processing_resources.update_estimate()
         self.storage_button.setVisible(real and self.mode == "Tomography")
         self.normalization_note.setVisible(real and self.mode == "Tomography")
         self.dose_group.setVisible(real and self.mode == "Tomography")
@@ -2896,7 +2915,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         alignment = self.radiography_process.alignment.settings()
         enabled = alignment.pop("enabled")
         if (not normalize or not enabled or "alignment" not in included_steps
-                or (through == "alignment" and not alignment["points_yx"])):
+                or (through == "alignment" and not alignment["points_yx"] and alignment.get("method") != "grid")):
             alignment = None
         config = ReductionConfig(
             white_files=tuple(self.session["sources"]["white"]),
@@ -3034,7 +3053,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return self._radiography_step_state.copy()
         return {}
 
-    def preview_radiography_step(self, stage, comparison="sample", *, advance=False, input_only=False, browsing=False):
+    def preview_radiography_step(self, stage, comparison="sample", *, advance=False, input_only=False, browsing=False, continue_after=False):
         from neutron_imaging_tools.resources import resource_context
 
         from .radiography_stages import process_all_groups, process_radiography_stage
@@ -3096,6 +3115,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             )
             self.live_status.setText(result.message)
 
+            if continue_after and self.radiography_process.selected_stage() == stage:
+                self.radiography_process._continue_settings()
             if advance:
                 self.live_status.setText(f"{step.capitalize()} complete for {len(config.sample_groups())} groups. Inspect samples or continue.")
 
@@ -3140,6 +3161,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if stage == "dose":
             current["dose_roi"] = deepcopy(settings.get("dose_roi"))
         self._use_radiography_settings({"settings": current})
+        return True
 
     def test_radiography_settings(self):
         """Run the same reduction as Process dataset on one complete sample group."""
@@ -3439,7 +3461,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     def refresh_images(self, *_args):
         scientific_view = self._uses_radiography_viewer()
+        if self._live_ready:
+            self.review_analysis.setVisible(scientific_view and self.stage == "Review")
         if self._live_ready and not scientific_view:
+            self.review_analysis.set_pair()
             self.radiography_viewer.deactivate()
         if (
             self._live_ready
@@ -3494,6 +3519,19 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 )
             else:
                 self.image_a.set_image(before, title=before_title)
+            if scientific_view and self.stage == "Review":
+                if products:
+                    crop = (self.session.get("radiography_result_settings") or {}).get("pipeline", {}).get("radiography_crop")
+                    origin = (crop[0],crop[2]) if isinstance(crop,(tuple,list)) else (0,0)
+                    batch = [(p.name, selected_image) for p, selected_image in
+                             ((p, getattr(p, {"Transmission":"transmission", "Merged counts":"combined",
+                                              "Attenuation":"attenuation", "Denoised transmission":"denoised_transmission"}.get(kind, ""), None))
+                              for p in products)]
+                    compare = self.compare_check.isChecked()
+                    self.review_analysis.set_pair((before,image) if compare else (image,), origin=origin,
+                        context=f"{before_title} vs {title}" if compare else title, group=products[index].name,
+                        batch=batch if any(a is not None for _,a in batch) else None,
+                        files=getattr(products[index],"files",None), navigate=self.right_group_combo.setCurrentIndex)
             self.image_a.title_label.setToolTip(before_title)
             count = len(products)
             self._apply_radiography_stage()
@@ -4064,6 +4102,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                                        preparation_action_lock, validate_saved_preparation)
         from .preparation_storage import preparation_storage
 
+        try:
+            self.processing_resources.validate(production=True)
+        except ValueError as exc:
+            self.live_status.setText(str(exc))
+            return
         action = self.preparation_action_state()
         if not action["enabled"] and action["state"] != "prepared":
             self.live_status.setText(action["message"])
@@ -4378,7 +4421,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.session["reconstruction"].update(recipe["execution"])
         if recipe["execution"].get("gpu_type"):
             self.session["reconstruction"]["gpu_types"] = [recipe["execution"]["gpu_type"]]
-        self.session["name"] = Path(self._real_run_dir).name
+        self.session["name"] = Path(self._real_run_dir or recipe["output"]["directory"]).name
         self._load_live_options()
         self.partition_edit.setText(recipe["execution"].get("partition") or "")
         self.account_edit.setText(recipe["execution"].get("account") or "")

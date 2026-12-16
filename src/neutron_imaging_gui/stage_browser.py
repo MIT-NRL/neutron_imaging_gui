@@ -78,7 +78,10 @@ class SavedStageBrowser(QtWidgets.QWidget):
         self._spares = (ImageCanvas(), ImageCanvas())  # ComparisonDisplay expects 3.
         for spare in self._spares:
             spare.hide()
+        from .analysis_panel import AnalysisPanel
+        self.analysis = AnalysisPanel([self.canvas])
         layout.addWidget(self.canvas, 1)
+        layout.addWidget(self.analysis)
         scrub = QtWidgets.QHBoxLayout()
         scrub.setContentsMargins(0, 0, 0, 0)
         self.index_label = QtWidgets.QLabel("Projection")
@@ -123,6 +126,10 @@ class SavedStageBrowser(QtWidgets.QWidget):
         except (OSError, ValueError, KeyError):
             self.clear()
             return False
+        return self.open_group(group, name, run_dir)
+
+    def open_group(self, group, name, run_dir):
+        self.play.setChecked(False)
         arrays = [key for key in ("projections", "white", "dark") if key in group]
         if not arrays:
             self.clear()
@@ -146,6 +153,7 @@ class SavedStageBrowser(QtWidgets.QWidget):
     def clear(self):
         self.play.setChecked(False)
         self.group = self.stage = None
+        self.analysis.set_pair()
         self.canvas.set_image(None)
         self.trace.clear()
         self.title.setText("No saved stage")
@@ -193,6 +201,11 @@ class SavedStageBrowser(QtWidgets.QWidget):
         first = self.canvas.image is None or reset
         self.display.set_images((self.canvas, *self._spares), plane, plane, None,
                                 titles=(self._caption(int(value)), "", ""), comparable=False)
+        from .analysis_panel import StagePlane
+        sino = self.view.currentText() == "Sinogram"
+        source = StagePlane(self._array(), int(value), sino)
+        self.analysis.set_pair((source,), stride=self.canvas.pixel_stride,
+                               context=self._caption(int(value)), space=f"{self.run_dir}:{self.view.currentText()}")
         if first:
             self.canvas.fit()
         finite = plane[np.isfinite(plane)]
@@ -212,8 +225,11 @@ class SavedStageBrowser(QtWidgets.QWidget):
         if data.ndim == 2:
             return f"{self.array_choice.currentText().title()} reference"
         if self.view.currentText() == "Sinogram":
-            return f"Sinogram · detector row {value} · all {data.shape[0]} projections"
+            offset = self.group.get("row_offset",0) if isinstance(self.group, dict) else 0
+            return f"Sinogram · detector row {value+offset} · all {data.shape[0]} projections"
         angle = f" · {self._angles[value]:.3f}°" if self._angles is not None and value < len(self._angles) else ""
+        if isinstance(self.group,dict) and "indices" in self.group:
+            return f"Loaded projection {self.group['indices'][value]}{angle}"
         return f"Projection {value + 1} of {data.shape[0]}{angle}"
 
     def _trace_medians(self):
@@ -231,7 +247,7 @@ class SavedStageBrowser(QtWidgets.QWidget):
             return
         data = self.group["projections"]
         count, height, width = data.shape
-        band = data.chunks[1]
+        band = data.chunks[1] if hasattr(data, "chunks") else min(64, height)
         start = (height // 2) // band * band
         stop = min(height, start + band)
         step = max(1, width // 512)

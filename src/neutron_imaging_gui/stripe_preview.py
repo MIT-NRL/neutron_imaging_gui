@@ -505,6 +505,9 @@ class StripePreviewPanel(QtWidgets.QWidget):
             canvas.view_box.setXLink(self.images[0].view_box)
             canvas.view_box.setYLink(self.images[0].view_box)
         layout.addWidget(views, 1)
+        from .analysis_panel import AnalysisPanel
+        self.analysis = AnalysisPanel(self.images[:2])
+        layout.addWidget(self.analysis)
         self.profile = plot_widget(
             "Column-median residual · 9-column baseline",
             "Prepared column",
@@ -682,6 +685,7 @@ class StripePreviewPanel(QtWidgets.QWidget):
         if self._result is None:
             self.show_original.setEnabled(False)
             self.display_controls.clear()
+            self.analysis.set_pair()
             for curve in self.curves:
                 curve.setData([], [])
             return
@@ -699,6 +703,7 @@ class StripePreviewPanel(QtWidgets.QWidget):
                 "metrics": self._result["input_metrics"],
             }
         left, right = a[field], b[field]
+        self.analysis.set_pair((left,right), context=f"{field} · {a['label']} vs {b['label']}", space=field)
         diff = np.subtract(right, left)
         units = "mm⁻¹" if sliced else "transmission"
         for canvas in self.images:

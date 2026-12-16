@@ -4,7 +4,14 @@ Notable user-facing changes are recorded here. This project is still evolving,
 so early releases summarize major capabilities rather than every interface
 adjustment.
 
-## Unreleased
+## 0.4.0 · 16 December 2026
+
+- Match detector texture at chosen spots or across a grid, inspect matches, and optionally correct in-plane rotation before radiography normalization.
+- Inspect full-resolution changes behind outlier maps, compare regions and profiles across processing and review, and explore repeated exposures.
+- Try bounded tomography subsets in RAM and transfer recipes with ordered TIFF checksums. Disk cache remains the production default.
+- Reprocess completed radiography steps or discard edits before continuing.
+
+See [processing trials and measurements](docs/processing-trials.md).
 
 - Run radiography for all groups at once or advance one step at a time.
   Revisit intermediate results in the same session.

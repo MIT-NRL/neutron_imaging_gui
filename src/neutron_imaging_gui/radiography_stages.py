@@ -71,6 +71,8 @@ class RadiographyStageResult:
     outlier_map: np.ndarray | None = None
     alignment_views: tuple | None = None
     input_only: bool = False
+    registration: dict | None = None
+    native_pair: tuple | None = None
 
 
 def _identity(*value):
@@ -244,8 +246,13 @@ class _StageWork:
         def compute():
             self._check_memory(24 * white.array.nbytes, sample.array, white.array)
             self.update("alignment", "Aligning the white field to the sample")
-            image, (dy, dx) = _align_white(sample.array, white.array, self.config)
-            return image, f"White shift · Y {dy:+.3f} px · X {dx:+.3f} px", {"white_shift_yx_pixels": [dy, dx]}
+            image, diagnostics = _align_white(sample.array, white.array, self.config)
+            dy, dx = diagnostics["white_shift_yx_pixels"]
+            matches = diagnostics["matches"]
+            message = (f"White shift · Y {dy:+.3f} px · X {dx:+.3f} px · "
+                       f"roll {diagnostics['roll_degrees']:+.4f}° · "
+                       f"{sum(m['used'] for m in matches)}/{len(matches)} matches · green used, red excluded")
+            return image, message, diagnostics
 
         return self._image(("white", "alignment"), identity, compute)
 
@@ -299,7 +306,7 @@ class _StageWork:
             before_view, after_view, before_title, after_title, message,
             RadiographyStageState(self.images), identity, comparable,
             before.shape, after.shape, self.origin if before_origin is None else before_origin,
-            self.origin, before_stride, after_stride, outlier_map,
+            self.origin, before_stride, after_stride, outlier_map, native_pair=(before, after),
         )
 
     def _input(self, image, title, identity):
@@ -370,7 +377,7 @@ class _StageWork:
                 identity, comparable=bool(config.white_alignment),
                 message=white.message or "Click a shared dark spot on the white field to align each group.",
             )
-            return replace(result, alignment_views=(_preview(sample.array)[0], default, shifted))
+            return replace(result, registration=white.diagnostics if shifted is not None else None, alignment_views=(_preview(sample.array)[0], default, shifted))
         # Keep the pre-dose result available when a staged run is revisited.
         dose = config.dose_normalization and stage != "normalize"
         normalized = self._normalized(sample, white, dark) if self.cache is not None or stage in {"normalize", "dose"} or not dose else None

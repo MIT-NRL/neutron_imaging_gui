@@ -128,7 +128,7 @@ class ReductionConfig:
 def validate_white_alignment(options, *, draft=False):
     """Check native detector points and the search settings shared by preview and reduction."""
     keys = {"points_yx", "half", "smooth_sigma", "subpixel"}
-    if not isinstance(options, dict) or set(options) != keys:
+    if not isinstance(options, dict) or set(options) - {"method", "tilt"} != keys:
         raise ValueError("Invalid white-field alignment settings.")
     points = options["points_yx"]
     if not isinstance(points, list) or any(
@@ -136,7 +136,9 @@ def validate_white_alignment(options, *, draft=False):
         or any(type(v) is not int or v < 0 for v in point) for point in points
     ):
         raise ValueError("White-field spots must be nonnegative detector [y, x] coordinates.")
-    if not draft and not points:
+    if options.get("method", "minimum") not in ("minimum", "patch", "grid") or type(options.get("tilt", False)) is not bool:
+        raise ValueError("Invalid registration method or tilt setting.")
+    if not draft and not points and options.get("method") != "grid":
         raise ValueError("Preview Align and select a detector defect on the white field first.")
     if type(options["half"]) is not int or not 1 <= options["half"] <= 4096:
         raise ValueError("Alignment search half-width must be 1 to 4096 pixels.")
@@ -147,6 +149,8 @@ def validate_white_alignment(options, *, draft=False):
 
 def _alignment_points(config, shape):
     y0, x0 = (config.crop[0], config.crop[2]) if config.crop else (0, 0)
+    if config.white_alignment.get("method") == "grid":
+        return []
     points = [(y - y0, x - x0) for y, x in config.white_alignment["points_yx"]]
     if any(not (0 <= y < shape[0] and 0 <= x < shape[1]) for y, x in points):
         raise ValueError("A white-field defect is outside the detector crop. Update the spots on Align.")
@@ -154,15 +158,9 @@ def _alignment_points(config, shape):
 
 
 def _align_white(sample, white, config):
-    """Use the tomography defect estimator, measuring a fresh shift for each merged sample."""
-    from neutron_imaging_tools.workflow_runner import _aligned_white
+    from .registration import register
 
-    options = config.white_alignment
-    aligned, shift = _aligned_white(
-        sample, white, {**options, "shift_mode": "fourier"},
-        _alignment_points(config, white.shape), options["half"], options["smooth_sigma"],
-    )
-    return aligned, shift.tolist()
+    return register(white, sample, _alignment_points(config, white.shape), config.white_alignment)
 
 
 def validate_reference_params(merge_method, params):
@@ -863,7 +861,7 @@ def _sample_product(
         group_name, combined, white, dark, denominator, valid_denominator, config, update,
     )
     if config.white_alignment:
-        normalization_diagnostics["white_shift_yx_pixels"] = shift
+        normalization_diagnostics.update(shift)
     if _filter_enabled(config.normalized_filter):
         update("normalized_filter", f"Filtering transmission for {group_name}")
         transmission = _apply_filter(transmission, config.normalized_filter, ncore=ncore)

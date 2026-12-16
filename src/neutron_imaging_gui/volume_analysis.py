@@ -236,6 +236,9 @@ class _VolumeAnalysis:
         if preview is None:
             self.tabs.addTab(self.projection, "Z projection")
         layout.addWidget(self.tabs, 1)
+        from .analysis_panel import AnalysisPanel
+        self.region_panel = AnalysisPanel((self.axial,self.projection))
+        layout.addWidget(self.region_panel)
         self.axial.roi.addScaleHandle((0, 0), (1, 1))
         self.axial.roi.translateSnap = self.axial.roi.scaleSnap = True
         self.axial.roi.setToolTip("Drag or resize the rectangle to measure the selected region.")
@@ -416,6 +419,10 @@ class _VolumeAnalysis:
         self.levels.set_images((self.tabs.currentWidget().image,))
         mode = "slice" if self.tabs.currentWidget() is self.projection else self.slice_view.currentData()
         request_mode, value = self._slice_request or ("slice", None)
+        plane = self.tabs.currentWidget().image
+        self.region_panel.set_pair((plane,) if plane is not None else None,
+                                   context=f"Volume attenuation · {mode} · {self.z.value()}",
+                                   space=f"volume-{mode}-{self.tabs.currentIndex()}")
         labels, _, _ = self._plane_axes(mode, value if mode == request_mode else None)
         with QtCore.QSignalBlocker(self.profile_axis):
             for index, label in enumerate(labels):

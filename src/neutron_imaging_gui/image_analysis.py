@@ -82,3 +82,80 @@ def write_profile_figure(path, image, extent, coordinates, profile, *, title, un
         coordinate_labels=coordinate_labels or (f"X ({coordinate_units})", f"Y ({coordinate_units})"),
         profile=ProfileFigureData(coordinates, profile, axis, statistic, roi_extent, coordinate_units),
     )
+
+
+def region_metrics(signal, reference=None, *, ratios=True):
+    """Sample variance, finite pixels only. None denotes an undefined measurement."""
+    def stats(a):
+        values = np.asarray(a, float)
+        values = values[np.isfinite(values)]
+        return (int(values.size), float(values.mean()) if values.size else None,
+                float(values.std(ddof=1)) if values.size > 1 else None)
+    n, mean, sd = stats(signal)
+    out = dict(valid=n, mean=mean, sd=sd, snr=None, relative_noise_pct=None,
+               difference=None, contrast_pct=None, cnr=None)
+    if ratios and sd and mean is not None and abs(mean) > 1e-10:
+        out.update(snr=mean/sd, relative_noise_pct=100*sd/abs(mean))
+    if reference is not None and n:
+        count, base, noise = stats(reference)
+        if count:
+            diff = out["difference"] = mean-base
+            if ratios and abs(base) > 1e-10:
+                out["contrast_pct"] = 100*diff/base
+            if sd is not None and noise is not None:
+                pooled = np.hypot(sd, noise)/np.sqrt(2.)
+                if pooled:
+                    out["cnr"] = abs(diff)/pooled
+    return out
+
+
+def exposure_series(pairs, seconds, cancel, merger=np.mean):
+    """Overlapping subsets describe repeatability, not independent observations."""
+    from itertools import combinations
+    if not 2 <= len(pairs) <= 8 or seconds <= 0:
+        raise ValueError("Choose 2–8 repeat frames and a positive exposure time.")
+    results = []
+    for n in range(1, len(pairs)+1):
+        for subset in combinations(range(len(pairs)), n):
+            if cancel.is_set():
+                return []
+            a, b = (merger([pairs[i][j] for i in subset], axis=0) for j in range(2))
+            results.append(dict(seconds=n*seconds, frames=" ".join(str(i+1) for i in subset),
+                                **region_metrics(a, b)))
+    return results
+
+
+class PixelBlocks:
+    """Read a single overview cell from the two exact planes used by the filter."""
+    def __init__(self, pair, stride, origin=(0, 0), binning=(1, 1)):
+        self.pair, self.stride, self.origin, self.binning = pair, stride, origin, binning
+
+    def inspect(self, x, y):
+        s = self.stride
+        ys, xs = y*s, x*s
+        a, b = (im[ys:ys+s, xs:xs+s] for im in self.pair)
+        oy, ox = self.origin
+        by, bx = self.binning
+        y0, x0 = oy+ys*by, ox+xs*bx
+        lines = []
+        for i, j in np.argwhere(np.isfinite(a) & np.isfinite(b) & (a != b)):
+            p, q = float(a[i, j]), float(b[i, j])
+            lines.append(f"x {x0+j*bx} y {y0+i*by}    {p:.10g} → {q:.10g}    Δ {q-p:+.10g}")
+        summary = (f"x {x0}–{x0+bx*a.shape[1]-1}  y {y0}–{y0+by*a.shape[0]-1} · "
+                   f"{len(lines)} changed")
+        if lines:
+            summary += " · " + ("both" if any("Δ +" in v for v in lines) and any("Δ -" in v for v in lines)
+                                else "increased" if "Δ +" in lines[0] else "decreased")
+        return summary, lines
+
+
+def exposure_prediction(rows, seconds):
+    """Nonnegative fit of spatial variance to a/t + b. No reconstruction inference."""
+    from scipy.optimize import nnls
+    points = [(r["seconds"],r["sd"]) for r in rows if r.get("sd") is not None]
+    times = sorted({t for t,_ in points})
+    if len(times) < 2 or seconds <= 0:
+        return None
+    variance = [np.mean([s*s for t,s in points if t==time]) for time in times]
+    a,b = nnls(np.column_stack((1/np.asarray(times),np.ones(len(times)))),variance)[0]
+    return float(np.sqrt(a/seconds+b))

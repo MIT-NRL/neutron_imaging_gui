@@ -52,6 +52,53 @@ class LiveWorkspaceTests(unittest.TestCase):
         gc.collect()
         self.temp.cleanup()
 
+    def test_portable_trial_reopens_verified_data_as_ram(self):
+        from neutron_imaging_gui.portable_trial import export_trial, import_trial
+        self.dataset()
+        w = self.window
+        path = self.root/"transfer.json"
+        with mock.patch.object(QtWidgets.QFileDialog,"getSaveFileName",return_value=(str(path),"")):
+            export_trial(w)
+            self.wait_for_task()
+        self.assertTrue(path.is_file(), w.live_status.text())
+        with mock.patch.object(QtWidgets.QFileDialog,"getOpenFileName",return_value=(str(path),"")), \
+                mock.patch.object(QtWidgets.QFileDialog,"getExistingDirectory",return_value=str(self.root)), \
+                mock.patch.object(QtWidgets.QMessageBox,"question",return_value=QtWidgets.QMessageBox.Yes), \
+                mock.patch.object(w,"_confirm_discard",return_value=True):
+            import_trial(w)
+            self.wait_for_task()
+        self.assertTrue(w.processing_resources.ram, w.live_status.text())
+        self.assertEqual(len(w.session["sources"]["projections"]),12)
+        self.assertEqual(w.prepare_target_combo.currentText(),"Local")
+
+    def test_ram_trial_and_native_analysis(self):
+        self.dataset()
+        w = self.window
+        w.set_stage("Prepare", "Tomography")
+        r = w.prepare_review
+        r.tabs.setCurrentIndex(r.tab_index["normalization"])
+        w.processing_resources.storage.setCurrentText("RAM")
+        w.processing_resources.scope.setCurrentText("Representative views")
+        r.step_button.click()
+        self.wait_for_task()
+        self.assertIsNotNone(r.ram_result, w.live_status.text())
+        self.assertEqual(r.browser.group["projections"].shape, (5,24,32))
+        np.testing.assert_allclose(r.browser.group["projections"],.5)
+        self.assertEqual(r.browser.group["indices"],[0,2,5,8,11])
+        self.assertTrue(r.step_next.isEnabled())
+        panel = r.browser.analysis
+        panel.toggle.click()
+        QtCore.QThreadPool.globalInstance().waitForDone(3000)
+        self.app.processEvents()
+        self.assertTrue(panel.rows, panel.note.text())
+        self.assertEqual(panel.rows[0]["mean"],.5)
+        self.assertIsNone(w._live_task)
+        w.processing_resources.scope.setCurrentText("Detector rows")
+        self.assertFalse(r.step_next.isEnabled())
+        r.step_button.click()
+        self.wait_for_task()
+        self.assertEqual(r.browser.group["projections"].shape,(12,1,32))
+
     def test_white_alignment_recipe_and_controls_restore(self):
         config = {"method": "defect_minimum", "points_yx": [[12, 18]],
                   "projection_index": 0, "half": 8, "smooth_sigma": 2.,
@@ -741,6 +788,32 @@ class LiveWorkspaceTests(unittest.TestCase):
         w._use_radiography_settings({"settings": saved})
         self.assertTrue(w.radio_crop_check.isChecked())
 
+    def test_reprocess_or_restore_on_continue(self):
+        w = self.window
+        w.add_source_paths("white", [self.write("white.tif",100)])
+        w.add_source_paths("projections", [self.write("a_0.tif",30),self.write("a_1.tif",40)])
+        w.set_stage("Process","Radiography")
+        panel = self.select_radiography_step("merge")
+        w.reference_combo.setCurrentText("Mean")
+        panel.process_step.click()
+        self.wait_for_task()
+        self.assertEqual(panel.process_step.text(),"Reprocess")
+        for action in ("Cancel","Discard changes","Reprocess first"):
+            w.reference_combo.setCurrentText("Median")
+            self.assertTrue(panel.next_step.isEnabled())
+            def click():
+                box = self.app.activeModalWidget()
+                next(b for b in box.buttons() if b.text()==action).click()
+            QtCore.QTimer.singleShot(0,click)
+            panel.next_step.click()
+            self.wait_for_task()
+            if action == "Cancel":
+                self.assertEqual(panel.selected_stage(),"merge")
+            else:
+                self.assertEqual(panel.selected_stage(),"raw_filter")
+                self.assertEqual(w.reference_combo.currentText(),"Mean" if action=="Discard changes" else "Median")
+                panel = self.select_radiography_step("merge")
+
     def test_guided_radiography_all_groups_and_backtracking(self):
         w = self.window
         w.add_source_paths("white", [self.write("white.tif", 100)])
@@ -834,6 +907,8 @@ class LiveWorkspaceTests(unittest.TestCase):
         np.testing.assert_array_equal(panel.norm_canvases[0].image, default)
         np.testing.assert_allclose(panel.norm_canvases[1].image, .5, atol=1e-6)
         self.assertIn("Y +2.000", panel.status.text())
+        self.assertTrue(panel.matches.isVisible())
+        np.testing.assert_allclose(panel.matches.getData(), [[25.5],[19.5]])
         path = self.root / "align.json"
         with mock.patch.object(QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(path), "")):
             w.save_radiography_settings()

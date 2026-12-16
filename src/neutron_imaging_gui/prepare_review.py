@@ -156,7 +156,13 @@ class FrameComparison(QtWidgets.QWidget):
             canvas.view_box.setYLink(self.images[0].view_box)
         self.display_controls = ComparisonDisplay()
         layout.addWidget(self.display_controls)
-        layout.addWidget(images, 2)
+        from .analysis_panel import AnalysisPanel
+        self.analysis = AnalysisPanel(self.images[:2])
+        split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        split.addWidget(images)
+        split.addWidget(self.analysis)
+        split.setChildrenCollapsible(False)
+        layout.addWidget(split, 2)
         self.profiles = plot_widget()
         self.profiles.addLegend(offset=(-8, 5))
         self.factors = plot_widget("Applied dose multiplier", "Projection index", "Multiplier")
@@ -282,7 +288,9 @@ class FrameComparison(QtWidgets.QWidget):
 
     def clear(self, *_):
         self.display_controls.clear()
+        self.analysis.set_pair()
         for canvas in self.images:
+            canvas.pixel_blocks = None
             canvas.set_image(None)
         self.images[2].show()
         self.profiles.clear()
@@ -349,6 +357,18 @@ class FrameComparison(QtWidgets.QWidget):
             units=units,
             outlier_map=outlier_map,
         )
+        self.analysis.set_pair(result.get("native_pair"), stride=stride,
+                               origin=result.get("origin", (0,0)), binning=result.get("binning", (1,1)),
+                               context=caption, space="tomography-"+str(self.role.currentData()))
+        from .image_analysis import PixelBlocks
+        blocks = None
+        if outlier_map is not None and result.get("native_pair"):
+            blocks = PixelBlocks(result["native_pair"], stride[0], result.get("origin", (0, 0)),
+                                 result.get("binning", (1, 1)))
+            if stride[0] > 1:
+                self.images[2].title_label.setText(f"Replacement blocks · {stride[0]} × {stride[0]} · click to inspect")
+        for canvas in self.images:
+            canvas.pixel_blocks = blocks
         metrics = {k: v for k, v in result["metrics"].items()}
         self.metrics.setText(
             "    ·    ".join(
@@ -656,7 +676,13 @@ class DenoiseAlternatives:
         notes = list(dict.fromkeys(output.get("note") for output in outputs if output.get("note")))
         if notes:
             context += " · " + " · ".join(notes)
+        native = {}
+        if a.get("native_pair") and b.get("native_pair"):
+            planes = {"I":a["native_pair"][0],"A":a["native_pair"][1],"B":b["native_pair"][1]}
+            native = dict(native_pair=(planes[left],planes[right]), origin=a.get("origin",(0,0)),
+                          binning=a.get("binning",(1,1)))
         self.frames.show_result({
+            **native,
             "before": images[left], "after": images[right],
             "before_label": titles[left], "after_label": titles[right],
             "difference_label": f"{right} − " + ("input" if left == "I" else left),
@@ -758,6 +784,7 @@ class PrepareReview:
         result_layout.addWidget(self.show_images)
         result_layout.addWidget(self.checkpoint_view, 1)
         self.frames = FrameComparison(self.run_frame)
+        self.frames.analysis.window_owner = window
         self.denoise_comparison = DenoiseAlternatives(self.frames, self.apply_denoise)
         self.frames.test_controls.layout().addRow(self.denoise_comparison.controls)
         for box in self.denoise_comparison.boxes:
@@ -819,11 +846,12 @@ class PrepareReview:
         dock.addWidget(self._dock_anchor)
         dock.addLayout(actions)
         dock.addLayout(resources)
-        dock.addWidget(self.step_next, alignment=QtCore.Qt.AlignRight)
+        actions.addWidget(self.step_next, 1)
         self.partial_path = None
         self.step_path = None
         self.step_state_key = None
         self.stripes = StripePreviewPanel(inspector_controls=True)
+        self.stripes.analysis.window_owner = window
         self.stripe_page = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(self.stripe_page)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -838,6 +866,8 @@ class PrepareReview:
         from .stage_browser import SavedStageBrowser
 
         self.browser = SavedStageBrowser()
+        self.browser.analysis.window_owner = window
+        self.ram_result = None
         self.stack = QtWidgets.QStackedWidget()
         for widget in (self.frames, self.stripe_page, self.result_page, self.browser):
             self.stack.addWidget(widget)
@@ -1195,6 +1225,7 @@ class PrepareReview:
         self.window.mark_dirty()
 
     def reset(self):
+        self.ram_result = None
         self.source = self.source_key = self.layout_key = self.signature = None
         self.storage_report = self.storage_dir = self.recipe_selection = self.stripe_signature = (
             None
@@ -1496,7 +1527,7 @@ class PrepareReview:
             self.step_next.setText(f"Continue · {SECTIONS[destination][0]} ▸")
             self.step_next.setEnabled(not busy and ready)
             self.step_next.setProperty("primary", bool(ready and not skipped))
-            self.step_button.setText("Re-process && save" if self.step_complete else "Process all && save")
+            self.step_button.setText("Reprocess && save" if self.step_complete else "Process all && save")
             self.step_button.setProperty("primary", not self.step_complete)
             for control in (self.step_next, self.step_button):
                 control.style().unpolish(control)
@@ -1562,7 +1593,24 @@ class PrepareReview:
             self.denoise_comparison.render()
         if section == "result" and w.stage == "Prepare":
             self._sync_summary(selected, loading, busy, settings)
-        self._sync_saved_view(section, busy)
+        resources = w.processing_resources
+        if resources.ram and section in _STEP_BOUNDARIES:
+            key = self._ram_key(section)
+            ready = self.ram_result is not None and self.ram_result[0] == key
+            self.step_button.setText("Reprocess" if ready else "Process scope")
+            self.step_next.setEnabled(not busy and (ready or skipped))
+            self.dock_status.setText("RAM only · " + (self.ram_result[2] if ready else resources.scope.currentText()))
+            self.mode_buttons["saved"].setEnabled(ready)
+            self.mode_buttons["saved"].setText("Browse RAM")
+            if ready and self.mode_buttons["saved"].isChecked():
+                if self.browser.group is not self.ram_result[1]:
+                    self.browser.open_group(self.ram_result[1], section, "RAM · "+self.ram_result[2])
+                    self.saved_stage = None
+                self.stack.setCurrentWidget(self.browser)
+            elif not ready:
+                self.mode_buttons["check"].setChecked(True)
+        else:
+            self._sync_saved_view(section, busy)
         if (
             w.stage == "Prepare" and section == "stripe" and not busy
             and self.stack.currentWidget() is not self.browser
@@ -1895,6 +1943,11 @@ class PrepareReview:
         )
         self.step_note.setToolTip(str(path))
 
+    def _ram_key(self, section):
+        resources = self.window.processing_resources
+        request = resources.request()
+        return section, self.signature, request if request[0] == "Selected projection" else request[:1]+request[2:]
+
     def process_step(self):
         from .prepare_stage_actions import process_prepare_stage
 
@@ -1905,6 +1958,24 @@ class PrepareReview:
         through, title, _ = self._boundary(section)
         try:
             recipe = self._step_recipe(section)
+            resources = w.processing_resources
+            resources.validate()
+            if resources.ram:
+                from .processing_resources import ram_stage
+                key, request = self._ram_key(section), resources.request()
+                recipe["execution"].update(w._backend().local_resources(w._resources(), process_cap=True))
+                def show_ram(value):
+                    if key != self._ram_key(section):
+                        w.live_status.setText("Trial settings changed. Run the selected scope again.")
+                        return
+                    self.ram_result = key, *value
+                    self.mode_buttons["saved"].setChecked(True)
+                    w._apply_live_state()
+                    w.live_status.setText("RAM trial complete · "+value[1])
+                w._start_operation("Processing RAM trial…",
+                    lambda progress,cancel: ram_stage(recipe, section, request, progress, cancel),
+                    show_ram, show_activity=False)
+                return
         except (ValueError, OSError, KeyError, TypeError) as exc:
             w.live_status.setText(str(exc))
             return
