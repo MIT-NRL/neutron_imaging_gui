@@ -61,6 +61,21 @@ def test_stage_science_matches_full_reduction_and_only_requests_its_prefix(tmp_p
     assert all(outputs[key].comparable for key in ("merge", "raw_filter", "dose", "normalized_filter", "denoise"))
 
 
+def test_native_preview_keeps_an_outlier_between_sampled_pixels(tmp_path):
+    sample = np.full((12, 1100), 10, np.float32)
+    sample[3, 5] = 300
+    config = ReductionConfig(
+        white_files=(), dark_files=(), sample_files=(_write(tmp_path / "test_0001.tif", sample),),
+        merge_method="mean", raw_filter={"enabled": True, "size": 3, "dif": 50, "backend": "scipy"},
+    )
+    native = stages.process_radiography_stage(config, "raw_filter")
+    assert native.before[3, 5] == 300 and native.after[3, 5] == 10
+    assert native.outlier_map[3, 5] == 1
+    small = stages.process_radiography_stage(config, "raw_filter", state=native.state, downsample=True)
+    np.testing.assert_array_equal(small.before, small.after)
+    assert small.outlier_map[1, 2] == 1
+
+
 def test_stage_cache_reuses_upstream_merge_and_notices_rewritten_tiff(tmp_path, monkeypatch):
     sample = np.full((12, 13), 10, np.float32)
     sample[3, 4] = 300
@@ -108,6 +123,10 @@ def test_reference_and_detector_preview_keep_the_native_grid_and_respect_cancell
     result = stages.process_radiography_stage(config, "crop", comparison="white")
     assert result.before_shape == (8, 1100) and result.after_shape == (6, 1080)
     assert result.before_origin == (0, 0) and result.after_origin == (1, 4)
+    assert result.before_stride == result.after_stride == 1
+    np.testing.assert_array_equal(result.before, data)
+    np.testing.assert_array_equal(result.after, data[1:7, 4:1084])
+    result = stages.process_radiography_stage(config, "crop", comparison="white", downsample=True)
     assert result.before_stride == result.after_stride == 2
     np.testing.assert_array_equal(result.after, data[1:7:2, 4:1084:2])
     cancellation = Event()

@@ -40,9 +40,13 @@
      **Skip**. After the last step, Continue opens Review.
 
    Crop and the left side of Merge show the first exposure. Downstream
-   inputs use merged data. Large previews display a regular sample of the
-   detector pixels, so fine texture can differ from the full-resolution
-   Review display. Exports and calculations use native data.
+   inputs use merged data. Process previews retain every pixel by default.
+   Hover over a replaced pixel for the original value, corrected value and change.
+   For faster display, enable **View → Downsample radiography previews** and
+   run **Preview step** again. The GUI remembers this preference. New previews
+   sample up to 1,000 pixels per side. A sampled image can miss isolated
+   outliers, so click a marked block to inspect all replacements within it.
+   Review, exports and processing retain full resolution.
 
    Return to Process after either workflow and choose a tab and group to
    inspect the input and output. Matching results are reused during the session.

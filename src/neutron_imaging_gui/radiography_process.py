@@ -1195,6 +1195,10 @@ class RadiographyProcess:
             self.crop_row.show()
             self._draw_crop(sync=True)
         status = "Preview"
+        left_stride = (prior.after_grid if viewed else current.before_grid)[2]
+        right_stride = current.after_grid[2]
+        if max(left_stride, right_stride) > 1:
+            status += f" · Downsampled (left ×{left_stride}, right ×{right_stride})"
         if cropping and not viewed and current.before_grid == current.after_grid:
             self.status.setText("Adjust the rectangle, then apply it or continue to Merge.")
             return

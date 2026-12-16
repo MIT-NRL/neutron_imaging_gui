@@ -21,11 +21,11 @@ class DoseTrend:
     errors: dict[str, str]
     views: dict[str, RadiographyStageResult]
 
-    def cached_view(self, config, group):
+    def cached_view(self, config, group, *, downsample=False):
         if group not in self.views:
             return None
         paths = (*config.sample_files, *config.white_files, *config.dark_files)
-        if self.identity == _identity(asdict(config), _source_stamp(paths)):
+        if self.identity == _identity(asdict(config), downsample, _source_stamp(paths)):
             return self.views[group]
         return None
 
@@ -82,22 +82,22 @@ def _median(image, region, crop):
     return float(np.median(finite)) if finite.size else np.nan
 
 
-def preview_dose(config, sample, cache, previous=None, progress=None, cancel_event=None, *, advance=False):
+def preview_dose(config, sample, cache, previous=None, progress=None, cancel_event=None, *, advance=False, downsample=False):
     """Update every group after ROI edits. Scrubbing reuses the completed series."""
     groups = config.sample_groups()
     if sample not in groups:
         raise ValueError("Select a sample group for this step.")
     if config.dose_roi is None:
         result = process_radiography_stage(config, "dose", sample=sample, cache=cache,
-                                           progress=progress, cancel_event=cancel_event)
+                                           progress=progress, cancel_event=cancel_event, downsample=downsample)
         return result, None
 
     paths = (*config.sample_files, *config.white_files, *config.dark_files)
     stamps = _source_stamp(paths)
-    identity = _identity(asdict(config), stamps)
+    identity = _identity(asdict(config), downsample, stamps)
     if previous and previous.identity == identity and not advance and not previous.errors:
         result = process_radiography_stage(config, "dose", sample=sample, cache=cache,
-                                           progress=progress, cancel_event=cancel_event)
+                                           progress=progress, cancel_event=cancel_event, downsample=downsample)
         return result, previous
 
     size = len(groups)
@@ -106,7 +106,7 @@ def preview_dose(config, sample, cache, previous=None, progress=None, cancel_eve
     power = {}
     errors = {}
     views = {}
-    # Only the reduced display images are retained, never the native planes.
+    # Bound the display cache at either preview resolution.
     remaining = min(112, (config.max_memory_mb or 1024) / 32) * 1024**2
     for index, (name, files) in enumerate(groups.items()):
         _check_cancelled(cancel_event)
@@ -119,7 +119,7 @@ def preview_dose(config, sample, cache, previous=None, progress=None, cancel_eve
             power[key][index] = value
         try:
             result = process_radiography_stage(config, "dose", sample=name, cache=cache,
-                                               cancel_event=cancel_event)
+                                               cancel_event=cancel_event, downsample=downsample)
             before[index] = _median(cache[name, "sample", "normalize"].array, region, config.crop)
             if after is not None:
                 after[index] = _median(cache[name, "sample", "dose"].array, region, config.crop)
@@ -129,7 +129,7 @@ def preview_dose(config, sample, cache, previous=None, progress=None, cancel_eve
             # Keep the uncorrected image editable even if its ROI is unusable.
             errors[name] = str(exc)
             result = process_radiography_stage(replace(config, dose_normalization=False), "dose",
-                                               sample=name, cache=cache, cancel_event=cancel_event)
+                                               sample=name, cache=cache, cancel_event=cancel_event, downsample=downsample)
             result = replace(result, message=str(exc))
         size_bytes = result.before.nbytes + result.after.nbytes
         if size_bytes <= remaining:

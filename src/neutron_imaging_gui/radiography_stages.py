@@ -91,7 +91,9 @@ def _source_stamp(paths):
     return entries
 
 
-def _preview(image):
+def _preview(image, downsample):
+    if not downsample or max(image.shape) <= _PREVIEW_WIDTH:
+        return image, 1
     stride = max(1, (max(image.shape) + _PREVIEW_WIDTH - 1) // _PREVIEW_WIDTH)
     # A copy prevents a small preview from retaining a detector-size allocation.
     return image[::stride, ::stride].copy(), stride
@@ -131,7 +133,8 @@ def _stage_config(config, stage, files):
 
 
 class _StageWork:
-    def __init__(self, config, stage, sample, role, sources, state, progress, cancel_event, cache=None):
+    def __init__(self, config, stage, sample, role, sources, state, progress, cancel_event, cache=None, downsample=False):
+        self.downsample = downsample
         self.cache = cache
         self.config = config
         self.stage = stage
@@ -287,8 +290,8 @@ class _StageWork:
     def _result(self, before, after, before_title, after_title, identity, *, message="", comparable=True,
                 before_origin=None):
         self.check_sources()
-        before_view, before_stride = _preview(before)
-        after_view, after_stride = (before_view, before_stride) if before is after else _preview(after)
+        before_view, before_stride = _preview(before, self.downsample)
+        after_view, after_stride = (before_view, before_stride) if before is after else _preview(after, self.downsample)
         outlier_map = None
         if self.stage in {"raw_filter", "normalized_filter"} and before is not after:
             outlier_map = np.zeros(before_view.shape, np.uint8)
@@ -367,17 +370,17 @@ class _StageWork:
             identity = _identity(sample.identity, original.identity, dark.identity if dark else None)
             default = _preview(self._normalized(
                 sample, original, dark, baseline=bool(config.white_alignment),
-            ).array)[0]
+            ).array, self.downsample)[0]
             shifted = None
             if config.white_alignment and not input_only:
-                shifted = _preview(self._normalized(sample, white, dark).array)[0]
+                shifted = _preview(self._normalized(sample, white, dark).array, self.downsample)[0]
             result = self._result(
                 original.array, white.array if shifted is not None else sample.array,
                 "White field", "Aligned white field" if shifted is not None else "Sample counts",
                 identity, comparable=bool(config.white_alignment),
                 message=white.message or "Click a shared dark spot on the white field to align each group.",
             )
-            return replace(result, registration=white.diagnostics if shifted is not None else None, alignment_views=(_preview(sample.array)[0], default, shifted))
+            return replace(result, registration=white.diagnostics if shifted is not None else None, alignment_views=(_preview(sample.array, self.downsample)[0], default, shifted))
         # Keep the pre-dose result available when a staged run is revisited.
         dose = config.dose_normalization and stage != "normalize"
         normalized = self._normalized(sample, white, dark) if self.cache is not None or stage in {"normalize", "dose"} or not dose else None
@@ -471,9 +474,9 @@ class _StageWork:
 
 def process_radiography_stage(
     config: ReductionConfig, stage, *, sample=None, comparison="sample", state=None, progress=None, cancel_event=None, cache=None,
-    input_only=False,
+    input_only=False, downsample=False,
 ):
-    """Evaluate a selected step for one sample group and return bounded before/after views."""
+    """Evaluate a selected step for one sample group and return native or optionally subsampled views."""
     if stage not in RADIOGRAPHY_STAGES:
         raise ValueError(f"Unknown radiography step: {stage}.")
     if comparison not in _ROLE_NAMES:
@@ -491,7 +494,7 @@ def process_radiography_stage(
         sources = {role: sources[role]}
         if not sources[role]:
             raise ValueError(f"Select at least one {_ROLE_NAMES[role]} exposure.")
-    return _StageWork(runtime, stage, sample, role, sources, state, progress, cancel_event, cache).run(input_only=input_only)
+    return _StageWork(runtime, stage, sample, role, sources, state, progress, cancel_event, cache, downsample).run(input_only=input_only)
 
 def process_all_groups(config, stage, cache, progress=None, cancel_event=None):
     """Advance the recipe with one active group and reusable native planes.
@@ -536,7 +539,7 @@ def process_all_groups(config, stage, cache, progress=None, cancel_event=None):
             work.check_sources()
         else:
             process_radiography_stage(config, stage, sample=name, comparison=role, cache=cache,
-                                       progress=report, cancel_event=cancel_event)
+                                       progress=report, cancel_event=cancel_event, downsample=True)
         report(stage, 1, 1, "Ready")
     _check_cancelled(cancel_event)
     if stamps != _source_stamp(paths):

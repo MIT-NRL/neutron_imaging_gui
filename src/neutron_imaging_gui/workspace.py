@@ -337,6 +337,15 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         self.jobs_action.toggled.connect(self.jobs_toggle.setChecked)
         view.addAction("Reset layout", self.reset_layout)
         view.addAction("Fit all images", self.fit_images, "F")
+        view.addSeparator()
+        self.downsample_previews = view.addAction("Downsample radiography previews")
+        self.downsample_previews.setCheckable(True)
+        key = "workspace/downsample_radiography_previews"
+        self.downsample_previews.setChecked(self._workspace_settings.value(key, False, type=bool))
+        self.downsample_previews.setStatusTip(
+            "Limit new Process previews to 1,000 pixels per side. Run Preview step to refresh."
+        )
+        self.downsample_previews.toggled.connect(lambda enabled: self._workspace_settings.setValue(key, enabled))
         help_menu = self.menuBar().addMenu("Help")
         help_menu.addAction("About Neutron Imaging", self.show_about)
 

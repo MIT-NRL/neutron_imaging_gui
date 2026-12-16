@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from qtpy import QtWidgets
+from qtpy import QtCore, QtWidgets
 
 from neutron_imaging_gui.comparison_display import ComparisonDisplay
 from neutron_imaging_gui.workspace_widgets import COLORS, ImageCanvas
@@ -190,3 +190,27 @@ def test_radiography_typed_limits_are_independent_of_slider_resolution(qapp, rev
     assert [field.text() for field in fields.values()] == ["1", "99", "1"]
     np.testing.assert_array_equal(image, np.arange(100).reshape(10, 10))
     controls.close()
+
+
+@pytest.mark.parametrize("stride", [1, 2])
+def test_replacement_dialog_only_for_sampled_blocks(display, qapp, stride):
+    from types import SimpleNamespace
+
+    from neutron_imaging_gui.image_analysis import PixelBlocks
+
+    canvas = display[1][0]
+    before = np.ones((8, 8))
+    after = before.copy()
+    before[3, 3] = 300
+    canvas.resize(600, 450)
+    canvas.show()
+    canvas.set_image(before[::stride, ::stride], reset=True)
+    canvas.pixel_blocks = PixelBlocks((before, after), stride)
+    qapp.processEvents()
+    point = canvas.view_box.mapViewToScene(QtCore.QPointF(3.5 / stride, 3.5 / stride))
+    canvas._hover(point)
+    assert ("click" in canvas.readout_label.text()) == (stride > 1)
+    if stride == 1:
+        assert "300 → 1" in canvas.readout_label.text()
+    canvas._inspect_block(SimpleNamespace(button=lambda: QtCore.Qt.LeftButton, scenePos=lambda: point))
+    assert bool(canvas.findChildren(QtWidgets.QDialog)) == (stride > 1)

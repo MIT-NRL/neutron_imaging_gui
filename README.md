@@ -83,7 +83,12 @@ load or save processing settings, or choose **Process dataset** to run all group
 with temporary disk storage. By default, repeated exposures share a sample name and scan UID.
 **Same name across UIDs** combines scans of the same sample.
 Choose **Configure all steps** to set up the full recipe, or **Step by step**
-to test the selected group with **Preview step**. **Process all** stays on the
+to test the selected group with **Preview step**. By default, previews retain
+every pixel. Hover over a replacement to read its original and corrected values.
+For lighter previews, enable **View → Downsample radiography previews** and run
+**Preview step** again. This saved preference limits new previews to 1,000 pixels
+per side. Click a marked block to see all its replacements. Processing and Review
+retain full resolution. **Process all** stays on the
 current tab for inspection. Choose **Continue** or skip a disabled step.
 Return to earlier tabs to inspect each result. Crop directly on the detector image.
 Optional **Align** uses shared detector defects to shift the merged white field

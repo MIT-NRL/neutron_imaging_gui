@@ -3042,11 +3042,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return
         session = self.session
         cache = self._stage_cache()
+        downsample = self.downsample_previews.isChecked()
         previous = self.radiography_process.dose.trend
         step = stage.replace("_", " ")
         if browsing and stage == "dose" and previous and not input_only:
             try:
-                view = previous.cached_view(config, sample)
+                view = previous.cached_view(config, sample, downsample=downsample)
             except OSError:
                 view = None
             if view is not None:
@@ -3059,12 +3060,13 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 if advance and stage == "dose" and config.dose_roi is not None:
                     from .dose_trend import preview_dose
 
-                    return preview_dose(config, sample, cache, previous, progress, cancel, advance=advance)
+                    return preview_dose(config, sample, cache, previous, progress, cancel, advance=advance, downsample=downsample)
                 if advance:
                     process_all_groups(config, stage, cache, progress, cancel)
                 return process_radiography_stage(
                     config, stage, sample=sample, comparison=comparison, cache=cache,
                     progress=None if advance else progress, cancel_event=cancel, input_only=input_only,
+                    downsample=downsample,
                 ), None
 
         def show(output):
@@ -3269,6 +3271,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         selected = panel.selected_files()[0]
         stage, role = panel.selected_stage(), panel.comparison()
         stage_cache = self._stage_cache()
+        downsample = self.downsample_previews.isChecked()
 
         def reduce(progress, cancel):
             from .processing import save_latest_reduction
@@ -3283,7 +3286,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                     from .radiography_stages import process_radiography_stage
 
                     preview = process_radiography_stage(config, stage, sample=selected, comparison=role,
-                                                         cache=stage_cache, cancel_event=cancel)
+                                                         cache=stage_cache, cancel_event=cancel, downsample=downsample)
                 cache = None
                 if cache_root is not None:
                     progress(0.99, "Saving radiography result…")

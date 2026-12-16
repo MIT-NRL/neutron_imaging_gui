@@ -580,7 +580,7 @@ class ImageCanvas(QtWidgets.QFrame):
         self.measurementChanged.emit(text)
 
     def _inspect_block(self, event):
-        if self.pixel_blocks is None or event.button() != QtCore.Qt.LeftButton:
+        if self.pixel_blocks is None or self.pixel_blocks.stride == 1 or event.button() != QtCore.Qt.LeftButton:
             return
         if not self.view_box.sceneBoundingRect().contains(event.scenePos()):
             return
@@ -612,6 +612,10 @@ class ImageCanvas(QtWidgets.QFrame):
             if self.pixel_blocks is not None:
                 summary, lines = self.pixel_blocks.inspect(x, y)
                 if lines:
+                    if self.pixel_blocks.stride == 1:
+                        self.readout_label.setText(lines[0])
+                        self.readout_label.setToolTip("")
+                        return
                     self.readout_label.setText(summary + " · click for values")
                     self.readout_label.setToolTip("\n".join(lines))
                     return
