@@ -56,8 +56,12 @@ class StageDocks:
         }.items():
             page, note = self._page(widgets)
             if stage == "Process":
-                page.layout().addWidget(panel.process_step, alignment=QtCore.Qt.AlignRight)
-                page.layout().addWidget(panel.next_step, alignment=QtCore.Qt.AlignRight)
+                actions_row = QtWidgets.QHBoxLayout()
+                actions_row.setSpacing(6)
+                actions_row.addStretch()
+                actions_row.addWidget(panel.process_step)
+                actions_row.addWidget(panel.next_step)
+                page.layout().addLayout(actions_row)
             target = RADIOGRAPHY_NEXT.get(stage)
             if target:
                 step = button(f"Continue · {target} ▸",
