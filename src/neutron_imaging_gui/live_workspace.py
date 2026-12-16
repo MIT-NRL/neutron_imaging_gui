@@ -234,10 +234,14 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.radiography_viewer = RadiographyViewer(self.image_a, self.image_b)
         self.image_page.layout().insertWidget(1, self.radiography_viewer.controls)
         self.radiography_viewer.controls.hide()
-        from .analysis_panel import AnalysisPanel
-        self.review_analysis = AnalysisPanel([self.image_a,self.image_b], self)
-        self.image_page.layout().addWidget(self.review_analysis)
-        self.review_analysis.hide()
+        row.addWidget(self.radiography_viewer.controls.toolbar)
+        self.radiography_viewer.controls.toolbar.hide()
+        from .radiography_review import ReviewTabs
+        self.review_tabs = ReviewTabs(self)
+        self.review_analysis = self.review_tabs.analysis
+        self.image_inspector.layout().insertWidget(1, self.review_tabs)
+        self.review_tabs.hide()
+        self.measure_check.toggled.connect(self.measurement_label.setVisible)
         self.radiography_viewer.levels.settingsChanged.connect(self._radiography_view_changed)
         self.link_zoom_check.toggled.connect(self._radiography_view_changed)
         self.left_product_combo = combo(["Transmission"])
@@ -247,6 +251,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         old_image_label = row.takeAt(0).widget()
         old_image_label.hide()
         row.removeWidget(self.product_combo)
+        row.insertWidget(1, self.link_zoom_check)
         for side, canvas, group_box, product_box in (
             ("left", self.image_a, self.left_group_combo, self.left_product_combo),
             ("right", self.image_b, self.right_group_combo, self.product_combo),
@@ -273,13 +278,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             box.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
             box.setMinimumContentsLength(5)
             box.setMinimumWidth(0)
-        self.plots_check = QtWidgets.QCheckBox("Plots")
-        self.plots_check.setToolTip("Show the histogram and profile below the images")
-        self.plots_check.setChecked(bool(self.session["display"].get("show_plots", True)))
-        self.plots_check.toggled.connect(self._image_plots_changed)
-        self.image_content_splitter.splitterMoved.connect(self._image_panels_resized)
-        self._image_plot_height = 140
-        row.insertWidget(row.count() - 1, self.plots_check)
         for box in (self.left_product_combo, self.left_group_combo, self.right_group_combo):
             box.currentTextChanged.connect(self.refresh_images)
         for box in (self.left_product_combo, self.left_group_combo, self.right_group_combo,
@@ -361,12 +359,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.live_groups.append(self.refresh_jobs_button)
         frame_row = self.image_frame_row
         self.previous_frame_button = button(
-            "Previous", lambda: self.frame_slider.setValue(self.frame_slider.value() - 1)
+            "‹ Previous", lambda: self.frame_slider.setValue(self.frame_slider.value() - 1)
         )
         self.next_frame_button = button(
-            "Next", lambda: self.frame_slider.setValue(self.frame_slider.value() + 1)
+            "Next ›", lambda: self.frame_slider.setValue(self.frame_slider.value() + 1)
         )
-        frame_row.insertWidget(1, self.previous_frame_button)
+        frame_row.addWidget(self.previous_frame_button)
         frame_row.addWidget(self.next_frame_button)
         group, form = form_group("Loading && projection angles")
         self.scientific_loading_group = group
@@ -691,7 +689,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.radiography_export_button = button(
             "Export reduction products…", self.export_radiography
         )
-        self.image_inspector.layout().insertWidget(2, self.radiography_export_button)
+        self.review_tabs.add_batch_button(self.radiography_export_button)
         self.reconstruct_rows_button = button(
             "Reconstruct top / middle / bottom",
             self.preview_geometry,
@@ -859,7 +857,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             control.setToolTip(tip)
         for control in self._radio_dose_widgets[2:]:
             control.setToolTip("Choose an open-beam region on transmission.")
-        self._live_notes = {}
         self._demo_texts = {
             widget: widget.text()
             for widget in (
@@ -873,21 +870,17 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 self.resume_button,
             )
         }
-        replacements = {
-            "Processing controls are a preview. Real reduction remains in Classic processing.": "Process dataset calculates reference, transmission and attenuation products.",
-            "Demo preview illustrates the comparison workflow; it does not execute these algorithms.": "Prepare dataset runs the selected preprocessing and saves lossless checkpoints.",
-            "Interface simulation only. No Slurm job or reconstruction will be started.": "Run reconstruction explicitly launches the selected local process or Slurm job.",
-            "Demo volume is generated in memory. Real volume loading and quantitative export will be connected with the backend.": "Completed checkpoint volumes are read lazily for orthogonal slice browsing.",
-            "Each trial keeps top, middle and bottom views and its geometry settings. Demo results are illustrative.": "Each trial reconstructs and saves the selected three processed detector rows.",
+        # Keep explicit references. Traversing every nested Qt label can
+        # include transient children of the viewer and plot controls.
+        notes = {
+            self.image_workflow_note: "Process dataset calculates reference, transmission and attenuation products.",
+            self.preparation_help: "Prepare dataset runs the selected preprocessing and saves lossless checkpoints.",
+            self.run_help: "Run reconstruction explicitly launches the selected local process or Slurm job.",
+            self.results_help: "Completed checkpoint volumes are read lazily for orthogonal slice browsing.",
+            self.trial_help: "Each trial reconstructs and saves the selected three processed detector rows.",
+            self.volume_dimensions_note: "Volume sampling follows the prepared detector dimensions",
         }
-        for widget in self.findChildren(QtWidgets.QLabel):
-            if widget.text() in replacements:
-                self._live_notes[widget] = (widget.text(), replacements[widget.text()])
-            elif widget.text().startswith("Demo volume ·"):
-                self._live_notes[widget] = (
-                    widget.text(),
-                    "Volume sampling follows the prepared detector dimensions",
-                )
+        self._live_notes = {widget: (widget.text(), text) for widget, text in notes.items()}
         for widget in (
             self.binning_x,
             self.binning_y,
@@ -1502,8 +1495,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 self._radiography_step_session = self.session
                 self._radiography_step_state = None
                 self.radiography_process.clear_stage_results()
-            with QtCore.QSignalBlocker(self.plots_check):
-                self.plots_check.setChecked(bool(self.session["display"].get("show_plots", True)))
             self._load_filter_controls()
             self._apply_capabilities()
             self._apply_live_state()
@@ -1589,7 +1580,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             if not radiography:
                 ordered += [self.prepare_review.frames.test_controls, self.prepare_review.stripes.test_controls,
                             self.prepare_review.step_group, self.preparation_action_group]
-            # Radiography's Process / Export buttons live in the stage dock.
+            # The processing actions live in the stage dock.
             # Remove the whole block before inserting it, so repeated refreshes
             # preserve order and keep crop immediately before dose controls.
             for widget in ordered:
@@ -1702,6 +1693,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.page_context.setText(
             "Inspect each step or run the full recipe from Overview."
             if self.mode == "Radiography" and self.stage == "Process"
+            else "Choose an image below. Measure or export in the right column."
+            if self._uses_radiography_viewer()
             else "Scientific workspace · operations run only when requested"
         )
         has_samples = bool(self.session["sources"]["projections"])
@@ -2076,13 +2069,14 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         radio = self.mode == "Radiography" and not self.session["demo"]
         scientific_view = self._uses_radiography_viewer()
         self.radiography_viewer.controls.setVisible(scientific_view)
+        self.radiography_viewer.controls.toolbar.setVisible(scientific_view)
         self._radio_display_group.setTitle("Calibration" if scientific_view else "Display only")
         for control in self._radio_legacy_display_controls:
             control.setVisible(not scientific_view)
         heading = self.image_inspector.findChild(QtWidgets.QLabel, "inspectorHeading")
         if heading is not None:
             heading.setText({"Process": "Processing",
-                             "Review": "Display and review", "Export": "Export arrays"}.get(
+                             "Review": "Image tools"}.get(
                 self.stage, "Radiography") if radio else "Normalization / display")
         for widget in (self.left_product_combo, self.left_group_combo, self.left_view_label):
             widget.setVisible(radio and self.compare_check.isChecked())
@@ -2090,8 +2084,16 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.left_selector_panel.setVisible(radio and self.compare_check.isChecked())
         self.right_group_combo.setVisible(radio and self.right_group_combo.count() > 1)
         self.right_view_label.setVisible(radio and self.compare_check.isChecked())
-        self.plots_check.setVisible(radio)
-        self.image_charts.setVisible(not radio or self.plots_check.isChecked())
+        self.review_tabs.setVisible(scientific_view)
+        self.link_zoom_check.setVisible(not radio or self.compare_check.isChecked())
+        self._radio_display_group.layout().setVerticalSpacing(0 if scientific_view else 6)
+        self.image_charts.setVisible(not radio)
+        self.roi_check.setVisible(not radio)
+        self.measure_check.setText("Ruler" if radio else "Measure")
+        self.measurement_label.setVisible(not radio or self.measure_check.isChecked())
+        if scientific_view:
+            self.image_b.set_roi_visible(False)
+            self.review_tabs.sync()
         saved_crop = getattr(getattr(self._live_result, "config", None), "crop", None)
         pending_crop = self.session["pipeline"].get("radiography_crop")
         crop_changed = self._live_result is not None and tuple(saved_crop or ()) != tuple(pending_crop or ())
@@ -2105,12 +2107,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.radio_result_note.setVisible(radio and (crop_changed or settings_changed))
         if crop_changed:
             self.radio_result_note.setText(
-                "Review and Export use the previous detector crop. "
+                "Review uses the previous detector crop. "
                 "Process dataset applies the new crop to all groups."
             )
         elif settings_changed:
             self.radio_result_note.setText(
-                "Review and Export use the last full reduction. Process dataset applies the new settings."
+                "Review uses the last full reduction. Process dataset applies the new settings."
             )
         for widget in (self.radio_output_combo, self.radio_grouping, self.radio_group_summary,
                        self.radio_save_checkpoint):
@@ -2135,6 +2137,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         corrected = self._radio_normalizes()
         self.radiography_denoise_group.setEnabled(corrected)
         self.normalized_filter_group.setEnabled(corrected)
+        self.radiography_dose_group.setVisible(normalize)
         self._radio_reference_group.setVisible(normalize)
         self.reference_combo.setVisible(normalize)
         self._radio_reference_group.setTitle("Sample and reference merging")
@@ -2152,15 +2155,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             widget.setVisible(normalize)
         self.expert_group.setVisible(normalize and self.expert_toggle.isChecked())
         self._radio_display_group.setVisible(self.stage == "Review")
-        self.image_workflow_note.setText({
-            "Review": "Display settings affect appearance only. Enable Compare to choose an image for each side.",
-            "Export": "Export scientific products with their processing metadata, or export the array selected on the right.",
-        }.get(self.stage, ""))
-        self.image_workflow_note.setVisible(self.stage in ("Review", "Export"))
-        # Radiography actions (Process dataset, exports) live in the stage dock.
-        for widget in self.image_inspector.findChildren(QtWidgets.QLabel):
-            if "Processing controls are a preview" in widget.text():
-                widget.hide()
+        self.image_workflow_note.hide()
         crop = self.session["pipeline"].get("radiography_crop")
         enabled = bool(crop or self.session["display"].get("radiography_crop_editing"))
         ready = self._live_task is None and bool(self.session["sources"]["projections"])
@@ -2173,34 +2168,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                                         "Full detector · adjust the rectangle" if enabled else
                                         "Full detector · crop disabled")
         self.radiography_process.sync_settings()
-
-    def _image_plots_changed(self, enabled):
-        sizes = self.image_content_splitter.sizes()
-        if not enabled and sizes[1] > 0:
-            self._image_plot_height = sizes[1]
-        self.session["display"]["show_plots"] = bool(enabled)
-        if self._live_ready:
-            self._apply_radiography_stage()
-            if enabled:
-                self._update_histogram_profile(self.image_b.image)
-                total = max(sum(sizes), self.image_content_splitter.height())
-                plot_height = min(self._image_plot_height, total // 2)
-                self.image_content_splitter.setSizes([total - plot_height, plot_height])
-            self.mark_dirty()
-
-    def _image_panels_resized(self, _position, _index):
-        if not self._live_ready or self.mode != "Radiography" or self.session["demo"]:
-            return
-        sizes = self.image_content_splitter.sizes()
-        visible = sizes[1] > 0
-        if visible:
-            if not self.plots_check.isChecked():
-                self._update_histogram_profile(self.image_b.image)
-            self._image_plot_height = sizes[1]
-        with QtCore.QSignalBlocker(self.plots_check):
-            self.plots_check.setChecked(visible)
-        self.session["display"]["show_plots"] = visible
-        self.mark_dirty()
 
     def _preparation_is_current(self, recipe=None):
         if self._dataset is None:
@@ -3429,7 +3396,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     def _uses_radiography_viewer(self):
         return (self._live_ready and not self.session["demo"] and self.mode == "Radiography"
-                and self.stage in ("Review", "Export") and self._live_result is not None
+                and self.stage == "Review" and self._live_result is not None
                 and self._dose_roi_preview is None)
 
     def _radiography_view_changed(self, *_args):
@@ -3461,8 +3428,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     def refresh_images(self, *_args):
         scientific_view = self._uses_radiography_viewer()
-        if self._live_ready:
-            self.review_analysis.setVisible(scientific_view and self.stage == "Review")
         if self._live_ready and not scientific_view:
             self.review_analysis.set_pair()
             self.radiography_viewer.deactivate()
@@ -3519,9 +3484,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 )
             else:
                 self.image_a.set_image(before, title=before_title)
-            if scientific_view and self.stage == "Review":
+            if scientific_view:
                 if products:
-                    crop = (self.session.get("radiography_result_settings") or {}).get("pipeline", {}).get("radiography_crop")
+                    crop = getattr(getattr(self._live_result, "config", None), "crop", None)
                     origin = (crop[0],crop[2]) if isinstance(crop,(tuple,list)) else (0,0)
                     batch = [(p.name, selected_image) for p, selected_image in
                              ((p, getattr(p, {"Transmission":"transmission", "Merged counts":"combined",
@@ -3557,7 +3522,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if not scientific_view:
             self._link_image_views(self.link_zoom_check.isChecked())
         self.frame_label.setText(f"{index + 1} / {count}")
-        if not scientific_view or self.plots_check.isChecked():
+        if not scientific_view:
             self._update_histogram_profile(image)
         if not scientific_view:
             self._apply_display_to_canvases()
@@ -3944,11 +3909,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 )
             self._apply_live_state()
 
-    def _analyze_radiography(self):
+    def _export_review(self, *, figure, batch=False):
         if not self._uses_radiography_viewer():
             return
         from .exporting import build_export_manifest
-        from .radiography_analysis import RadiographyAnalysisDialog, RadiographyAnalysisSource
+        from .radiography_analysis import ReviewExport, RadiographyAnalysisSource
 
         result = self._live_result
         config = result.config
@@ -3956,43 +3921,17 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return
         pixel_size = self.pixel_spin.value() if self.session["display"].get("calibrated") else None
         spacing = (pixel_size, pixel_size) if pixel_size else None
-        current_roi = self.image_b.roi_bounds() if self.roi_check.isChecked() else None
-
-        def manifest():
-            return build_export_manifest(result)
-
-        sources = [RadiographyAnalysisSource.from_reduction(
-            "B", self.right_group_combo.currentText(), self.product_combo.currentText(), self.image_b.image,
-            manifest, crop=config.crop, spacing_mm=spacing, initial_roi=current_roi,
-        )]
-        if self.compare_check.isChecked() and self.image_a.image is not None:
-            sources.append(RadiographyAnalysisSource.from_reduction(
-                "A", self.left_group_combo.currentText(), self.left_product_combo.currentText(), self.image_a.image,
-                manifest, crop=config.crop, spacing_mm=spacing, initial_roi=current_roi,
-            ))
-        # Keep the displayed panes first, then offer every stored plane by
-        # reference. Do not materialize denoising differences for every group.
-        seen = {source.product_name for source in sources}
-
-        def add_source(group, kind, array):
-            if array is None:
-                return
-            source = RadiographyAnalysisSource.from_reduction(
-                "Result", group, kind, array, manifest, crop=config.crop,
-                spacing_mm=spacing, initial_roi=current_roi,
-            )
-            if source.product_name not in seen:
-                sources.append(source)
-                seen.add(source.product_name)
-
-        for name, product in result.products.items():
-            add_source(name, "Merged counts", product.combined)
-            add_source(name, "Transmission", product.transmission)
-            add_source(name, "Denoised transmission", product.denoised_transmission)
-            add_source(name, "Attenuation", product.attenuation)
-        add_source("", "White field", result.white)
-        if result.dark_correction_applied:
-            add_source("", "Dark field", result.dark)
+        left = self.compare_check.isChecked() and self.review_tabs.pane.currentIndex() == 1
+        analysis = self.review_analysis
+        roi = tuple(analysis.regions[0]) if analysis.toggle.isChecked() else None
+        source = RadiographyAnalysisSource.from_reduction(
+            "A" if left else "B",
+            (self.left_group_combo if left else self.right_group_combo).currentText(),
+            (self.left_product_combo if left else self.product_combo).currentText(),
+            (self.image_a if left else self.image_b).image,
+            lambda: build_export_manifest(result), crop=config.crop, spacing_mm=spacing,
+            initial_roi=roi,
+        )
         output = self._radiography_export_directory()
         protected = [root / folder for root in {output, self._radiography_directory()}
                      for folder in ("reductions", "checkpoints")]
@@ -4002,18 +3941,22 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             protected.append(cache)
         protected.extend(item["checkpoint"] for item in self.session.get("radiography_variants", ())
                          if "checkpoint" in item)
-        dialog = RadiographyAnalysisDialog(
-            sources, output_dir=output, products=result.products,
+        exporter = ReviewExport(
+            source, axis="Y" if analysis.axis.currentIndex() == 1 else "X",
+            statistic=analysis.stat.currentText(), output_dir=output, products=result.products,
             figure_settings=self.session["display"].setdefault("radiography_figure", {}),
             source_groups=(
                 *self.session["sources"].values(), config.sample_files, config.white_files, config.dark_files,
-            ), protected_paths=protected, display=self.radiography_viewer.levels.snapshot(), parent=self,
+            ), protected_paths=protected,
+            display=self.radiography_viewer.display_for_side(0 if left else 1), parent=self,
         )
         try:
-            dialog.figureSaved.connect(self.mark_dirty)
-            dialog.exec()
+            exporter.figureSaved.connect(self.mark_dirty)
+            exporter._export(figure=figure, batch=batch)
+            if exporter.status:
+                self.review_tabs.status.setText(exporter.status)
         finally:
-            dialog.deleteLater()
+            exporter.deleteLater()
 
     def export_radiography(self):
         if self._live_result is None:

@@ -169,7 +169,7 @@ class DemoData:
         return image.astype(np.float32)
 
 
-RADIOGRAPHY_STAGES = ("Dataset", "Process", "Review", "Export")
+RADIOGRAPHY_STAGES = ("Dataset", "Process", "Review")
 RADIOGRAPHY_PROCESS_STEPS = (
     "crop", "merge", "raw_filter", "alignment", "normalize", "dose", "normalized_filter",
     "denoise", "attenuation", "summary",
@@ -178,6 +178,8 @@ RADIOGRAPHY_PROCESS_STEPS = (
 
 def canonical_radiography_stage(stage):
     """Map the former separate setup stages to the single processing step."""
+    if stage == "Export":
+        return "Review"
     return "Process" if stage in ("References", "Normalize") else stage
 
 

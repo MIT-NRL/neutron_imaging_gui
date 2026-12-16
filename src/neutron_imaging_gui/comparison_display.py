@@ -62,6 +62,84 @@ class DisplaySlider(QtWidgets.QSlider):
             QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(0, -28)), text, self)
 
 
+class LevelEditors(QtWidgets.QWidget):
+    """Keep typed limits independent of the resolution of the slider handles."""
+
+    edited = QtCore.Signal(float, float, float)
+
+    def __init__(self, sliders):
+        super().__init__()
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(5)
+        self.fields = {}
+        self.labels = {}
+        for key, title in (("low", "Min"), ("high", "Max"), ("gamma", "Gamma")):
+            if self.fields:
+                layout.addSpacing(8)
+            caption = QtWidgets.QLabel(title)
+            field = QtWidgets.QLineEdit()
+            field.setFixedWidth(72)
+            field.setAlignment(QtCore.Qt.AlignRight)
+            field.setAccessibleName(f"Display {title}")
+            field.editingFinished.connect(lambda k=key: self._commit(k))
+            caption.setBuddy(field)
+            self.fields[key] = field
+            self.labels[key] = caption
+            slider = sliders[key]
+            slider.setMinimumWidth(34)
+            slider.setMaximumWidth(16777215)
+            layout.addWidget(caption)
+            layout.addWidget(slider, 1)
+            layout.addWidget(field)
+
+    def sync(self, raw, limits, gamma):
+        self.raw = raw
+        self.values = dict(low=limits[0], high=limits[1], gamma=gamma)
+        for key, value in self.values.items():
+            field = self.fields[key]
+            if key != "gamma":
+                caption = "Min" if key == "low" else "Max"
+                self.labels[key].setText(caption if raw else caption + " %")
+            field.setToolTip("Gamma from 0.1 to 5" if key == "gamma" else
+                             "Fixed image value" if raw else "Percentile from 0 to 100")
+            field.setText(f"{value:.8g}")
+
+    def move_limit(self, key, fraction, bounds):
+        # Use only the handle being dragged. The other value can be more
+        # precise than the slider grid, especially for nearly flat images.
+        start, end = bounds
+        value = start + fraction * (end - start)
+        low = value if key == "low" else self.values["low"]
+        high = value if key == "high" else self.values["high"]
+        if low >= high:
+            return False
+        self.edited.emit(low, high, self.values["gamma"])
+        return True
+
+    def _commit(self, key):
+        field = self.fields[key]
+        values = self.values.copy()
+        if field.text() == f"{values[key]:.8g}":
+            return
+        try:
+            values[key] = float(field.text())
+        except ValueError:
+            values[key] = np.nan
+        low, high, gamma = values["low"], values["high"], values["gamma"]
+        if (np.isfinite(high - low) and low < high and 0.1 <= gamma <= 5
+                and (self.raw or 0 <= low < high <= 100)):
+            self.edited.emit(low, high, gamma)
+        else:
+            message = ("Gamma must be between 0.1 and 5." if key == "gamma" else
+                       "Minimum must be below maximum." if self.raw else
+                       "Use 0–100 with minimum below maximum.")
+            if field.isVisible():
+                point = field.mapToGlobal(field.rect().bottomLeft())
+                QtWidgets.QToolTip.showText(point, message, field)
+        field.setText(f"{self.values[key]:.8g}")
+
+
 class ComparisonDisplay(QtWidgets.QWidget):
     """Compact linked display controls for before/after/difference canvases.
 
@@ -79,7 +157,7 @@ class ComparisonDisplay(QtWidgets.QWidget):
     _DEFAULT_SPAN_PERCENTILE = 90.0
     _GAMMA_RANGE = (0.1, 5.0)
 
-    def __init__(self, *, image_controls=True):
+    def __init__(self, *, image_controls=True, editable=False):
         super().__init__()
         self.image_controls = image_controls
         self.canvases = ()
@@ -120,12 +198,15 @@ class ComparisonDisplay(QtWidgets.QWidget):
             return combo
 
         def slider(box, caption, key):
-            label = QtWidgets.QLabel(caption)
-            label.setProperty("muted", True)
-            box.addWidget(label)
+            inline = not editable or key == "span"
+            if inline:
+                label = QtWidgets.QLabel(caption)
+                label.setProperty("muted", True)
+                box.addWidget(label)
             control = DisplaySlider(f"Display {key}", self._SLIDER_STEPS)
             control.valueChanged.connect(lambda _v, k=key: self._slider_moved(k))
-            box.addWidget(control)
+            if inline:
+                box.addWidget(control)
             return control
 
         image_row, images = line("Images")
@@ -133,7 +214,11 @@ class ComparisonDisplay(QtWidgets.QWidget):
         self.cmap = colormap(images, "Images", ["gray", "viridis", "magma", "cividis"])
         self.sliders = {key: slider(images, caption, key)
                         for key, caption in (("low", "Lo"), ("high", "Hi"), ("gamma", "γ"))}
-        self.raw_toggle = QtWidgets.QCheckBox("Raw")
+        self.editors = LevelEditors(self.sliders) if editable else None
+        if self.editors:
+            self.editors.edited.connect(self._set_values)
+            layout.addWidget(self.editors)
+        self.raw_toggle = QtWidgets.QCheckBox("Fixed values" if editable else "Raw")
         self.raw_toggle.setToolTip(
             "Slide in image intensity units instead of percentiles. Percentiles adapt to each "
             "image; raw values are linked across like-unit images."
@@ -186,7 +271,10 @@ class ComparisonDisplay(QtWidgets.QWidget):
     def _raw_bounds(self):
         if not self.ranges:
             return 0.0, 1.0
-        return (min(r[1][0] for r in self.ranges), max(r[1][1] for r in self.ranges))
+        low, high = min(r[1][0] for r in self.ranges), max(r[1][1] for r in self.ranges)
+        if self.editors and self.raw_levels and self.raw_toggle.isChecked():
+            low, high = min(low, self.raw_levels[0]), max(high, self.raw_levels[1])
+        return low, high
 
     def _gamma_to_fraction(self, gamma):
         low, high = np.log(self._GAMMA_RANGE)
@@ -234,6 +322,19 @@ class ComparisonDisplay(QtWidgets.QWidget):
             + ("" if raw else f" ({self.span_percentile:.1f} percentile of |change|)")
         )
 
+        if self.editors:
+            values = self.raw_levels if raw and self.raw_levels else self.percentiles
+            self.editors.sync(raw, values, self.gamma)
+
+    def _set_values(self, low, high, gamma):
+        if self.raw_toggle.isChecked():
+            self.raw_levels = (low, high)
+        else:
+            self.percentiles = [low, high]
+        self.gamma = gamma
+        self._sync_sliders()
+        self._apply()
+
     def _slider_moved(self, key):
         raw = self.raw_toggle.isChecked()
         if key == "gamma":
@@ -244,6 +345,11 @@ class ComparisonDisplay(QtWidgets.QWidget):
                 self.raw_span = fraction * (self.diff_full or 1.0)
             else:
                 self.span_percentile = 100 * fraction
+        elif self.editors:
+            bounds = self._raw_bounds() if raw else (0, 100)
+            if not self.editors.move_limit(key, self._fraction(key), bounds):
+                self._sync_sliders()
+            return
         else:
             low, high = self.sliders["low"].value(), self.sliders["high"].value()
             if low >= high:  # Keep the handles ordered by pushing the other one.

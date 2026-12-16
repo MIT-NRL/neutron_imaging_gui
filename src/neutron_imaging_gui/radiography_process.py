@@ -349,7 +349,7 @@ class RadiographyProcess:
         self.next_step.clicked.connect(self._continue_settings)
         self.next_step.setToolTip("Open the next step in the current processing mode.")
         step_layout.addLayout(actions)
-        self.display = ComparisonDisplay()
+        self.display = ComparisonDisplay(editable=True)
         step_layout.addWidget(self.display)
         views = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         self.canvases = [ImageCanvas(title) for title in ("Input", "Output", "Output − input")]

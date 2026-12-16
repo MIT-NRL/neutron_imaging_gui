@@ -8,7 +8,7 @@ from qtpy import QtGui, QtWidgets
 import tifffile
 
 from neutron_imaging_gui.export_dialogs import CurrentImageExportDialog
-from neutron_imaging_gui.radiography_analysis import RadiographyAnalysisDialog, RadiographyAnalysisSource
+from neutron_imaging_gui.radiography_analysis import ReviewExport, RadiographyAnalysisSource
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -32,38 +32,29 @@ def analysis(tmp_path):
         "B", "sample", "Transmission", image, manifest, crop=[6, 13, 10, 19],
         spacing_mm=(0.25, 0.5), initial_roi=(2, 1, 3, 2),
     )
-    counts = RadiographyAnalysisSource.from_reduction(
-        "A", "sample", "Merged counts", 50 * image, manifest, crop=[6, 13, 10, 19],
-    )
-    dialog = RadiographyAnalysisDialog(
-        (source, counts), output_dir=tmp_path, source_groups=((path,),),
+    dialog = ReviewExport(
+        source, output_dir=tmp_path, source_groups=((path,),),
+        display={"levels": (0, 63), "gamma": 1, "colormap": "gray"},
         protected_paths=(tmp_path / "reductions",),
     )
     try:
         yield dialog, image, path
     finally:
-        dialog.close()
         dialog.deleteLater()
         app.processEvents()
 
 
 def test_profiles_follow_detector_origin_and_ignore_invalid_values(analysis):
     dialog, image, _ = analysis
-    assert dialog.canvas.roi_bounds() == (2, 1, 3, 2)
-    x, profile = dialog.curve.getData()
+    assert dialog.bounds == (2, 1, 3, 2)
+    x, _, profile, _ = dialog._profile()
     np.testing.assert_allclose(x, [3, 3.25, 3.5])
     np.testing.assert_allclose(profile, np.nanmean(image[1:3, 2:5], axis=0))
-    dialog.axis.setCurrentText("Y")
-    dialog.statistic.setCurrentText("Sum")
-    y, profile = dialog.curve.getData()
+    dialog.axis = "Y"
+    dialog.statistic = "sum"
+    y, _, profile, _ = dialog._profile()
     np.testing.assert_allclose(y, [3.5, 4])
     np.testing.assert_allclose(profile, np.nansum(image[1:3, 2:5], axis=1))
-    dialog.levels.set_limits(0, 40)
-    dialog.source_choice.setCurrentIndex(1)
-    assert dialog.source.coordinate_units == "px"
-    assert not dialog.levels.raw
-    dialog.source_choice.setCurrentIndex(0)
-    assert dialog.levels.raw and dialog.levels.limits == (0, 40)
 
 
 def test_exports_preserve_values_coordinates_and_provenance(analysis, tmp_path):
@@ -172,8 +163,7 @@ def test_batch_figures_restore_style_and_recompute_profiles(analysis, tmp_path, 
     dialog, image, _ = analysis
     dialog._products = {name: ImageProducts(name, (), a, a, None)
                         for name, a in (("sample", image), ("next", image + 3))}
-    dialog._show_source()
-    assert dialog.batch_button.isEnabled()
+    assert dialog._batch_groups() == ["sample", "next"]
 
     def style(export):
         assert export.area.currentData() == "full"
@@ -194,7 +184,7 @@ def test_batch_figures_restore_style_and_recompute_profiles(analysis, tmp_path, 
     dialog._export(figure=True)
     assert (tmp_path / "one.svg").exists()
     saved = json.loads(json.dumps(dialog._figure_settings))
-    reopened = RadiographyAnalysisDialog(dialog._sources, output_dir=tmp_path, source_groups=(),
+    reopened = ReviewExport(dialog.source, display=dialog.display, output_dir=tmp_path, source_groups=(),
                                          products=dialog._products, figure_settings=saved)
 
     def confirm(export):
@@ -214,7 +204,7 @@ def test_batch_figures_restore_style_and_recompute_profiles(analysis, tmp_path, 
 
     monkeypatch.setattr(module, "write_styled_figure", write)
     reopened._export(figure=True, batch=True)
-    assert len(outputs) == 2, reopened.status.text()
+    assert len(outputs) == 2, reopened.status
     for (path, array, style), name, offset in zip(outputs, ("sample", "next"), (0, 3)):
         assert path.read_bytes().startswith(b"<?xml")
         assert style["title"] == f"{name} · Transmission"
@@ -222,7 +212,6 @@ def test_batch_figures_restore_style_and_recompute_profiles(analysis, tmp_path, 
         assert style["dpi"] == 110 and style["levels"] == (0, 60)
         np.testing.assert_array_equal(array, image[1:3, 2:5] + offset)
         np.testing.assert_allclose(style["profile"].values, np.nanmean(array, axis=0))
-    reopened.close()
     reopened.deleteLater()
 
 
@@ -233,7 +222,7 @@ def test_batch_figures_preflight_names_before_any_write(analysis, tmp_path, monk
     dialog._products = {key: ImageProducts(key, (), image, image, None) for key in ("a b", "a_b")}
     monkeypatch.setattr(CurrentImageExportDialog, "exec_", lambda self: QtWidgets.QDialog.Accepted)
     dialog._export(figure=True, batch=True)
-    assert "duplicate" in dialog.status.text()
+    assert "duplicate" in dialog.status
     assert not list(tmp_path.glob("*.png"))
 
 

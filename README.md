@@ -77,7 +77,7 @@ and check the open beam across sample groups. Raw outlier defaults are a 5 px
 kernel and 8σ threshold. Transmission defaults are 3 px and 5σ.
 See [radiography denoising](docs/radiography-denoising.md).
 
-Radiography uses **Dataset → Process → Review → Export**. In Dataset, choose
+Radiography uses **Dataset → Process → Review**. In Dataset, choose
 whether to include subfolders. In **Process → Overview**, check the sample groups,
 load or save processing settings, or choose **Process dataset** to run all groups
 with temporary disk storage. By default, repeated exposures share a sample name and scan UID.
@@ -94,8 +94,10 @@ adjust its position for individual samples.
 signed difference when the sample exposures and detector grids match.
 In Review, each image has its own sample and product selector
 and comparable images share the percentile or raw intensity controls.
-**Analyze & export figures…** measures an ROI profile and exports figures (PNG, PDF,
-SVG), raw TIFF or profile CSV. The batch export remains available.
+In the right column, **Measure** shows a horizontal profile, vertical profile
+or histogram of the cyan region and compares its values with the amber reference.
+**Export** uses the same image and regions for figures (PNG, PDF, SVG), scientific
+TIFFs and profile CSVs. It also offers batch output and measurement CSV or PNG.
 See [radiography workflow](docs/radiography-workflow.md).
 All 45 uploaded iPod radiography TIFFs passed cropped native-resolution reduction,
 dose correction, TV denoising and a lossless checkpoint round trip in 72 seconds;

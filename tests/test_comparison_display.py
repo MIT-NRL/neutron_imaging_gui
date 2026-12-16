@@ -148,3 +148,45 @@ def test_percentile_raw_and_gamma_sliders_with_reset(display):
     assert levels(a) == pytest.approx(tuple(np.percentile(comparison._samples[0], [1, 99])))
     comparison.clear()
     assert a.image is b.image is delta.image is None
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_radiography_typed_limits_are_independent_of_slider_resolution(qapp, review):
+    from neutron_imaging_gui.reconstruction_levels import (
+        ReconstructionLevelControls, ReconstructionLevels,
+    )
+
+    image = np.arange(100, dtype=float).reshape(10, 10)
+    if review:
+        state = ReconstructionLevels()
+        state.set_images([image])
+        controls = ReconstructionLevelControls(state, lambda: None, editable=True)
+    else:
+        controls = state = ComparisonDisplay(editable=True)
+        show(controls, [ImageCanvas() for _ in range(3)], image, image, image * 0)
+
+    fields = controls.editors.fields
+
+    def enter(key, value):
+        fields[key].setText(value)
+        fields[key].editingFinished.emit()
+
+    enter("low", "1.234567")
+    controls.sliders["high"].setValue(950)
+    assert tuple(state.percentiles) == (1.234567, 95)
+    assert fields["high"].text() == "95"
+    enter("high", "-1")
+    assert fields["high"].text() == "95"
+    enter("gamma", "2.25")
+    enter("gamma", "nan")
+    assert state.gamma == 2.25
+    controls.raw_toggle.click()
+    enter("low", "-3.456789")
+    enter("high", "112.25")
+    assert (state.limits if review else state.raw_levels) == (-3.456789, 112.25)
+    controls.sliders["low"].setValue(300)
+    assert float(fields["high"].text()) == 112.25
+    controls.reset_button.click()
+    assert [field.text() for field in fields.values()] == ["1", "99", "1"]
+    np.testing.assert_array_equal(image, np.arange(100).reshape(10, 10))
+    controls.close()

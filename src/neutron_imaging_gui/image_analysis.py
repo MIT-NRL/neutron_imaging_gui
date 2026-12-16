@@ -96,9 +96,10 @@ def region_metrics(signal, reference=None, *, ratios=True):
                difference=None, contrast_pct=None, cnr=None)
     if ratios and sd and mean is not None and abs(mean) > 1e-10:
         out.update(snr=mean/sd, relative_noise_pct=100*sd/abs(mean))
-    if reference is not None and n:
+    if reference is not None:
         count, base, noise = stats(reference)
-        if count:
+        out["reference_mean"] = base
+        if count and n:
             diff = out["difference"] = mean-base
             if ratios and abs(base) > 1e-10:
                 out["contrast_pct"] = 100*diff/base

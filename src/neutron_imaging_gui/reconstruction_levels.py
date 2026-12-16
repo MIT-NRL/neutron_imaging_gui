@@ -7,7 +7,7 @@ from math import ceil, isfinite, sqrt
 import numpy as np
 from qtpy import QtCore, QtWidgets
 
-from .comparison_display import DisplaySlider, increasing_levels
+from .comparison_display import DisplaySlider, LevelEditors, increasing_levels
 
 
 _COLORMAPS = ("gray", "viridis", "magma", "cividis", "coolwarm")
@@ -153,10 +153,11 @@ class ReconstructionLevels(QtCore.QObject):
 class ReconstructionLevelControls(QtWidgets.QWidget):
     """The comparison image sliders bound to one shared display state."""
 
-    def __init__(self, display, reset_view):
+    def __init__(self, display, reset_view, *, editable=False):
         super().__init__()
         self.display = display
-        layout = QtWidgets.QHBoxLayout(self)
+        self.toolbar = QtWidgets.QWidget() if editable else None
+        layout = QtWidgets.QHBoxLayout(self.toolbar if editable else self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
         self.colormap = QtWidgets.QComboBox()
@@ -167,15 +168,22 @@ class ReconstructionLevelControls(QtWidgets.QWidget):
 
         self.sliders = {}
         for key, title in (("low", "Lo"), ("high", "Hi"), ("gamma", "γ")):
-            label = QtWidgets.QLabel(title)
-            label.setProperty("muted", True)
             slider = DisplaySlider(f"Display {key}", _SLIDER_STEPS, compact=True)
-            label.setBuddy(slider)
             slider.valueChanged.connect(lambda _value, name=key: self._slider_moved(name))
             self.sliders[key] = slider
-            layout.addWidget(label)
-            layout.addWidget(slider, 1)
-        self.raw_toggle = QtWidgets.QCheckBox("Raw")
+            if not editable:
+                label = QtWidgets.QLabel(title)
+                label.setProperty("muted", True)
+                label.setBuddy(slider)
+                layout.addWidget(label)
+                layout.addWidget(slider, 1)
+        self.editors = LevelEditors(self.sliders) if editable else None
+        if editable:
+            self.editors.edited.connect(self._set_values)
+            row = QtWidgets.QHBoxLayout(self)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addWidget(self.editors)
+        self.raw_toggle = QtWidgets.QCheckBox("Fixed values" if editable else "Raw")
         self.raw_toggle.setToolTip(
             "Use a fixed range in reconstructed intensity units. "
             "Percentile mode uses one range estimated from all displayed slices."
@@ -188,15 +196,28 @@ class ReconstructionLevelControls(QtWidgets.QWidget):
         self.reset_button.clicked.connect(display.reset)
         self.reset_button.clicked.connect(reset_view)
         layout.addWidget(self.reset_button)
-        layout.addStretch()
+        if not editable:
+            layout.addStretch()
         display.changed.connect(self._sync)
         self._sync()
+
+    def _set_values(self, low, high, gamma):
+        if self.display.raw:
+            self.display.set_limits(low, high)
+        else:
+            self.display.set_percentiles(low, high)
+        self.display.set_gamma(gamma)
 
     def _slider_moved(self, key):
         sliders, display = self.sliders, self.display
         if key == "gamma":
             low, high = _LOG_GAMMA
             display.set_gamma(np.exp(low + (high - low) * sliders[key].value() / _SLIDER_STEPS))
+            return
+        if self.editors:
+            bounds = display.raw_bounds if display.raw else (0, 100)
+            if not self.editors.move_limit(key, sliders[key].value() / _SLIDER_STEPS, bounds):
+                self._sync()
             return
         low, high = sliders["low"].value(), sliders["high"].value()
         if low >= high:
@@ -217,6 +238,8 @@ class ReconstructionLevelControls(QtWidgets.QWidget):
         limits = display.limits
         start, end = display.raw_bounds if display.raw else (0.0, 100.0)
         values = limits if display.raw else display.percentiles
+        if self.editors:
+            self.editors.sync(display.raw, values, display.gamma)
         for key, label, value, level in zip(("low", "high"), ("Low", "High"), values, limits):
             slider = self.sliders[key]
             fraction = (value - start) / (end - start)

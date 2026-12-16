@@ -55,7 +55,7 @@ def measure(pair, regions, axis, statistic, ratios=True):
         metrics = region_metrics(a, b, ratios=ratios)
         rows.append(dict(plane=label, reference_valid=int(np.isfinite(b).sum()), **metrics))
         if axis == "Histogram":
-            counts, edges = np.histogram(a[np.isfinite(a)], bins=64)
+            counts, edges = np.histogram(a[np.isfinite(a)].astype(float, copy=False), bins=64)
             traces.append(((edges[:-1]+edges[1:])/2, counts))
         else:
             values = roi_profile(a, axis, statistic)
@@ -109,6 +109,10 @@ def exposure_study(files, regions, seconds, cancel, method="mean", params=None, 
 
 
 class AnalysisPanel(QtWidgets.QWidget):
+    default_open = False
+    preference_key = None
+    trace_colors = ("#00c9de", "#ffb245")
+
     def __init__(self, canvases, window=None):
         super().__init__()
         self.window_owner = window
@@ -122,6 +126,23 @@ class AnalysisPanel(QtWidgets.QWidget):
         self.traces = []
         self.rows = []
         self.local = {}
+        self._build_controls()
+        self.boxes = []
+        for canvas in canvases:
+            boxes = []
+            for i, color in enumerate(("#00c9de", "#ffb245")):
+                box = pg.RectROI((0, 0), (1, 1), pen=pg.mkPen(color, width=2))
+                box.setZValue(32)
+                canvas.view_box.addItem(box, ignoreBounds=True)
+                box.sigRegionChangeFinished.connect(lambda *_, b=box, j=i: self.moved(b, j))
+                boxes.append(box)
+            self.boxes.append(boxes)
+        for widget in (self.axis,self.stat):
+            widget.currentIndexChanged.connect(self._save_preferences)
+        self.toggle.toggled.connect(self._save_preferences)
+        self.refresh()
+
+    def _build_controls(self):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         bar = QtWidgets.QHBoxLayout()
@@ -161,20 +182,9 @@ class AnalysisPanel(QtWidgets.QWidget):
         self.note.setWordWrap(True)
         self.note.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
         layout.addWidget(self.note)
-        self.boxes = []
-        for canvas in canvases:
-            boxes = []
-            for i, color in enumerate(("#00c9de", "#ffb245")):
-                box = pg.RectROI((0, 0), (1, 1), pen=pg.mkPen(color, width=2))
-                box.setZValue(32)
-                canvas.view_box.addItem(box, ignoreBounds=True)
-                box.sigRegionChangeFinished.connect(lambda *_, b=box, j=i: self.moved(b, j))
-                boxes.append(box)
-            self.boxes.append(boxes)
-        for widget in (self.axis,self.stat):
-            widget.currentIndexChanged.connect(self._save_preferences)
-        self.toggle.toggled.connect(self._save_preferences)
-        self.refresh()
+
+    def plot_axis(self):
+        return self.axis.currentText()
 
     def _save_preferences(self, *_):
         if self.preferences is not None:
@@ -196,14 +206,15 @@ class AnalysisPanel(QtWidgets.QWidget):
             h, w = pair[0].shape
             self.key = str((space,h,w,tuple(origin),tuple(binning)))
             store = self.local if self.window_owner is None else self.window_owner.session["display"]
-            preferences = store.setdefault("analysis_preferences", {}).setdefault(space,{})
+            spaces = store.setdefault("analysis_preferences", {})
+            preferences = spaces.setdefault(self.preference_key or space, {})
             if self.preferences is not preferences:
                 self.preferences = preferences
                 for widget,key in ((self.axis,"axis"),(self.stat,"statistic")):
                     with QtCore.QSignalBlocker(widget):
                         widget.setCurrentIndex(preferences.get(key,0))
                 with QtCore.QSignalBlocker(self.toggle):
-                    self.toggle.setChecked(preferences.get("open",False))
+                    self.toggle.setChecked(preferences.get("open", self.default_open))
             self.state = store.setdefault("region_analysis_v1", {}).setdefault(self.key, {})
             with QtCore.QSignalBlocker(self.override):
                 self.override.setChecked(bool(group and group in self.state.get("groups", {})))
@@ -228,6 +239,9 @@ class AnalysisPanel(QtWidgets.QWidget):
         sy, sx = self.stride
         x, y = max(0,min(w-1,round(box.pos().x()*sx))), max(0,min(h-1,round(box.pos().y()*sy)))
         bounds = [x, y, max(1,min(w-x,round(box.size().x()*sx))), max(1,min(h-y,round(box.size().y()*sy)))]
+        self.set_region(i, bounds)
+
+    def set_region(self, i, bounds):
         self.regions = list(self.regions)
         self.regions[i] = bounds
         if self.override.isChecked():
@@ -261,7 +275,7 @@ class AnalysisPanel(QtWidgets.QWidget):
         self.exposure_button.setVisible(bool(self.files and 2 <= len(self.files) <= 8))
         self.override.setVisible(bool(self.group))
         pair, regions = self.pair, self.regions
-        axis, stat = self.axis.currentText(), self.stat.currentText()
+        axis, stat = self.plot_axis(), self.stat.currentText()
         ratios = "attenuation" not in self.context.lower()
         self.start(lambda: measure(pair, regions, axis, stat, ratios), axis)
 
@@ -317,6 +331,7 @@ class AnalysisPanel(QtWidgets.QWidget):
             self.note.setText(result)
             return
         self.rows, traces = result
+        self._prepare_traces()
         self.traces = []
         self.plot.clear()
         if self.mode in ("X","Y","Histogram"):
@@ -337,8 +352,8 @@ class AnalysisPanel(QtWidgets.QWidget):
             if self.mode == "Seconds":
                 name = list(dict.fromkeys(r["method"] for r in self.rows))[i]
             curve = self.plot.plot(np.asarray(x), values, name=name,
-                                   symbolBrush=("#00c9de","#ffb245")[i],
-                                   pen=None if series else ("#00c9de","#ffb245")[i],
+                                   symbolBrush=self.trace_colors[i],
+                                   pen=None if series else self.trace_colors[i],
                                    symbol="o" if series else None, connect="finite")
             if self.mode == "Group" and self.navigate:
                 curve.sigPointsClicked.connect(lambda _, pts, *args: self.navigate(int(pts[0].pos().x())))
@@ -352,6 +367,12 @@ class AnalysisPanel(QtWidgets.QWidget):
             self.note.setText(f"{len(self.rows)} measurements · missing values are gaps" if self.mode == "Group"
                               else f"{len(self.rows)} overlapping raw means · descriptive spread only · no reference correction")
             return
+        self._show_metrics()
+
+    def _prepare_traces(self):
+        """Customize measurement labels before plotting or saving."""
+
+    def _show_metrics(self):
         def fmt(v):
             return "—" if v is None else f"{v:.4g}"
         labels = ["Cyan signal · amber reference · — insufficient data or undefined ratio"]
@@ -364,30 +385,35 @@ class AnalysisPanel(QtWidgets.QWidget):
                 labels.append(f"Absolute contrast retained {100*ratio:.2f}%")
         self.note.setText("   |   ".join(labels))
 
-    def export(self):
+    def export(self, *, feedback=None):
+        feedback = self.note if feedback is None else feedback
         if not self.rows:
             return
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export analysis", "analysis.csv", "CSV (*.csv);;PNG (*.png)")
         if not path:
             return
         if Path(path).suffix.lower() not in (".png",".csv"):
-            self.note.setText("Choose a .csv or .png file.")
+            feedback.setText("Choose a .csv or .png file.")
             return
         if self.window_owner:
             sources = self.window_owner.session["sources"]
             if any(Path(path).resolve() == Path(p).resolve() for paths in sources.values() for p in paths):
-                self.note.setText("Choose a destination separate from the input images.")
+                feedback.setText("Choose a destination separate from the input images.")
                 return
         if Path(path).suffix.lower() == ".png":
-            self.plot.grab().save(path)
-            return
+            if not self.plot.grab().save(path):
+                feedback.setText("Could not save the plot.")
+                return
+            return path
         data = [dict(context=self.context, group_name=self.group, mode=self.mode, origin_yx=self.origin, binning_yx=self.binning,
                      regions_xywh=self.regions, cnr_definition="abs(diff)/sqrt(mean(sample variances))",
                      **row) for row in self.rows]
         if self.mode in ("X","Y","Histogram"):
-            data = [dict(row,axis=self.mode,statistic=self.stat.currentText(),position=x,value=y)
+            statistic = "count" if self.mode == "Histogram" else self.stat.currentText()
+            data = [dict(row,axis=self.mode,statistic=statistic,position=x,value=y)
                     for row,(xs,ys) in zip(data,self.traces) for x,y in zip(xs,ys)]
         with open(path, "w", newline="", encoding="utf8") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(dict.fromkeys(k for row in data for k in row)))
             writer.writeheader()
             writer.writerows(data)
+        return path

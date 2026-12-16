@@ -29,7 +29,7 @@ class RadiographyViewer:
         self._shared_levels = False
         self._signed = (False, False)
         self.active = False
-        self.controls = ReconstructionLevelControls(self.levels, self.fit)
+        self.controls = ReconstructionLevelControls(self.levels, self.fit, editable=True)
         self.controls.colormap.setAccessibleName("Radiography colormap")
         self.controls.raw_toggle.setToolTip(
             "Use fixed intensity limits. Compare shares limits for matching quantities. "

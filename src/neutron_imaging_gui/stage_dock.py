@@ -7,7 +7,7 @@ from qtpy import QtCore, QtWidgets
 from .workspace import button, label, stage_tab_title
 
 NEXT = {"Dataset": "Prepare", "Geometry": "Trials", "Trials": "Run", "Run": "Results"}
-RADIOGRAPHY_NEXT = {"Dataset": "Process", "Process": "Review", "Review": "Export"}
+RADIOGRAPHY_NEXT = {"Dataset": "Process", "Process": "Review"}
 
 
 class StageDocks:
@@ -34,25 +34,15 @@ class StageDocks:
         self.radiography_pages = {}
         self.radiography_status = {}
         self.radiography_continue = {}
-        w.export_image_button.setText("Save displayed TIFF…")
-        w.export_image_button.setProperty("primary", False)
+        w.image_save_workspace_button.hide()
+        w.export_image_button.hide()
         w.radiography_export_button.setText("Export processed TIFFs…")
-        w.radiography_export_button.setProperty("primary", True)
-        w.image_save_workspace_button.hide()  # File → Save workspace.
-        self.radiography_analysis = {
-            stage: button("Analyze && export figures…", w._analyze_radiography)
-            for stage in ("Review", "Export")
-        }
-        for action in self.radiography_analysis.values():
-            action.setToolTip("Measure an ROI, save data or style figures for one or all samples.")
         w.radiography_export_button.setToolTip("Choose products and metadata for all sample groups.")
-        w.export_image_button.setToolTip("Save the right image in scientific units.")
         panel = w.radiography_process
         for stage, widgets in {
             "Dataset": [],
             "Process": [panel.preview_step, w.reduce_button],
-            "Review": [self.radiography_analysis["Review"]],
-            "Export": [self.radiography_analysis["Export"], w.radiography_export_button, w.export_image_button],
+            "Review": [],
         }.items():
             page, note = self._page(widgets)
             if stage == "Process":
@@ -69,7 +59,6 @@ class StageDocks:
                 step.setToolTip({
                     "Dataset": "Choose processing settings for these exposures.",
                     "Process": "Inspect the processed images.",
-                    "Review": "Choose images and products to save.",
                 }[stage])
                 self.radiography_continue[stage] = step
             page.hide()
@@ -134,10 +123,14 @@ class StageDocks:
             return
         w.inspector_dock.setVisible(True)
         step = self.radiography_continue.get(active)
-        analysis = self.radiography_analysis.get(active)
-        if analysis is not None:
-            analysis.setVisible(real)
-            analysis.setEnabled(real and not busy and w._live_result is not None)
+        if active == "Review":
+            result = w._live_result is not None
+            w.inspector_dock.setVisible(not real or not result)
+            self.radiography_status[active].setText(
+                "Process the dataset first." if real else "Interface preview · simulated results"
+            )
+            w.review_tabs.setEnabled(result and not busy)
+            return
         if not real:
             w.radiography_process.sync_actions(ready=False, busy=busy, real=False)
             self.radiography_status[active].setText("Interface preview · simulated results")
@@ -156,10 +149,6 @@ class StageDocks:
                         "transmission, then Continue." if not samples else
                         "Sources ready. Continue to processing.", samples),
             "Process": ("", result),  # Step-specific guidance below.
-            "Review": ("Process the dataset first." if not result else
-                       "Display settings change appearance only. Continue to export.", result),
-            "Export": ("Process the dataset first." if not result else
-                       "Style figures for one or all samples, or save full-resolution TIFFs.", False),
         }[active]
         self.radiography_status[active].setText(text)
         if step is not None:
@@ -170,9 +159,6 @@ class StageDocks:
             panel = w.radiography_process
             panel.sync_actions(ready=w.reduce_button.isEnabled(), busy=busy, real=True)
             self.sync_process_actions()
-        if active == "Export":
-            for widget in (w.radiography_export_button, w.export_image_button):
-                widget.setEnabled(result and not busy)
 
     def sync_process_actions(self):
         w = self.window

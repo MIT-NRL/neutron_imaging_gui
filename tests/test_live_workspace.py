@@ -638,7 +638,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         np.testing.assert_array_equal(w.image_b.image, right)
         self.assertTrue(w.open_session_path(second_workspace))
         self.wait_for_task()
-        self.assertEqual(w.stage, "Export")
+        self.assertEqual(w.stage, "Review")
         np.testing.assert_allclose(w._live_result.products[names[0]].transmission, 0.8)
         w.set_stage("Process", "Radiography")
         self.assertIsNotNone(w.image_b.image)
@@ -1455,7 +1455,6 @@ class LiveWorkspaceTests(unittest.TestCase):
 
     def test_radiography_exports_prefer_import_folder_and_keep_figure_style(self):
         from neutron_imaging_gui.export_dialogs import CurrentImageExportDialog, BatchExportDialog
-        from neutron_imaging_gui.radiography_analysis import RadiographyAnalysisDialog
         from neutron_imaging_gui.workspace_model import load_session
 
         w = self.window
@@ -1469,20 +1468,14 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.set_stage("Export", "Radiography")
         w.product_combo.setCurrentText("Transmission")
 
-        def choose(dialog):
-            self.assertEqual(dialog._output_dir, self.root)
-            self.assertEqual(len(dialog._batch_groups()), 2)
-            dialog._export(figure=True, batch=True)
-            return QtWidgets.QDialog.Rejected
-
         def save(dialog):
             dialog.colormap_combo.setCurrentIndex(dialog.colormap_combo.findData("magma"))
             dialog.dpi_spin.setValue(95)
             return QtWidgets.QDialog.Accepted
 
-        with mock.patch.object(RadiographyAnalysisDialog, "exec", choose), mock.patch.object(
-                CurrentImageExportDialog, "exec_", save):
-            w._analyze_radiography()
+        w.review_tabs.setCurrentIndex(1)
+        with mock.patch.object(CurrentImageExportDialog, "exec_", save):
+            w.review_tabs.figures.click()
         for name in ("a", "b"):
             self.assertTrue((self.root / f"{name}_transmission.png").exists())
         self.assertTrue(w.save_workspace())
@@ -1572,7 +1565,6 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.window.session["radiography_cache"], cache)
 
     def test_radiography_analysis_uses_selected_panes_after_processing(self):
-        from neutron_imaging_gui.radiography_analysis import RadiographyAnalysisDialog
 
         w = self.window
         left = self.write("left_0000.tif", 25)
@@ -1592,22 +1584,20 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.pixel_spin.setValue(0.2)
         w.radiography_viewer.levels.set_gamma(1.8)
 
-        def export(popup):
-            self.assertEqual(popup.source.product_name, "right_transmission")
-            self.assertEqual({s.product_name for s in popup._sources}, {
-                "reference_white", "left_combined", "left_transmission", "left_attenuation",
-                "right_combined", "right_transmission", "right_attenuation",
-            })
-            self.assertEqual(popup.source.spacing_mm, (0.2, 0.2))
-            self.assertEqual(popup.levels.gamma, 1.8)
-            popup._write_export(self.root / "right.tif", "image")
-            popup.source_choice.setCurrentIndex(1)
-            self.assertEqual(popup.source.product_name, "left_combined")
-            popup._write_export(self.root / "left.tif", "image")
-            return QtWidgets.QDialog.Rejected
+        from neutron_imaging_gui.radiography_analysis import ReviewExport
 
-        with mock.patch.object(RadiographyAnalysisDialog, "exec", new=export):
-            w.stage_docks.radiography_analysis["Review"].click()
+        def export(exporter, **kwargs):
+            self.assertEqual(exporter.source.spacing_mm, (0.2, 0.2))
+            self.assertEqual(exporter.display["gamma"], 1.8)
+            self.assertEqual(exporter.bounds, tuple(w.review_analysis.regions[0]))
+            name = "left" if exporter.source.pane == "A" else "right"
+            exporter._write_export(self.root / f"{name}.tif", "image")
+
+        w.review_tabs.setCurrentIndex(1)
+        with mock.patch.object(ReviewExport, "_export", new=export):
+            w.review_tabs.data.click()
+            w.review_tabs.pane.setCurrentIndex(1)
+            w.review_tabs.data.click()
         for pane, path, array_value in (("left", left, 25), ("right", right, 0.5)):
             with tifffile.TiffFile(self.root / f"{pane}.tif") as saved:
                 np.testing.assert_allclose(saved.asarray(), array_value)
@@ -1802,16 +1792,12 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.select_radiography_step("dose")
         self.assertFalse(self.window.dose_check.isHidden())
         self.assertEqual([self.window.stage_bar.tabText(i) for i in range(self.window.stage_bar.count())],
-                         ["Dataset", "Process", "Review", "Export"])
-        for stage in ("Review", "Export"):
-            self.window.set_stage(stage, "Radiography")
-            self.assertTrue(self.window.radio_crop_group.isHidden())
-            self.assertFalse(self.window.reduce_button.isVisibleTo(self.window))
-            self.assertEqual(self.window._radio_display_group.isHidden(), stage != "Review")
-            self.assertEqual(self.window.radiography_export_button.isVisibleTo(self.window),
-                             stage == "Export")
-            self.assertEqual(self.window.export_image_button.isVisibleTo(self.window),
-                             stage == "Export")
+                         ["Dataset", "Process", "Review"])
+        self.window.set_stage("Export", "Radiography")
+        self.assertEqual(self.window.stage, "Review")
+        self.assertTrue(self.window.radio_crop_group.isHidden())
+        self.assertFalse(self.window.reduce_button.isVisibleTo(self.window))
+        self.assertTrue(self.window.review_tabs.isHidden())
         a = np.full((8, 9), 0.5, dtype=np.float32)
         b = np.full((8, 9), 0.25, dtype=np.float32)
         def product(name, array):
@@ -1839,7 +1825,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.window._roi_changed((1, 1, 2, 2))
         self.assertEqual(self.window.session["display"]["roi"], [4, 3, 2, 2])
 
-    def test_compact_image_headers_and_resizable_plots(self):
+    def test_review_keeps_measurements_and_export_beside_the_image(self):
         w = self.window
         w.set_stage("Review", "Radiography")
         w.resize(1280, 900)
@@ -1849,27 +1835,45 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertIs(w.left_selector_panel.parentWidget(), w.image_a)
         self.assertLessEqual(w.right_selector_panel.height(), 40)
         self.assertTrue(w.right_group_combo.isHidden())
-        split = w.image_content_splitter
-        split.setSizes([500, 100])
-        self.app.processEvents()
-        initial_height = w.image_canvas_area.height()
-        self.assertGreater(split.sizes()[1], 0)
-        w.plots_check.setChecked(False)
+        w.add_source_paths("white", [self.write("white.tif", 100)])
+        w.add_source_paths("projections", [self.write("sample.tif", 70)])
+        w.set_stage("Process", "Radiography")
+        w.run_radiography()
+        self.wait_for_task()
+        panel = w.review_analysis
+        panel.toggle.setChecked(True)
+        panel.axis.setCurrentIndex(2)
+        QtCore.QThreadPool.globalInstance().waitForDone(3000)
         self.app.processEvents()
         self.assertTrue(w.image_charts.isHidden())
-        self.assertGreater(w.image_canvas_area.height(), initial_height)
-        self.assertFalse(w.session["display"]["show_plots"])
-        w.plots_check.setChecked(True)
+        self.assertTrue(w.roi_check.isHidden())
+        self.assertTrue(w.inspector.isAncestorOf(panel))
+        self.assertTrue(panel.plot.isVisible())
+        self.assertTrue(panel.stat.isHidden())
+        self.assertEqual(panel.mode, "Histogram")
+        self.assertEqual(panel.rows[0]["plane"], "Image")
+        self.assertEqual(sum(panel.traces[0][1]), panel.rows[0]["valid"])
+        w.review_tabs.setCurrentIndex(1)
+        self.assertTrue(w.radiography_export_button.isVisible())
+        self.assertTrue(w.review_tabs.results.isEnabled())
+        self.assertTrue(panel.boxes[1][0].isVisible())
+        for suffix in ("csv", "png"):
+            path = self.root / f"histogram.{suffix}"
+            with mock.patch.object(QtWidgets.QFileDialog, "getSaveFileName",
+                                   return_value=(str(path), "")):
+                w.review_tabs.results.click()
+            self.assertTrue(path.stat().st_size, w.review_tabs.status.text())
+        self.assertIn("count", (self.root / "histogram.csv").read_text())
+        w.review_tabs.setCurrentIndex(0)
+        panel.full.click()
+        self.assertEqual(panel.regions[0], [0, 0, 64, 48])
+        panel.axis.setCurrentIndex(1)
+        QtCore.QThreadPool.globalInstance().waitForDone(3000)
         self.app.processEvents()
-        self.assertFalse(w.image_charts.isHidden())
-        self.assertGreater(split.sizes()[1], 0)
-        split.moveSplitter(split.height(), 1)
-        self.app.processEvents()
-        self.assertEqual(split.sizes()[1], 0)
-        self.assertFalse(w.plots_check.isChecked())
-        w.plots_check.setChecked(True)
-        self.app.processEvents()
-        self.assertGreater(split.sizes()[1], 0)
+        self.assertEqual(len(panel.traces[0][1]), 48)
+        panel.toggle.setChecked(False)
+        self.assertFalse(panel.boxes[1][0].isVisible())
+        self.assertFalse(w.review_tabs.results.isEnabled())
 
     def test_counts_only_workspace_detects_white_fields_and_reviews_actual_products(self):
         from neutron_imaging_gui.export_dialogs import BatchExportDialog
@@ -1978,15 +1982,22 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(w.stage, "Review")
         self.assertEqual(self.window.frame_slider.maximum(), 1)
         np.testing.assert_allclose(self.window.image_b.image, 0.5)
-        self.window.frame_slider.setValue(1)
+        self.assertEqual(w.image_frame_row.indexOf(w.previous_frame_button) + 1,
+                         w.image_frame_row.indexOf(w.next_frame_button))
+        w.next_frame_button.click()
+        np.testing.assert_allclose(w.image_b.image, 0.25)
+        w.previous_frame_button.click()
+        np.testing.assert_allclose(w.image_b.image, 0.5)
+        w.next_frame_button.click()
         np.testing.assert_allclose(self.window.image_b.image, 0.25)
         self.assertEqual(self.window.product_combo.findText("Dark field"), -1)
         self.window.product_combo.setCurrentText("Attenuation")
         np.testing.assert_allclose(self.window.image_b.image, -np.log(0.25))
         self.window.product_combo.setCurrentText("White field")
         np.testing.assert_allclose(self.window.image_b.image, 100)
-        docks["Review"].click()
-        self.assertEqual(w.stage, "Export")
+        w.review_tabs.setCurrentIndex(1)
+        self.assertFalse(w.review_tabs.figures.isEnabled())
+        self.assertEqual(w.stage, "Review")
         root = w.project_tree.topLevelItem(0)
         sources, products = (root.child(i) for i in range(2))
         w.project_tree.itemClicked.emit(sources.child(1), 0)

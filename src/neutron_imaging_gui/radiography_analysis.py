@@ -18,10 +18,6 @@ from .image_analysis import (
     write_profile_csv,
     write_profile_figure,
 )
-from .reconstruction_levels import ReconstructionLevelControls, ReconstructionLevels
-from .workspace_widgets import COLORS, ImageCanvas, plot_widget
-
-
 _PRODUCTS = {
     "Merged counts": ("combined", "Detector counts"),
     "White field": ("white", "Detector counts"),
@@ -72,146 +68,37 @@ class RadiographyAnalysisSource:
         return self.origin_xy[0] + x, self.origin_xy[1] + y, width, height
 
 
-class RadiographyAnalysisDialog(QtWidgets.QDialog):
-    """Measure a rectangle in a selected image and export the original values or a figure."""
+class ReviewExport(QtCore.QObject):
+    """Snapshot one visible pane and its measurement for a save operation."""
 
     figureSaved = QtCore.Signal()
 
-    def __init__(self, sources, *, output_dir, source_groups, protected_paths=(), display=None,
-                 products=None, figure_settings=None, parent=None):
+    def __init__(self, source, *, output_dir, source_groups, protected_paths=(), display,
+                 products=None, figure_settings=None, axis="X", statistic="mean", parent=None):
         super().__init__(parent)
+        self.source = source
+        self.axis = axis
+        self.statistic = statistic
+        self.display = display
+        self.status = ""
+        height, width = source.image.shape
+        self.bounds = source.initial_roi or (0, 0, width, height)
         self._products = products or {}
         self._figure_settings = figure_settings if figure_settings is not None else {}
-        self._sources = tuple(sources)
-        if not self._sources:
-            raise ValueError("Open a radiography result before analyzing it.")
         self._output_dir = Path(output_dir).expanduser()
         self._source_groups = tuple(tuple(group) for group in source_groups)
         self._protected_paths = tuple(Path(path).expanduser().resolve() for path in protected_paths)
-        self.setWindowTitle("Radiography · Analysis and export")
-        self.resize(930, 740)
-        layout = QtWidgets.QVBoxLayout(self)
-        if len(self._sources) > 1:
-            source_layout = QtWidgets.QHBoxLayout()
-            source_layout.addWidget(QtWidgets.QLabel("Image"))
-            self.source_choice = QtWidgets.QComboBox()
-            for source in self._sources:
-                self.source_choice.addItem(f"{source.pane} · {source.label}")
-            source_layout.addWidget(self.source_choice, 1)
-            layout.addLayout(source_layout)
-            self.source_choice.currentIndexChanged.connect(self._show_source)
-        else:
-            self.source_choice = None
-
-        self._display = display or {}
-        self._display_by_quantity = {}
-        self._display_quantity = None
-        self.levels = ReconstructionLevels()
-        self.canvas = ImageCanvas("Radiography image")
-        layout.addWidget(ReconstructionLevelControls(self.levels, self.canvas.fit))
-        layout.addWidget(self.canvas, 1)
-        self.canvas.roi.addScaleHandle((0, 0), (1, 1))
-        self.canvas.roi.translateSnap = self.canvas.roi.scaleSnap = True
-        self.canvas.roi.setToolTip("Drag or resize the rectangle to measure the selected region.")
-
-        options = QtWidgets.QHBoxLayout()
-        self.axis = QtWidgets.QComboBox()
-        self.axis.addItems(["X", "Y"])
-        self.statistic = QtWidgets.QComboBox()
-        self.statistic.addItem("Mean", "mean")
-        self.statistic.addItem("Sum", "sum")
-        self.axis.setCurrentText(self._figure_settings.get("axis", "X"))
-        self.statistic.setCurrentIndex(max(0, self.statistic.findData(self._figure_settings.get("statistic"))))
-        options.addWidget(QtWidgets.QLabel("Profile along"))
-        options.addWidget(self.axis)
-        options.addWidget(self.statistic)
-        self.roi_label = QtWidgets.QLabel()
-        options.addWidget(self.roi_label, 1)
-        layout.addLayout(options)
-
-        self.trace = plot_widget("ROI profile", "X", self.source.units)
-        self.trace.setMaximumHeight(175)
-        self.curve = self.trace.plot(pen=COLORS["teal"])
-        layout.addWidget(self.trace)
-        self.status = QtWidgets.QLabel()
-        self.status.setWordWrap(True)
-        layout.addWidget(self.status)
-
-        actions = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
-        export_data = actions.addButton("Save TIFF or profile CSV…", QtWidgets.QDialogButtonBox.ActionRole)
-        export_figure = actions.addButton("Save one figure…", QtWidgets.QDialogButtonBox.ActionRole)
-        self.batch_button = actions.addButton("Save figures for all samples…", QtWidgets.QDialogButtonBox.ActionRole)
-        self.batch_button.clicked.connect(lambda: self._export(figure=True, batch=True))
-        export_data.clicked.connect(lambda: self._export(figure=False))
-        export_figure.clicked.connect(lambda: self._export(figure=True))
-        actions.rejected.connect(self.reject)
-        layout.addWidget(actions)
-
-        self.levels.changed.connect(self._apply_display)
-        self.canvas.roi.sigRegionChangeFinished.connect(self._update_profile)
-        self.axis.currentTextChanged.connect(self._update_profile)
-        self.statistic.currentIndexChanged.connect(self._update_profile)
-        self._show_source()
-
-    @property
-    def source(self):
-        return self._sources[self.source_choice.currentIndex() if self.source_choice is not None else 0]
-
-    def _show_source(self, *_):
-        source = self.source
-        self.canvas.view_box.setAspectLocked(True, ratio=source.spacing[0] / source.spacing[1])
-        with QtCore.QSignalBlocker(self.canvas.roi):
-            self.canvas.set_image(source.image, title=source.label, reset=True)
-            self.canvas.set_roi_visible(True, "profile")
-            if source.initial_roi is not None and self._display_quantity is None:
-                x, y, width, height = source.initial_roi
-                self.canvas.roi.setPos((x, y))
-                self.canvas.roi.setSize((width, height))
-        if self._display_quantity != source.units:
-            if self._display_quantity is not None:
-                self._display_by_quantity[self._display_quantity] = self.levels.snapshot()
-            initial = (self._display if source.units == self._sources[0].units
-                       else {**self._display, "limits": None, "raw": False})
-            self.levels.restore(self._display_by_quantity.get(source.units, initial))
-            self._display_quantity = source.units
-        self.levels.set_images([source.image])
-        count = len(self._batch_groups())
-        self.batch_button.setEnabled(count > 0)
-        self.batch_button.setText(f"Save all sample figures ({count})…" if count else "Save all sample figures…")
-        self.batch_button.setToolTip(f"Save {source.product} for each sample using the same style and ROI."
-                                     if count else "Choose a sample product instead of a reference image.")
-        self.status.setText("The rectangle defines the profile. Choose the image area when saving.")
-        self._update_profile()
-
-    def _limits(self):
-        low, high = self.levels.limits
-        if not self.levels.raw and self.source.product_name.endswith("_denoising_difference"):
-            bound = max(abs(low), abs(high))
-            return -bound, bound
-        return low, high
-
-    def _apply_display(self):
-        self.canvas.set_display(colormap=self.levels.colormap, gamma=self.levels.gamma,
-                                levels=self._limits())
 
     def _profile(self):
-        x, y, width, height = self.canvas.roi_bounds()
-        axis = self.axis.currentText()
+        x, y, width, height = self.bounds
+        axis = self.axis
         roi = self.source.image[y:y + height, x:x + width]
         native_x, native_y, _, _ = self.source.native_bounds((x, y, width, height))
         dimension = 0 if axis == "X" else 1
         start, length = (native_x, width) if axis == "X" else (native_y, height)
         indices = np.arange(start, start + length)
         coordinates = indices * self.source.spacing[dimension]
-        return coordinates, indices, roi_profile(roi, axis, self.statistic.currentData()), roi
-
-    def _update_profile(self, *_):
-        coordinates, _, profile, _ = self._profile()
-        self.curve.setData(coordinates, profile)
-        self.trace.setLabel("bottom", f"{self.axis.currentText()} ({self.source.coordinate_units})")
-        self.trace.setLabel("left", self.source.units)
-        x, y, width, height = self.source.native_bounds(self.canvas.roi_bounds())
-        self.roi_label.setText(f"ROI x={x}, y={y} · {width} × {height} px")
+        return coordinates, indices, roi_profile(roi, axis, self.statistic), roi
 
     def _batch_groups(self):
         code = _PRODUCTS.get(self.source.product, (None,))[0]
@@ -223,7 +110,7 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
     def _export(self, *, figure, batch=False):
         source = self.source
         height, width = source.image.shape
-        bounds = self.canvas.roi_bounds()
+        bounds = self.bounds
         coordinates, _, profile, _ = self._profile()
         formats = FIGURE_EXPORT_FORMATS if figure else ("tiff", "profile_csv")
         groups = self._batch_groups() if batch else []
@@ -231,17 +118,17 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
         dialog = CurrentImageExportDialog(
             analysis=True, batch_names=names,
             image=source.image, image_name=safe_name(source.product_name),
-            initial_directory=self._output_dir, colormap=self.levels.colormap,
-            viewer_levels=self._limits(), profile_bounds=bounds,
+            initial_directory=self._output_dir, colormap=self.display["colormap"],
+            viewer_levels=self.display["levels"], profile_bounds=bounds,
             image_extent=source.extent((0, 0, width, height)),
             coordinate_labels=(f"X ({source.coordinate_units})", f"Y ({source.coordinate_units})"),
-            intensity_label=source.units, gamma=self.levels.gamma,
+            intensity_label=source.units, gamma=self.display["gamma"],
             profile=ProfileFigureData(
-                coordinates, profile, self.axis.currentText(), self.statistic.currentData(),
+                coordinates, profile, self.axis, self.statistic,
                 source.extent(bounds), source.coordinate_units,
             ),
             initial_format=formats[0], allowed_formats=formats,
-            companion_json=False, allow_metadata_options=False, parent=self,
+            companion_json=False, allow_metadata_options=False, parent=self.parent(),
         )
         try:
             if figure:
@@ -259,7 +146,7 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
                     self._protect_outputs([options.path])
                     dialog.write_figure()
                 self._figure_settings.update(dialog.figure_settings(source.label, source.units))
-                self._figure_settings.update(axis=self.axis.currentText(), statistic=self.statistic.currentData())
+                self._figure_settings.update(axis=self.axis, statistic=self.statistic)
                 self.figureSaved.emit()
             elif options.format == "profile_csv":
                 self._write_export(options.path, "profile")
@@ -268,9 +155,9 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
             else:
                 self._write_export(options.path, "image")
         except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
-            self.status.setText(f"Export failed. {exc}")
+            self.status = f"Export failed. {exc}"
         else:
-            self.status.setText(f"Saved {len(groups)} figures in {options.path.parent}" if batch
+            self.status = (f"Saved {len(groups)} figures in {options.path.parent}" if batch
                                 else f"Saved {options.path}")
         finally:
             dialog.deleteLater()
@@ -284,7 +171,7 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
         code = _PRODUCTS[source.product][0]
         options = dialog.options()
         x, y, w, h = bounds
-        progress = QtWidgets.QProgressDialog("Saving figures…", "Cancel", 0, len(paths), self)
+        progress = QtWidgets.QProgressDialog("Saving figures…", "Cancel", 0, len(paths), self.parent())
         progress.setWindowModality(QtCore.Qt.WindowModal)
         progress.setMinimumDuration(0)
         try:
@@ -292,7 +179,7 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
                 progress.setLabelText(f"Saving {index + 1} of {len(paths)} · {group}")
                 progress.setValue(index)
                 if progress.wasCanceled():
-                    self.status.setText(f"Canceled after saving {index} of {len(paths)} figures.")
+                    self.status = f"Canceled after saving {index} of {len(paths)} figures."
                     return False
                 product = self._products[group]
                 image = (product.denoised_transmission - product.transmission
@@ -323,7 +210,7 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
         path = Path(path).expanduser()
         self._protect_outputs([path])
         source = self.source
-        bounds = self.canvas.roi_bounds()
+        bounds = self.bounds
         height, width = source.image.shape
         full_bounds = (0, 0, width, height)
         if kind in {"image", "roi"}:
@@ -341,7 +228,7 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
             return
 
         coordinates, indices, profile, roi = self._profile()
-        axis, statistic = self.axis.currentText(), self.statistic.currentData()
+        axis, statistic = self.axis, self.statistic
         if kind == "profile":
             write_profile_csv(path, coordinates, indices, profile, axis=axis, units=source.units,
                               statistic=statistic, coordinate_units=source.coordinate_units,
@@ -350,8 +237,8 @@ class RadiographyAnalysisDialog(QtWidgets.QDialog):
                                           "roi_native_xywh": " ".join(map(str, source.native_bounds(bounds)))})
         elif kind == "figure":
             write_profile_figure(path, source.image, source.extent(full_bounds), coordinates, profile,
-                                 title=source.label, units=source.units, axis=axis, cmap=self.levels.colormap,
-                                 levels=self._limits(), gamma=self.levels.gamma, coordinate_units=source.coordinate_units,
+                                 title=source.label, units=source.units, axis=axis, cmap=self.display["colormap"],
+                                 levels=self.display["levels"], gamma=self.display["gamma"], coordinate_units=source.coordinate_units,
                                  roi_extent=source.extent(bounds), statistic=statistic)
         else:
             raise ValueError("Select a supported radiography export format.")

@@ -95,30 +95,44 @@
    settings to repeat the reduction. Processing needs no output folder by
    default. Choose a folder when exporting, keeping a lossless checkpoint
    or saving a variant too large for automatic replay.
-3. **Review.** Inspect the results with colormap, gamma, and min/max sliders.
-   The display starts at the 1st and 99th percentiles. Choose **Raw** to use
-   fixed limits in array units or **Reset** to restore the display. Compatible
+3. **Review.** Use the colormap and intensity controls above the image.
+   In both Process and Review, drag the sliders or type a value beside
+   **Min**, **Max** or **Gamma** and press Enter. The initial range is the
+   1st to 99th percentile. Turn on **Fixed values** to enter image values
+   directly, including negative limits. Gamma accepts 0.1 to 5. **Reset**
+   restores percentile limits and gamma 1 and fits the view. Compatible
    products share the same intensity scale. Display controls affect appearance.
    Comparison is off after a new reduction completes.
    Enable it to choose a sample group and product independently on each side.
    Each image has a compact selector row; the sample selector appears when more
    than one group is available. Full names are available on hover. Use
    original/denoised transmission and their difference to check smoothing.
-   Drag the horizontal divider above the histogram/profile to resize that area
-   or collapse it to the bottom. **Plots** hides or restores the area, retaining
-   its last open height within the session. Plot visibility is saved in the
-   workspace. The charts start open in a new workspace.
-   Double-click an image to fit the complete image in its canvas.
-4. **Export.** Exports start in the folder of the first sample TIFF used in
-   the reduction, even if the workspace is saved elsewhere.
+   Double-click an image to fit it. **Ruler** adds a ruler.
 
-   - **Analyze & export figures…** in Review or Export lists the displayed
-     panes first, then the remaining groups and products. Drag a rectangle
-     to measure a mean or summed X/Y profile. **Image area** selects the full
+   In the right column, **Measure** shows one plot at a time. Drag or resize
+   the cyan signal and amber reference boxes on either image. **Full image**
+   expands the signal to the entire detector area retained after cropping.
+   Select a horizontal or vertical profile to average or sum pixels, or select
+   a histogram for the distribution of signal values. Detector coordinates
+   include the crop offset. **Sample-specific boxes** keeps separate regions for
+   the selected sample. Turn off **Measure regions** to hide both boxes.
+
+   The table compares the signal and reference means using finite pixels.
+   Contrast is the mean difference divided by the reference mean, in percent.
+   Contrast / noise divides the absolute difference by the root mean square
+   of the two sample standard deviations. A dash marks an undefined result.
+   Plot contrast / noise across samples and select a point to see that sample.
+
+   In the same column, **Export** starts in the folder of the first sample TIFF
+   used in the reduction, even if the workspace is saved elsewhere.
+
+   - In Compare mode, choose the left or right image. The current cyan box
+     defines the profile ROI. With regions off the profile spans the full
+     image. **Image area** selects the full
      image, just that ROI, or a custom crop. The separate outline and profile
      option adds the measurement to a figure. **Save TIFF or profile CSV…**
      preserves numeric image data or writes the profile with coordinates.
-   - Choose **Save one figure…** or **Save all sample figures** for PNG,
+   - Choose **Save styled figure…** or **Save figures for all samples…** for PNG,
      PDF or SVG. A batch uses the selected product, color map, intensity
      limits and image area for every available sample. The default title
      follows each sample. A custom title repeats across the batch. Each
@@ -127,8 +141,10 @@
    - **Export processed TIFFs…** selects scientific products and metadata.
      **Create neutron_imaging_export folder** is off by default. Product
      subfolders are independent and on by default. Clear both to save directly
-     in the chosen directory. **Save displayed TIFF…** writes the right image.
-     Both paths preserve the data before display contrast and gamma.
+     in the chosen directory. All TIFFs preserve the values before display
+     contrast and gamma.
+   - **Save measurements or plot…** saves the active measurement as a CSV
+     or its graph as a PNG. In Compare mode this includes both profile traces.
 
 The processing order is crop every role → merge → matched raw outlier filtering
 → optional white-field alignment → normalization with optional dose scaling → optional normalized outlier
@@ -163,7 +179,7 @@ disk space. The optional **Also save a separate latest result** setting
 stores an extra copy under the selected reductions folder. Named projects
 using that option reference an immutable copy in `reductions/saved/`.
 
-Review and Export reopen completed checkpoints without repeating the
+Review reopens completed checkpoints without repeating the
 reduction. Editing steps, incomplete workflows and refreshing directories
 still need the original TIFFs. Temporary previews stay in the running
 session. Older projects with a recipe alone may verify and reprocess small

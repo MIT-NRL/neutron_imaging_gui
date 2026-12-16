@@ -712,12 +712,11 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         self._bind(self.denoise_combo, "pipeline", "denoising")
         form.addRow("Method", self.denoise_combo)
         layout.addWidget(group)
-        layout.addWidget(
-            label(
-                "Demo preview illustrates the comparison workflow; it does not execute these algorithms.",
-                muted=True,
-            )
+        self.preparation_help = label(
+            "Demo preview illustrates the comparison workflow; it does not execute these algorithms.",
+            muted=True,
         )
+        layout.addWidget(self.preparation_help)
         layout.addStretch()
         self.method_preview_button = button(
             "Preview demo method", self.preview_method, primary=True, symbol="play"
@@ -826,7 +825,8 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         self.voxel_spin = decimal(0.05, 0.00001, 100, decimals=5, step=0.001, suffix=" mm")
         self._bind(self.voxel_spin, "reconstruction", "voxel_size_mm")
         form.addRow("Voxel size", self.voxel_spin)
-        form.addRow(label("Demo volume · 192 × 192 × 96", muted=True))
+        self.volume_dimensions_note = label("Demo volume · 192 × 192 × 96", muted=True)
+        form.addRow(self.volume_dimensions_note)
         layout.addWidget(group)
         advanced = QtWidgets.QGroupBox("Advanced resources")
         advanced.setCheckable(True)
@@ -851,12 +851,11 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         self.resource_panel.hide()
         advanced.toggled.connect(self.resource_panel.setVisible)
         layout.addWidget(advanced)
-        layout.addWidget(
-            label(
-                "Interface simulation only. No Slurm job or reconstruction will be started.",
-                muted=True,
-            )
+        self.run_help = label(
+            "Interface simulation only. No Slurm job or reconstruction will be started.",
+            muted=True,
         )
+        layout.addWidget(self.run_help)
         layout.addStretch()
         self.simulate_button = button(
             "Simulate reconstruction", self.simulate_reconstruction, primary=True, symbol="play"
@@ -873,12 +872,11 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         layout.addWidget(
             button("Fit volume views", lambda: [c.fit() for c in self.volume_panel.canvases])
         )
-        layout.addWidget(
-            label(
-                "Demo volume is generated in memory. Real volume loading and quantitative export will be connected with the backend.",
-                muted=True,
-            )
+        self.results_help = label(
+            "Demo volume is generated in memory. Real volume loading and quantitative export will be connected with the backend.",
+            muted=True,
         )
+        layout.addWidget(self.results_help)
         layout.addStretch()
         self.export_volume_button = button(
             "Export demo axial slice…", self.export_volume_slice, primary=True)
@@ -1002,14 +1000,13 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         stage = self.stage
         if stage == "Dataset":
             page, inspector, heading = self.data_page, self.data_inspector, "Dataset and references"
-        elif stage in ("Process", "Review", "Export"):
+        elif stage in ("Process", "Review"):
             page, inspector, heading = (
                 self.image_page,
                 self.image_inspector,
                 {
                     "Process": "Process radiographs",
-                    "Review": "Review radiographs",
-                    "Export": "Review and export",
+                    "Review": "Review and export",
                 }[stage],
             )
             if self.session["demo"]:

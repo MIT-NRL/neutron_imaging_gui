@@ -50,7 +50,8 @@ class WorkspaceSessionTests(unittest.TestCase):
     def test_old_processing_stages_migrate_without_changing_settings(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "legacy.json"
-            for stage in ("References", "Normalize"):
+            for stage in ("References", "Normalize", "Export"):
+                destination = "Review" if stage == "Export" else "Process"
                 session = default_session()
                 session["mode"] = "Radiography"
                 session["stages"]["Radiography"] = stage
@@ -58,9 +59,9 @@ class WorkspaceSessionTests(unittest.TestCase):
                 session["display"]["show_plots"] = False
                 path.write_text(json.dumps(session))
                 restored = load_session(path)
-                self.assertEqual(restored["stages"]["Radiography"], "Process")
+                self.assertEqual(restored["stages"]["Radiography"], destination)
                 expected = copy.deepcopy(session)
-                expected["stages"]["Radiography"] = "Process"
+                expected["stages"]["Radiography"] = destination
                 self.assertEqual(restored, expected)
                 save_session(session, path)
                 self.assertEqual(load_session(path), expected)
