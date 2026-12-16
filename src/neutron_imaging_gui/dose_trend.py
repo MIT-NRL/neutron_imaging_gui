@@ -8,7 +8,7 @@ import numpy as np
 import tifffile
 
 from .processing import DoseRegionError, _check_cancelled, _dose_roi_slice
-from .radiography_stages import _identity, _source_stamp, process_radiography_stage
+from .radiography_stages import RadiographyStageResult, _identity, _source_stamp, process_radiography_stage
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,15 @@ class DoseTrend:
     after: np.ndarray | None
     power: dict[str, np.ndarray]
     errors: dict[str, str]
+    views: dict[str, RadiographyStageResult]
+
+    def cached_view(self, config, group):
+        if group not in self.views:
+            return None
+        paths = (*config.sample_files, *config.white_files, *config.dark_files)
+        if self.identity == _identity(asdict(config), _source_stamp(paths)):
+            return self.views[group]
+        return None
 
 
 def _power_values(key, value):
@@ -96,6 +105,9 @@ def preview_dose(config, sample, cache, previous=None, progress=None, cancel_eve
     after = np.full(size, np.nan) if config.dose_normalization else None
     power = {}
     errors = {}
+    views = {}
+    # Only the reduced display images are retained, never the native planes.
+    remaining = min(112, (config.max_memory_mb or 1024) / 32) * 1024**2
     for index, (name, files) in enumerate(groups.items()):
         _check_cancelled(cancel_event)
         if progress:
@@ -119,10 +131,14 @@ def preview_dose(config, sample, cache, previous=None, progress=None, cancel_eve
             result = process_radiography_stage(replace(config, dose_normalization=False), "dose",
                                                sample=name, cache=cache, cancel_event=cancel_event)
             result = replace(result, message=str(exc))
+        size_bytes = result.before.nbytes + result.after.nbytes
+        if size_bytes <= remaining:
+            views[name] = replace(result, state=None)
+            remaining -= size_bytes
         if name == sample:
             selected = result
     if stamps != _source_stamp(paths):
         raise ValueError("A source TIFF changed during dose processing. Please retry.")
     if progress:
         progress("dose", size, size, "Dose trend ready")
-    return selected, DoseTrend(identity, tuple(groups), before, after, power, errors)
+    return selected, DoseTrend(identity, tuple(groups), before, after, power, errors, views)

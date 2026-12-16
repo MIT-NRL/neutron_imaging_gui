@@ -284,8 +284,6 @@ class DoseEditor(QtCore.QObject):
         self._changed()
 
     def _changed(self):
-        self.trend = None
         self.window.mark_dirty()
-        self.window._apply_live_state()
+        self.panel.dose_edited()
         self.show(self.grid)
-        self.panel._schedule()

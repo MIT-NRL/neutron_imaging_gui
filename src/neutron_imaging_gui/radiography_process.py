@@ -1,7 +1,7 @@
 """Step-by-step radiography processing and saved reduction comparisons."""
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -121,6 +121,7 @@ class _StagePreview:
     settings: dict | None
     outlier_map: np.ndarray | None
     alignment_views: tuple | None
+    input_only: bool = False
 
     @classmethod
     def from_result(cls, result, settings):
@@ -130,7 +131,7 @@ class _StagePreview:
             (result.before_shape, result.before_origin, result.before_stride),
             (result.after_shape, result.after_origin, result.after_stride),
             result.comparable, result.message, settings, getattr(result, "outlier_map", None),
-            getattr(result, "alignment_views", None),
+            getattr(result, "alignment_views", None), getattr(result, "input_only", False),
         )
 
     @property
@@ -237,6 +238,9 @@ class RadiographyProcess:
         self._visible_comparison = None
         self._busy = False
         self.completed = set()
+        self.tested = set()
+        self._pending_sample = False
+        self._align_preview = False
         self._dose_view = None
 
         self.page = QtWidgets.QWidget()
@@ -244,10 +248,10 @@ class RadiographyProcess:
         self.mode = QtWidgets.QComboBox()
         self.mode.setAccessibleName("Radiography processing mode")
         self.mode.addItems(["Step by step", "Configure all steps"])
-        self.mode.setToolTip("Preview each step on entry, or set up the entire recipe before processing.")
+        self.mode.setToolTip("Inspect each input before processing, or set up the entire recipe first.")
         self.timer = QtCore.QTimer(self.page)
         self.timer.setSingleShot(True)
-        self.timer.timeout.connect(self._preview)
+        self.timer.timeout.connect(self._browse)
         self.mode.currentIndexChanged.connect(self._section_changed)
         self.tabs = QtWidgets.QTabBar()
         self.tabs.setAccessibleName("Radiography processing steps")
@@ -293,6 +297,12 @@ class RadiographyProcess:
         self.slider.valueChanged.connect(self.sample.setCurrentIndex)
         scrub.addWidget(self.position)
         scrub.addWidget(self.slider, 1)
+        self.previous_sample = QtWidgets.QPushButton("‹ Previous")
+        self.next_sample = QtWidgets.QPushButton("Next ›")
+        for widget, delta in ((self.previous_sample, -1), (self.next_sample, 1)):
+            widget.setToolTip("Previous sample" if delta < 0 else "Next sample")
+            widget.clicked.connect(lambda _, n=delta: self.slider.setValue(self.slider.value() + n))
+            scrub.addWidget(widget)
         layout.addWidget(self.scrubber)
         self.body = QtWidgets.QStackedWidget()
         step = QtWidgets.QWidget()
@@ -315,9 +325,9 @@ class RadiographyProcess:
         self.preview_step.setProperty("primary", False)
         self.preview_step.setToolTip("Run through this step for the selected group or reference.")
         self.preview_step.clicked.connect(self._preview)
-        self.process_step = QtWidgets.QPushButton("Process and continue", self.page)
+        self.process_step = QtWidgets.QPushButton("Process all", self.page)
         self.process_step.setProperty("primary", True)
-        self.process_step.setToolTip("Apply through this step to every group, then advance.")
+        self.process_step.setToolTip("Process every sample and stay here to inspect the results.")
         self.process_step.clicked.connect(self._process_step)
         self.next_step = QtWidgets.QPushButton("Next step", self.page)
         self.next_step.clicked.connect(self._continue_settings)
@@ -443,8 +453,32 @@ class RadiographyProcess:
     def open_step(self, stage):
         self.tabs.setCurrentIndex(tuple(_STEPS).index(stage))
 
+    def _skipped(self, stage):
+        w = self.window
+        return {
+            "crop": not w.radio_crop_check.isChecked(),
+            "raw_filter": not w.raw_filter_check.isChecked(),
+            "alignment": not self.alignment.enabled_check.isChecked(),
+            "dose": not w.dose_check.isChecked(),
+            "normalized_filter": not w.normalized_filter_check.isChecked(),
+            "denoise": w.radiography_denoise_method.currentData() in (None, "none"),
+        }.get(stage, False)
+
+    def _last(self, stage):
+        return stage == ("attenuation" if self.window._radio_normalizes() else "raw_filter")
+
     def _continue_settings(self):
-        if self.selected_stage() == "crop" and not self.crop_row.isHidden():
+        self.timer.stop()
+        stage = self.selected_stage()
+        if self.mode.currentIndex() == 0 and self._last(stage) and not self._unavailable_reason(stage):
+            if stage in self.completed and self.window._live_result is not None:
+                self.window.set_stage("Review", "Radiography")
+                self.window.refresh_images()
+                self.window._restore_roi_rectangle()
+            else:
+                self.window.run_radiography()
+            return
+        if stage == "crop" and self.mode.currentIndex() != 0 and not self.crop_row.isHidden():
             if not self.apply_crop(preview=False):
                 return
         self.tabs.setCurrentIndex(self._next_index)
@@ -454,45 +488,91 @@ class RadiographyProcess:
         stage = self.selected_stage()
         if stage == "crop" and not self.crop_row.isHidden() and not self.apply_crop(preview=False):
             return
-        if stage == "attenuation" or (stage == "raw_filter" and not self.window._radio_normalizes()):
-            self.window.run_radiography()
+        if self._last(stage):
+            self.window.run_radiography(inspect=True)
         else:
             self.window.preview_radiography_step(stage, self.comparison(), advance=True)
-
-    def continue_after(self, stage):
-        self.completed = set(tuple(_STEPS)[1:tuple(_STEPS).index(stage)+1])
-        self.tabs.setCurrentIndex(self._next_index)
 
     def completed_all(self):
         self.timer.stop()
         self.completed = set(_STEPS) - {"summary"} if self.window._radio_normalizes() else set(_REFERENCE_STEPS)
 
+    def completed_through(self, stage):
+        steps = tuple(_STEPS)
+        self.completed.update(steps[1:steps.index(stage) + 1])
+
+    def invalidate(self, stage):
+        stages = tuple(_STEPS)
+        affected = set(stages[stages.index(stage):])
+        self.completed.difference_update(affected)
+        self.tested = {key for key in self.tested if key[1] not in affected}
+        if "dose" in affected:
+            self.dose.trend = None
+            self.dose.chart.data = None
+            self.dose.chart.hide()
+        for key in list(self._history):
+            if key[0] in affected and key[0] != stage:
+                del self._history[key]
+
     def settings_changed(self, *_):
         w = self.window
-        if (w._live_ready and not w._updating and w.mode == "Radiography"
-                and w.stage == "Process" and (self.mode.currentIndex() == 0 or self.selected_stage() == "dose")):
-            self._schedule()
+        if w._live_ready and not w._updating and w.mode == "Radiography" and w.stage == "Process":
+            self.invalidate(self.selected_stage())
+            self._configure_step()
 
     def _schedule(self, *_):
         self.timer.stop()
+        self._align_preview = False
         stage = self.selected_stage()
-        if stage != "summary" and (self.mode.currentIndex() == 0 or stage in self.completed or stage in {"crop", "dose"}):
-            self.timer.start(90 if stage == "dose" else 200)
+        if stage == "summary":
+            self._pending_sample = False
+        elif self.mode.currentIndex() == 0 or stage in self.completed or stage in {"crop", "dose"}:
+            self.timer.start(65 if self._pending_sample else 140)
+        elif self._pending_sample:
+            self._pending_sample = False
+            self._show_comparison()
 
     def _alignment_changed(self):
-        if self.selected_stage() == "alignment":
+        if self.selected_stage() == "alignment" and not self.window._updating:
+            self.invalidate("alignment")
+            self._align_preview = True
             self.timer.start(200)
+
+    def _browse(self):
+        self.timer.stop()
+        stage = self.selected_stage()
+        if self._align_preview and stage == "alignment":
+            self._align_preview = False
+            self._preview()
+            return
+        if (self.window.stage != "Process" or self.window.mode != "Radiography"
+                or stage == "summary" or not self.preview_step.isEnabled()):
+            return
+        group = self.sample.currentText()
+        ready = stage in self.completed or (group, stage, self.comparison()) in self.tested
+        # Only build the upstream input until the operator requests this operation.
+        self.window.preview_radiography_step(stage, self.comparison(), input_only=not ready,
+                                              browsing=self._pending_sample)
 
     def _preview(self):
         self.timer.stop()
+        self._align_preview = False
         w = self.window
         if (w.mode == "Radiography" and w.stage == "Process" and not w.session["demo"]
                 and self.selected_stage() != "summary" and self.preview_step.isEnabled()):
+            if self.selected_stage() == "crop" and not self.crop_row.isHidden():
+                if not self.apply_crop(preview=False):
+                    return
             w.preview_radiography_step(self.selected_stage(), self.comparison())
 
-    def _draw_crop(self, *_):
+    def _draw_crop(self, *_, sync=False):
         if self.crop_row.isHidden():
             return
+        if self._pending_sample:
+            return
+        if not sync:
+            self.invalidate("crop")
+            self.next_step.setEnabled(self.mode.currentIndex() != 0)
         stride = self._history["crop", self.comparison()][-1].before_grid[2]
         y, bottom, x, right = [spin.value() for spin in self.crop_fields]
         roi = self.canvases[0].roi
@@ -501,8 +581,10 @@ class RadiographyProcess:
             roi.setSize((max(1, right - x) / stride, max(1, bottom - y) / stride))
 
     def _read_crop(self, *_):
-        if self.crop_row.isHidden():
+        if self.crop_row.isHidden() or self._pending_sample:
             return
+        self.invalidate("crop")
+        self.next_step.setEnabled(self.mode.currentIndex() != 0)
         (h, w), _, stride = self._history["crop", self.comparison()][-1].before_grid
         roi = self.canvases[0].roi
         x, y = roi.pos()
@@ -513,16 +595,42 @@ class RadiographyProcess:
             with QtCore.QSignalBlocker(spin):
                 spin.setValue(value)
 
+    def toggle_crop(self, enabled):
+        """Keep the disabled rectangle out of all processing and portable settings."""
+        w = self.window
+        display = w.session["display"]
+        current = w.session["pipeline"].get("radiography_crop")
+        crop = None
+        if enabled:
+            crop = display.pop("radiography_crop_draft", None)
+        else:
+            draft = current
+            if not self.crop_row.isHidden():
+                y, bottom, x, right = [field.value() for field in self.crop_fields]
+                if bottom > y and right > x:
+                    height, width = self._history["crop", self.comparison()][-1].before_grid[0]
+                    draft = None if (y, bottom, x, right) == (0, height, 0, width) else [y, bottom, x, right]
+            if draft:
+                display["radiography_crop_draft"] = draft
+        self.invalidate("crop")
+        self.view_mode.setCurrentIndex(0)
+        w._set_detector_crop(crop, editing=enabled)
+        self._configure_step()
+        if current != crop:
+            self.timer.stop()
+            self.window.preview_radiography_step("crop", self.comparison())
+
     def apply_crop(self, *, reset=False, preview=True):
         if self._busy or self.selected_stage() != "crop":
             return
         records = self._history.get(("crop", self.comparison()))
         crop = None
-        if not reset:
+        if not reset and self.window.radio_crop_check.isChecked():
             if not records or self.view_mode.currentData() != "input":
                 self.view_mode.setCurrentIndex(0)
-                self._preview()
-                return
+                self.timer.stop()
+                self.window.preview_radiography_step("crop", self.comparison())
+                return False
             crop = tuple(spin.value() for spin in self.crop_fields)
             if crop[0] >= crop[1] or crop[2] >= crop[3]:
                 self.status.setText("Each crop end must be greater than its start.")
@@ -530,9 +638,12 @@ class RadiographyProcess:
             (h, w), _, _ = records[-1].before_grid
             if crop == (0, h, 0, w):
                 crop = None
-        self.window._set_detector_crop(crop)
+        if tuple(self.window.session["pipeline"].get("radiography_crop") or ()) != tuple(crop or ()):
+            self.invalidate("crop")
+        self.window._set_detector_crop(crop, editing=not reset and self.window.radio_crop_check.isChecked())
         if preview:
-            self._preview()
+            self.timer.stop()
+            self.window.preview_radiography_step("crop", self.comparison())
         return True
 
     def _spot_grid(self):
@@ -666,7 +777,11 @@ class RadiographyProcess:
         if self.dose.grid is not None:
             self._dose_view = self.dose.grid, self.canvases[0].view_box.targetRect()
         self.sample.setToolTip(self.sample.currentData(QtCore.Qt.ToolTipRole) or "Choose a sample group.")
-        self.clear_stage_results()
+        self._pending_sample = self.selected_stage() != "summary"
+        self._history.clear()
+        if self._pending_sample:
+            self.canvases[0].roi.setEnabled(False)
+            self.dose.row.setEnabled(False)
         self._configure_step()
         self._schedule()
 
@@ -679,6 +794,8 @@ class RadiographyProcess:
         with QtCore.QSignalBlocker(self.slider):
             self.slider.setRange(0, max(0, self.sample.count()-1))
             self.slider.setValue(max(0, self.sample.currentIndex()))
+        self.previous_sample.setEnabled(not self._busy and self.slider.value() > 0)
+        self.next_sample.setEnabled(not self._busy and self.slider.value() < self.slider.maximum())
         self.position.setText(f"Group {self.sample.currentIndex()+1} / {self.sample.count()}")
         # One selector keeps the same group when switching between a preview and a variant.
         row = self.variant_actions if summary else self.sample_header
@@ -687,22 +804,21 @@ class RadiographyProcess:
             self.sample.show()
         self.preview_step.setVisible(not summary)
         guided = self.mode.currentIndex() == 0
-        self.next_step.setVisible(summary or not guided)
+        counts_only = stage in _TRANSMISSION_STEPS | {"normalize"} and not self.window._radio_normalizes()
+        skipped = not summary and (counts_only or self._skipped(stage))
+        self.next_step.show()
+        self.process_step.setVisible(not summary and guided and not skipped)
         if summary:
             self._next_index = tuple(_STEPS).index("crop")
             self.next_step.setText("Start at Crop ▸")
-        self.process_step.setVisible(not summary and guided)
-        self.process_step.setText("Process and review" if stage == "attenuation" or
-                                  (stage == "raw_filter" and not self.window._radio_normalizes())
-                                  else "Process and continue")
-        if not summary:
-            following = tuple(_STEPS)[(self.tabs.currentIndex() + 1) % len(_STEPS)]
-            if stage == "raw_filter" and not self.window._radio_normalizes():
-                following = "normalize"
-            if stage == "normalize" and not self.window._radio_normalizes():
-                following = "summary"
-            self.next_step.setText(f"Continue · {_STEPS[following]} ▸")
-            self._next_index = tuple(_STEPS).index(following)
+        else:
+            self._next_index = (self.tabs.currentIndex() + 1) % len(_STEPS)
+            last = self._last(stage)
+            if last or counts_only:
+                self._next_index = 0
+            target = "Review" if last and guided else _STEPS[tuple(_STEPS)[self._next_index]]
+            action = "Skip" if skipped else "Continue"
+            self.next_step.setText(f"{action} · {target} ▸")
         source_visible = stage in _REFERENCE_STEPS and bool(self._references)
         self.source_label.setVisible(source_visible)
         self.source.setVisible(source_visible)
@@ -718,17 +834,22 @@ class RadiographyProcess:
                 self.source.setCurrentIndex(max(0, self.source.findData(previous)))
         enabled = bool(self.selected_files()[1]) and not self._busy
         self.source.setEnabled(enabled)
-        self.next_step.setEnabled(not self._busy and (not summary or enabled))
+        self.next_step.setEnabled(enabled and (summary or not guided or skipped or stage in self.completed))
         unavailable = self._unavailable_reason(stage)
         self.preview_step.setEnabled(enabled and not unavailable)
         self.process_step.setEnabled(enabled and not unavailable)
         if summary:
             self._refresh_summary()
-        else:
+        elif not self._pending_sample:
             self._show_comparison()
 
     def clear_stage_results(self):
         self.timer.stop()
+        self._pending_sample = False
+        self.completed.clear()
+        self.tested.clear()
+        self.dose.trend = None
+        self.dose.chart.data = None
         self.dose.close()
         self.crop_row.hide()
         self._history.clear()
@@ -740,7 +861,14 @@ class RadiographyProcess:
         if sample != self.selected_files()[0]:
             return
         key = stage, comparison
+        self._pending_sample = False
+        self.canvases[0].roi.setEnabled(not self._busy)
+        self.dose.row.setEnabled(not self._busy)
+        if not getattr(result, "input_only", False):
+            self.tested.add((sample, stage, comparison))
         earlier = self._history.pop(key, ())
+        if earlier and earlier[-1].input_only:
+            earlier = earlier[:-1]
         # Repeating a preview should preserve the previous alternative.
         if (earlier and settings is not None and earlier[-1].settings == settings
                 and earlier[-1].input_identity == result.input_identity):
@@ -851,18 +979,20 @@ class RadiographyProcess:
         self.view_mode.setEnabled(not unavailable)
         self.use_previous.setVisible(viewed and not unavailable)
         self.use_previous.setEnabled(bool(viewed and same_input and prior.settings is not None and not self._busy))
-        display_key = (key, id(current), id(prior), viewed, unavailable)
+        cropping = key[0] == "crop" and self.window.radio_crop_check.isChecked()
+        display_key = (key, id(current), id(prior), viewed, unavailable, cropping)
         if display_key == self._visible_comparison:
             return
         self._visible_comparison = display_key
         self._show_spots()
-        self.canvases[1].show()
+        self.canvases[1].setVisible(not current or viewed or not current.input_only)
         if key[0] != "dose":
             self._dose_view = None
         self.scrubber.setVisible(key[0] != "summary" and self.sample.count() > 1 and key[1] == "sample")
-        self.dose.close()
+        if key[0] != "dose" or viewed or current is None or unavailable:
+            self.dose.close()
+            self.canvases[0].set_roi_visible(False)
         self.crop_row.hide()
-        self.canvases[0].set_roi_visible(False)
         self.norm_row.hide()
         for canvas in self.norm_canvases:
             canvas.set_image(None)
@@ -930,7 +1060,7 @@ class RadiographyProcess:
                                     titles=titles, comparable=comparable, outlier_map=flags,
                                     shared_scale=not viewed and key[0] in {"crop", "dose"})
         self.display.show()
-        if not viewed and left is right and key[0] not in {"crop", "merge"}:
+        if not viewed and (current.input_only or (left is right and key[0] not in {"crop", "merge"})):
             self.canvases[1].hide()
         if key[0] == "dose" and not viewed:
             self.dose.show(current.before_grid)
@@ -939,7 +1069,11 @@ class RadiographyProcess:
                 if grid == current.before_grid:
                     self.canvases[0].view_box.setRange(rect, padding=0)
                 self._dose_view = None
-        if key[0] == "crop" and not viewed:
+        if key[0] == "crop" and not viewed and not cropping:
+            self.canvases[1].hide()
+            self.status.setText("Crop disabled · all images use the full detector.")
+            return
+        if cropping and not viewed:
             canvas = self.canvases[0]
             canvas.set_roi_visible(True)
             (h, w), (y, x), _ = current.after_grid
@@ -950,14 +1084,32 @@ class RadiographyProcess:
                     field.setRange(i % 2, limit - 1 + i % 2)
                     field.setValue(value)
             self.crop_row.show()
-            self._draw_crop()
+            self._draw_crop(sync=True)
         status = "Preview"
+        if cropping and not viewed and current.before_grid == current.after_grid:
+            self.status.setText("Adjust the rectangle, then apply it or continue to Merge.")
+            return
         details = current.message or ("Computed −ln(T) from final transmission." if key[0] == "attenuation" else "")
         if details:
             status += f" · {details}"
         if viewed and not comparable:
             status += " · A signed difference requires the same upstream input and detector grid."
         self.status.setText(status)
+
+    def dose_edited(self):
+        self.timer.stop()
+        self.invalidate("dose")
+        key = ("dose", "sample")
+        records = self._history.get(key)
+        if records:
+            item = records[-1]
+            self._history[key] = (replace(item, after=item.before, after_grid=item.before_grid,
+                                           input_only=True, message="ROI changed · preview or process all."),)
+            self._visible_comparison = None
+        self.canvases[1].hide()
+        self.status.setText("ROI changed · Preview step for this sample or Process all for the trend.")
+        self.next_step.setEnabled(self.mode.currentIndex() != 0 or self._skipped("dose"))
+        self.window.stage_docks.sync_process_actions()
 
     def _use_previous(self):
         records = self._history.get((self.selected_stage(), self.comparison()), ())

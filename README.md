@@ -31,10 +31,9 @@ conda run --no-capture-output -n tomopy python run_gui.py
 The workspace starts empty and runs processing when requested. Radiography
 can merge and filter sample TIFFs alone, normalize with white fields, or apply
 both white and dark corrections. **Merged counts only** skips normalization even
-when references are loaded. Radiography keeps results in memory by default.
-For small inputs, reopening a saved workspace verifies and reprocesses the
-original TIFFs. Select **Keep latest result on disk for reopening** to save a
-lossless copy independent of the raw files.
+when references are loaded. Saving a named workspace also keeps a lossless
+checkpoint of completed radiography results. Keep the sibling `.results`
+directory with the project so Review can reopen without processing.
 MAD adaptive is the default merge. Tomography
 supports lossless Zarr v3 stages, advanced preprocessing, measured center/roll,
 actual top/middle/bottom reconstruction trials, and LEAP volume jobs locally or
@@ -84,7 +83,8 @@ load or save processing settings, or choose **Process dataset** to run all group
 with temporary disk storage. By default, repeated exposures share a sample name and scan UID.
 **Same name across UIDs** combines scans of the same sample.
 Choose **Configure all steps** to set up the full recipe, or **Step by step**
-to preview the selected group and **Process and continue** for all groups.
+to test the selected group with **Preview step**. **Process all** stays on the
+current tab for inspection. Choose **Continue** or skip a disabled step.
 Return to earlier tabs to inspect each result. Crop directly on the detector image.
 Optional **Align** uses shared detector defects to shift the merged white field
 for each sample before normalization. In **Dose**, draw an open-beam ROI on
@@ -94,7 +94,7 @@ adjust its position for individual samples.
 signed difference when the sample exposures and detector grids match.
 In Review, each image has its own sample and product selector
 and comparable images share the percentile or raw intensity controls.
-**Analyze and export…** measures an ROI profile and exports figures (PNG, PDF,
+**Analyze & export figures…** measures an ROI profile and exports figures (PNG, PDF,
 SVG), raw TIFF or profile CSV. The batch export remains available.
 See [radiography workflow](docs/radiography-workflow.md).
 All 45 uploaded iPod radiography TIFFs passed cropped native-resolution reduction,
@@ -106,10 +106,10 @@ Local run data defaults to `runs/`; both `runs/` and optional generated
 In **Tomography → Dataset**, use **Estimate checkpoint storage…** to see the sizes
 of projection stages, restart slabs, and the assembled volume before running.
 Returning to earlier preparation settings reuses their run directory.
-Use **File → Open workspace** or `--project workspace.nig.json` to restore your
+Use **File → Open workspace** or `--project workspace.json` to restore your
 workflow and its saved results. The workspace file points to checkpoints on disk,
 including saved Prepare stages, geometry previews, trials and reconstructed
-volumes. With **Keep latest result on disk for reopening** enabled, saving the
+volumes. With **Also save a separate latest result** enabled, saving the
 workspace preserves that reduction under `reductions/saved/`, so a later
 reduction can update the latest cache while earlier workspaces retain their
 results. Keep the referenced run folders available when reopening.

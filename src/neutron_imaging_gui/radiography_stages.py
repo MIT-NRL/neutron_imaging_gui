@@ -70,6 +70,7 @@ class RadiographyStageResult:
     after_stride: int
     outlier_map: np.ndarray | None = None
     alignment_views: tuple | None = None
+    input_only: bool = False
 
 
 def _identity(*value):
@@ -301,7 +302,12 @@ class _StageWork:
             self.origin, before_stride, after_stride, outlier_map,
         )
 
-    def run(self):
+    def _input(self, image, title, identity):
+        result = self._result(image, image, title, "", identity, comparable=False,
+                              message="Input ready · Preview step for this group or process all groups.")
+        return replace(result, input_only=True)
+
+    def run(self, *, input_only=False):
         stage, role, config = self.stage, self.role, self.config
         if stage == "crop":
             before = self._first_image(role, full=True)
@@ -315,7 +321,12 @@ class _StageWork:
                 comparable=before.shape == after.shape, before_origin=(0, 0),
             )
         if stage in ("merge", "raw_filter"):
+            if input_only and stage == "merge":
+                return self._input(self._first_image(role), f"Exposure 1 of {len(self.sources[role])}",
+                                   self._source_identity(role))
             merged = self._merged(role)
+            if input_only:
+                return self._input(merged.array, "Merged counts", merged.identity)
             if stage == "merge":
                 method = config.merge_method.replace("_", " ")
                 return self._result(
@@ -335,9 +346,11 @@ class _StageWork:
         if stage == "finish" and not config.normalize:
             return ImageProducts(self.sample, self.sources["sample"], sample.array, None, None)
 
+        if input_only and stage == "normalize":
+            return self._input(sample.array, "Sample counts before normalization", sample.identity)
         white = self._counts("white")
         original = white
-        if config.white_alignment:
+        if config.white_alignment and not (input_only and stage == "alignment"):
             white = self._aligned(sample, original)
         dark = self._counts("dark") if self.sources["dark"] else None
         if stage == "finish":
@@ -349,11 +362,11 @@ class _StageWork:
                 sample, original, dark, baseline=bool(config.white_alignment),
             ).array)[0]
             shifted = None
-            if config.white_alignment:
+            if config.white_alignment and not input_only:
                 shifted = _preview(self._normalized(sample, white, dark).array)[0]
             result = self._result(
-                original.array, white.array if config.white_alignment else sample.array,
-                "White field", "Aligned white field" if config.white_alignment else "Sample counts",
+                original.array, white.array if shifted is not None else sample.array,
+                "White field", "Aligned white field" if shifted is not None else "Sample counts",
                 identity, comparable=bool(config.white_alignment),
                 message=white.message or "Click a shared dark spot on the white field to align each group.",
             )
@@ -367,7 +380,11 @@ class _StageWork:
             shift = f" · {white.message}" if config.white_alignment else ""
             return self._result(sample.array, normalized.array, counts, "Normalized transmission",
                                 normalized.identity, message=f"T = {formula}{shift}", comparable=False)
+        if input_only and stage == "dose":
+            return self._input(normalized.array, "Transmission before dose", normalized.identity)
         transmission = self._normalized(sample, white, dark, dose=True) if dose else normalized
+        if input_only and stage == "normalized_filter":
+            return self._input(transmission.array, "Transmission", transmission.identity)
         if stage == "dose":
             return self._result(normalized.array, transmission.array, "Transmission before dose", "Transmission after dose",
                                 normalized.identity, message=transmission.message or "Dose correction is disabled.")
@@ -391,6 +408,8 @@ class _StageWork:
             return self._result(transmission.array, filtered.array, "Transmission", "Outlier-filtered transmission",
                                 transmission.identity, message=message)
 
+        if input_only and stage == "denoise":
+            return self._input(filtered.array, "Transmission before denoising", filtered.identity)
         denoised = filtered
         if config.denoise_method != "none":
             def denoise():
@@ -409,6 +428,9 @@ class _StageWork:
             return self._result(filtered.array, denoised.array, "Transmission before denoising", "Denoised transmission",
                                 filtered.identity, message=message)
 
+        if input_only and stage == "attenuation":
+            title = "Denoised transmission" if denoised is not filtered else "Transmission"
+            return self._input(denoised.array, title, denoised.identity)
         attenuation = None
         if config.calculate_attenuation:
             def attenuate():
@@ -442,6 +464,7 @@ class _StageWork:
 
 def process_radiography_stage(
     config: ReductionConfig, stage, *, sample=None, comparison="sample", state=None, progress=None, cancel_event=None, cache=None,
+    input_only=False,
 ):
     """Evaluate a selected step for one sample group and return bounded before/after views."""
     if stage not in RADIOGRAPHY_STAGES:
@@ -461,7 +484,7 @@ def process_radiography_stage(
         sources = {role: sources[role]}
         if not sources[role]:
             raise ValueError(f"Select at least one {_ROLE_NAMES[role]} exposure.")
-    return _StageWork(runtime, stage, sample, role, sources, state, progress, cancel_event, cache).run()
+    return _StageWork(runtime, stage, sample, role, sources, state, progress, cancel_event, cache).run(input_only=input_only)
 
 def process_all_groups(config, stage, cache, progress=None, cancel_event=None):
     """Advance the recipe with one active group and reusable native planes.

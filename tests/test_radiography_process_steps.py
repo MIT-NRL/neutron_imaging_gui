@@ -20,10 +20,13 @@ def step_panel():
         views=QtWidgets.QStackedWidget(),
         radio_grouping=QtWidgets.QComboBox(), radio_group_summary=QtWidgets.QLabel(), expert_toggle=QtWidgets.QCheckBox(),
         _radio_dose_widgets=[QtWidgets.QCheckBox()],
+        radio_crop_check=QtWidgets.QCheckBox(), raw_filter_check=QtWidgets.QCheckBox(),
+        normalized_filter_check=QtWidgets.QCheckBox(), dose_check=QtWidgets.QCheckBox(),
+        radiography_denoise_method=QtWidgets.QComboBox(),
         _radio_normalizes=lambda: True,
         test_radiography_settings=lambda: None,
         compare_radiography_variants=lambda: None,
-        preview_radiography_step=lambda *_: None,
+        preview_radiography_step=lambda *_, **kwargs: None,
         load_radiography_settings=lambda: None,
         save_radiography_settings=lambda: None,
         use_radiography_step_settings=lambda *_: None,
@@ -113,6 +116,8 @@ def test_repeating_preview_keeps_the_previous_candidate(step_panel):
     panel.summary.itemWidget(panel.summary.topLevelItem(1), 2).click()
     assert panel.selected_stage() == "merge"
     _open_step(panel, "attenuation")
+    assert not panel.next_step.isEnabled()
+    panel.mode.setCurrentIndex(1)
     panel.next_step.click()
     assert panel.selected_stage() == "summary"
 

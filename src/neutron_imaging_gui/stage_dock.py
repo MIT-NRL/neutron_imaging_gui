@@ -178,7 +178,7 @@ class StageDocks:
         w.reduce_button.setVisible(summary)
         note = self.radiography_status["Process"]
         if not summary:
-            note.setText("Preview one group or process all groups through this step."
+            note.setText("Preview one group. Process all, inspect each result, then continue."
                          if w.radiography_process.mode.currentIndex() == 0 else
                          "Configure each tab, then process all groups in Overview.")
         elif not w.session["sources"]["projections"]:

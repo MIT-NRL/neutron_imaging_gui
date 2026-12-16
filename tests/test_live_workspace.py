@@ -696,6 +696,51 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertIsNone(w._live_task)
         self.assertIs(w._live_result, result)
 
+    def test_radiography_optional_crop_restores_bounds_and_skips_in_both_modes(self):
+        w = self.window
+        w.add_source_paths("white", [self.write("white.tif", 100)])
+        w.add_source_paths("projections", [self.write("one.tif", 25), self.write("two.tif", 50)])
+        w.set_stage("Process", "Radiography")
+        panel = self.select_radiography_step("crop")
+        panel.preview_step.click()
+        self.wait_for_task()
+        self.assertFalse(w.radio_crop_check.isChecked())
+        self.assertFalse(panel.canvases[0].roi.isVisible())
+        w.radio_crop_check.click()
+        for field, value in zip(panel.crop_fields, (2, 22, 3, 20)):
+            field.setValue(value)
+        w.radio_crop_button.click()
+        self.wait_for_task()
+        self.assertEqual(panel.canvases[1].image.shape, (20, 17))
+        saved = w._radiography_settings_snapshot()
+        w.radio_crop_check.click()
+        self.wait_for_task()
+        self.assertIsNone(w._radiography_settings_snapshot()["pipeline"]["radiography_crop"])
+        self.assertTrue(panel.crop_row.isHidden())
+        self.assertTrue(panel.canvases[1].isHidden())
+        self.assertFalse(w.radio_crop_button.isEnabled())
+        panel.next_step.click()
+        self.assertEqual(panel.selected_stage(), "merge")
+        panel.timer.stop()
+        panel.mode.setCurrentIndex(1)
+        self.select_radiography_step("crop")
+        panel.preview_step.click()
+        self.wait_for_task()
+        w.radio_crop_check.click()
+        self.wait_for_task()
+        self.assertEqual(w._radiography_config()[0].crop, [2, 22, 3, 20])
+        self.assertEqual(panel.canvases[1].image.shape, (20, 17))
+        w.radio_crop_check.click()
+        self.wait_for_task()
+        panel.next_step.click()
+        w.run_radiography()
+        self.wait_for_task()
+        self.assertIsNone(w._live_result.config.crop)
+        for product in w._live_result.products.values():
+            self.assertEqual(product.transmission.shape, (48, 64))
+        w._use_radiography_settings({"settings": saved})
+        self.assertTrue(w.radio_crop_check.isChecked())
+
     def test_guided_radiography_all_groups_and_backtracking(self):
         w = self.window
         w.add_source_paths("white", [self.write("white.tif", 100)])
@@ -712,18 +757,33 @@ class LiveWorkspaceTests(unittest.TestCase):
             self.assertIsNotNone(panel.canvases[0].image, w.live_status.text())
 
         automatic_preview()
+        self.assertFalse(w.radio_crop_check.isChecked())
+        self.assertTrue(panel.crop_row.isHidden())
+        w.radio_crop_check.click()
         self.assertFalse(panel.crop_row.isHidden())
         for field, value in zip(panel.crop_fields, (2, 22, 3, 20)):
             field.setValue(value)
         for step in ("crop", "merge", "raw_filter", "alignment", "normalize", "dose",
                      "normalized_filter", "denoise", "attenuation"):
             self.assertEqual(panel.selected_stage(), step, w.live_status.text())
-            panel.process_step.click()
-            self.wait_for_task()
+            automatic_preview()
+            if not panel.process_step.isHidden():
+                self.assertFalse(panel.next_step.isEnabled(), step)
+                panel.process_step.click()
+                self.wait_for_task()
+                self.assertEqual(panel.selected_stage(), step)
+            self.assertTrue(panel.next_step.isEnabled(), (step, w.live_status.text()))
             if step == "crop":
                 self.assertEqual(w.session["pipeline"]["radiography_crop"], [2, 22, 3, 20])
             if step == "merge":
                 self.assertIn(("two", "sample", "merge"), w._radiography_step_state)
+                panel.next_sample.click()
+                automatic_preview()
+                np.testing.assert_allclose(panel.canvases[1].image, 50)
+                panel.previous_sample.click()
+                automatic_preview()
+            panel.next_step.click()
+            self.wait_for_task()
         self.assertEqual(w.stage, "Review", w.live_status.text())
         self.assertEqual(list(w._live_result.products), ["one", "two"])
         w.set_stage("Process", "Radiography")
@@ -1039,6 +1099,62 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertIsNone(w._dataset)
         self.assertIsNotNone(w._live_result)
         np.testing.assert_allclose(w.image_b.image, 0.5)
+
+    def test_radiography_refresh_remembers_folder_and_excludes_exported_files(self):
+        w = self.window
+        self.write("WhiteField.tif", 100)
+        self.write("part.tif", 70)
+        w.import_dataset_folder(self.root)
+        self.wait_for_task()
+        with mock.patch.object(QtWidgets.QFileDialog, "getExistingDirectory", return_value="") as picker:
+            w.choose_dataset_folder()
+            self.assertEqual(picker.call_args.args[2], str(self.root))
+            w.choose_folder("projections")
+            self.assertEqual(picker.call_args.args[2], str(self.root))
+        w.set_stage("Process", "Radiography")
+        w._set_detector_crop([1, 20, 2, 26])
+        w.run_radiography()
+        self.wait_for_task()
+        result = w._live_result
+        w.set_stage("Dataset", "Radiography")
+        w.refresh_directory.click()
+        self.wait_for_task()
+        self.assertIs(w._live_result, result)
+        new = self.write("more.tif", 60)
+        white = self.write("WhiteField_0002.tif", 102)
+        self.write("more_transmission.tif", 40, description='{"schema":"neutron-imaging-gui/export-v1"}')
+        w.refresh_directory.click()
+        self.wait_for_task()
+        self.assertIn(new, w.session["sources"]["projections"])
+        self.assertEqual(len(w.session["sources"]["projections"]), 2)
+        self.assertIn(white, w.session["sources"]["white"])
+        self.assertEqual(w._radiography_config()[0].crop, [1, 20, 2, 26])
+        self.assertIsNone(w._live_result)
+
+    def test_radiography_named_save_without_suffix_reloads_without_sources(self):
+        w = self.window
+        sample = self.write("input.tif", 10)
+        w.add_source_paths("projections", [sample])
+        w.set_stage("Process", "Radiography")
+        w.run_radiography()
+        self.wait_for_task()
+        with mock.patch.object(QtWidgets.QFileDialog, "getSaveFileName",
+                               return_value=(str(self.root / "experiment"), "")):
+            self.assertTrue(w.save_workspace())
+        self.assertEqual(w.session_path, self.root / "experiment.json")
+        cache = Path(w.session["radiography_cache"])
+        self.assertEqual(cache.parent, self.root / "experiment.results")
+        self.assertTrue(w.save_workspace())
+        self.assertEqual(Path(w.session["radiography_cache"]), cache)
+        Path(sample).unlink()
+        moved = self.root / "moved"
+        moved.mkdir()
+        cache.parent.rename(moved / cache.parent.name)
+        target = w.session_path.rename(moved / w.session_path.name)
+        with mock.patch("neutron_imaging_gui.processing.replay_reduction", side_effect=AssertionError):
+            self.assertTrue(w.open_session_path(target))
+            self.wait_for_task()
+        np.testing.assert_array_equal(w.image_b.image, 10)
 
     def test_add_sample_folder_preserves_selected_sources_and_empty_import(self):
         white = self.write("WhiteField.tif", 100)
@@ -1503,11 +1619,17 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(panel.canvases[0].image.shape, (48, 64))
         panel.dose._place(1, 1, 5, 5)
         panel.dose.commit()
-        deadline = time.monotonic() + 5
-        while panel.timer.isActive() and time.monotonic() < deadline:
-            self.app.processEvents()
-            time.sleep(.005)
+        self.assertFalse(panel.timer.isActive())
+        self.assertIsNone(self.window._live_task)
+        self.assertIsNone(panel.dose.trend)
+        panel.preview_step.click()
         self.wait_for_task()
+        self.assertIsNone(panel.dose.trend)
+        self.assertIn(("other", "sample", "dose"), self.window._radiography_step_state)
+        self.assertNotIn(("sample", "sample", "dose"), self.window._radiography_step_state)
+        panel.process_step.click()
+        self.wait_for_task()
+        self.assertEqual(panel.selected_stage(), "dose")
         trend = panel.dose.trend
         np.testing.assert_allclose(trend.before, [1.5, 2])
         np.testing.assert_allclose(trend.after, [1, 1])
@@ -1516,9 +1638,10 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertTrue(curve.isVisible())
         np.testing.assert_allclose(curve.getData()[1], [np.nan, 5.4])
         self.assertIn("median 1.5", panel.dose.statistics.text())
-        panel.slider.setValue(1)
-        panel.preview_step.click()
-        self.wait_for_task()
+        with mock.patch.object(self.window, "_apply_live_state", side_effect=AssertionError("page refresh")):
+            panel.next_sample.click()
+            panel.timer.timeout.emit()
+            self.wait_for_task()
         self.assertIs(panel.dose.trend, trend)
         self.assertTrue(panel.canvases[0].roi.isVisible())
         self.assertEqual(panel.dose.chart.marker.value(), 2)
@@ -1702,7 +1825,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(dialog.options().categories, ("combined",))
         dialog.close()
 
-    def test_small_reduction_replaces_cache_and_reopens_from_verified_inputs(self):
+    def test_project_reopens_lossless_result_without_replaying_changed_inputs(self):
         w = self.window
         w.add_source_paths("projections", [self.write("part.tif", 12)])
         w.set_stage("Process", "Radiography")
@@ -1736,11 +1859,19 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertIsNotNone(w._live_result, w.live_status.text())
         self.assertEqual(w.stage, "Review")
         np.testing.assert_array_equal(w.image_b.image, 12)
-        self.write("part.tif", 44)
-        self.assertTrue(w.open_session_path(w.session_path))
+        legacy = json.loads(w.session_path.read_text())
+        legacy.pop("radiography_cache")
+        legacy_path = self.root / "legacy.nig.json"
+        legacy_path.write_text(json.dumps(legacy))
+        self.assertTrue(w.open_session_path(legacy_path))
         self.wait_for_task()
-        self.assertIsNone(w._live_result)
-        self.assertIn("Source TIFFs changed", w.live_status.text())
+        np.testing.assert_array_equal(w.image_b.image, 12)
+        self.write("part.tif", 44)
+        self.assertTrue(w.open_session_path(self.root / "memory-only.json"))
+        self.wait_for_task()
+        self.assertIsNotNone(w._live_result)
+        np.testing.assert_array_equal(w.image_b.image, 12)
+        self.assertTrue(Path(w.session["radiography_cache"]).is_dir())
 
     def test_radiography_runs_without_dark_and_displays_groups(self):
         white = self.write("white.tif", 100)

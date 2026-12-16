@@ -1355,16 +1355,26 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         self.refresh_images()
         self.log(f"Preview loaded · {Path(path).name} · {note}")
 
+    def _source_directory(self, role=None):
+        directories = self.session.get("source_directories", {})
+        paths = self.session["sources"].get(role, [])
+        for value in (directories.get(role), directories.get("dataset"),
+                      Path(paths[-1]).parent if paths else None, directories.get("last"),
+                      self._workspace_settings.value("workspace/import_folder", "", type=str)):
+            if value and Path(value).is_dir():
+                return Path(value)
+        return Path.home()
+
     def choose_files(self, role):
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, "Add TIFF images", str(Path.home()), "TIFF images (*.tif *.tiff *.TIF *.TIFF)"
+            self, "Add TIFF images", str(self._source_directory(role)), "TIFF images (*.tif *.tiff *.TIF *.TIFF)"
         )
         if paths:
             self.add_source_paths(role, paths)
 
     def choose_folder(self, role):
         folder = QtWidgets.QFileDialog.getExistingDirectory(
-            self, "Add TIFF folder", str(Path.home())
+            self, "Add TIFF folder", str(self._source_directory(role))
         )
         if folder:
             self.add_source_paths(role, [folder])
@@ -2098,15 +2108,21 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
             selected, _ = QtWidgets.QFileDialog.getSaveFileName(
                 self,
                 "Save workspace settings",
-                str(Path.home() / "workspace.nig.json"),
-                "Workspace (*.nig.json);;JSON (*.json)",
+                str(self._source_directory("projections") / "workspace.json"),
+                "Workspace (*.json)",
             )
             if not selected:
                 return False
             path = Path(selected)
+            if not path.suffix:
+                path = path.with_suffix(".json")
+                if path.exists():
+                    QtWidgets.QMessageBox.warning(self, "Workspace exists", "Select the existing JSON to replace it.")
+                    return False
         try:
             self._capture_workspace_state()
             path = path.expanduser().resolve()
+            self._prepare_named_save(path)
             save_session(self.session, path)
             self._named_workspace_saved(path)
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
@@ -2114,6 +2130,9 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
             return False
         self.log(f"Workspace settings saved: {self.session_path}")
         return True
+
+    def _prepare_named_save(self, path):
+        """Persist scientific products when the project has a permanent location."""
 
     def _named_workspace_saved(self, path):
         self._saved_workspace_revision = workspace_file_revision(path)
@@ -2141,6 +2160,7 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
             if self.session_path is not None:
                 path = self.session_path
                 try:
+                    self._prepare_named_save(path)
                     save_session(self.session, path, expected_revision=self._saved_workspace_revision)
                     self._named_workspace_saved(path)
                     self.statusBar().showMessage("Workspace autosaved", 2500)
@@ -2263,6 +2283,13 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         except (OSError, ValueError, TypeError) as exc:
             QtWidgets.QMessageBox.critical(self, "Workspace could not be opened", str(exc))
             return False
+        cache = session.get("radiography_cache")
+        if cache and not Path(cache).is_dir():
+            # A workspace and its sibling results directory may have moved together.
+            previous = Path(cache)
+            nearby = path.parent / previous.parent.name / previous.name
+            if previous.parent.name.endswith(".results") and nearby.is_dir():
+                session["radiography_cache"] = str(nearby)
         self._replace_session(session, demo=session["demo"])
         if recovery:
             self._recovery_path = path

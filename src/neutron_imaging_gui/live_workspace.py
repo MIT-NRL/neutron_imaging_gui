@@ -278,6 +278,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             box.currentTextChanged.connect(self._radiography_view_changed)
         self.compare_check.toggled.connect(self._radiography_view_changed)
         self.radio_crop_group, crop_form = form_group("Radiography detector crop")
+        self.radio_crop_check = QtWidgets.QCheckBox("Enable crop")
+        self.radio_crop_check.setToolTip("Use the same detector rectangle for samples, white and dark fields.")
+        self.radio_crop_check.toggled.connect(lambda enabled: self.radiography_process.toggle_crop(enabled))
+        crop_form.addRow(self.radio_crop_check)
         self.radio_crop_button = button("Apply rectangle", lambda: self.radiography_process.apply_crop())
         self.radio_crop_reset = button("Full detector", lambda: self.radiography_process.apply_crop(reset=True))
         self.radio_crop_summary = label("Full detector · crop disabled", muted=True)
@@ -304,11 +308,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.radio_grouping.addItem("Same name across UIDs", "name")
         self.radio_grouping.addItem("All samples together", "all")
         self.radio_grouping.setAccessibleName("Group sample exposures")
-        self.radio_save_checkpoint = QtWidgets.QCheckBox("Keep latest result on disk for reopening")
+        self.radio_save_checkpoint = QtWidgets.QCheckBox("Also save a separate latest result")
         # Radiography is a quick local reduction: results live in memory by default.
         self.radio_save_checkpoint.setChecked(False)
         self.radio_save_checkpoint.setToolTip(
-            "Choose a folder when processing to keep a lossless copy."
+            "Named projects already save the completed result. Choose this for an additional copy when processing."
         )
         self.radio_group_summary = label("", muted=True)
         form = self._radio_reference_group.layout()
@@ -412,6 +416,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.include_subfolders = QtWidgets.QCheckBox("Include subfolders")
         self.include_subfolders.setToolTip("Search nested folders when opening a dataset or adding a folder.")
         self.data_inspector.layout().insertWidget(2, self.include_subfolders)
+        self.refresh_directory = button("Refresh directory", self.refresh_dataset_directory)
+        self.refresh_directory.setToolTip("Append newly recorded TIFFs. Existing assignments and settings are kept.")
+        self.data_inspector.layout().insertWidget(3, self.refresh_directory)
         self.live_groups.extend([group, self.dataset_folder_button, self.include_subfolders])
         group, form = form_group("Reference merging")
         self.prepare_reference_combo = QtWidgets.QComboBox()
@@ -950,6 +957,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
     def _radio_output_changed(self, *_args):
         if self._live_ready and not self._updating:
             pipeline = self.session["pipeline"]
+            if self.sender() is self.radio_output_combo:
+                self.radiography_process.invalidate("alignment")
             pipeline["radiography_output"] = self.radio_output_combo.currentText()
             pipeline["merge_all_samples"] = self.radio_grouping.currentData() == "all"
             pipeline["combine_matching_scans"] = self.radio_grouping.currentData() == "name"
@@ -1619,6 +1628,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.cancel_live_button,
         ]:
             widget.setVisible(real)
+        self.refresh_directory.setVisible(real and self.mode == "Radiography")
+        self.refresh_directory.setEnabled(self._live_task is None and any(self.session["sources"].values()))
         self.expert_group.setVisible(real and self.expert_toggle.isChecked())
         self.radiography_denoise_group.setVisible(real and self.mode == "Radiography")
         self.reference_merge_group.setVisible(real and self.mode == "Tomography")
@@ -2131,10 +2142,17 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         for widget in self.image_inspector.findChildren(QtWidgets.QLabel):
             if "Processing controls are a preview" in widget.text():
                 widget.hide()
-        self.radio_crop_button.setEnabled(self._live_task is None and bool(self.session["sources"]["projections"]))
-        self.radio_crop_reset.setEnabled(self.radio_crop_button.isEnabled())
         crop = self.session["pipeline"].get("radiography_crop")
-        self.radio_crop_summary.setText(f"Native Y, X: {crop} (exclusive maxima)" if crop else "Full detector · crop disabled")
+        enabled = bool(crop or self.session["display"].get("radiography_crop_editing"))
+        ready = self._live_task is None and bool(self.session["sources"]["projections"])
+        with QtCore.QSignalBlocker(self.radio_crop_check):
+            self.radio_crop_check.setChecked(enabled)
+        self.radio_crop_check.setEnabled(ready)
+        self.radio_crop_button.setEnabled(ready and enabled)
+        self.radio_crop_reset.setEnabled(ready and enabled)
+        self.radio_crop_summary.setText(f"Native Y, X: {crop} (exclusive maxima)" if crop else
+                                        "Full detector · adjust the rectangle" if enabled else
+                                        "Full detector · crop disabled")
         self.radiography_process.sync_settings()
 
     def _image_plots_changed(self, enabled):
@@ -2434,7 +2452,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._apply_live_state()
 
     def _start_operation(
-        self, title, operation, done, *, cancellable=True, show_activity=True, on_finished=None
+        self, title, operation, done, *, cancellable=True, show_activity=True, on_finished=None, browsing=False
     ):
         if self._live_task is not None:
             self.log("Wait for the active operation or cancel it before starting another.")
@@ -2452,7 +2470,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.live_progress.setFormat("%p%")
         if show_activity:
             self.log(title)
-        self._apply_live_state()
+        self._browsing_stage = browsing
+        if browsing:
+            self.radiography_process.sync_actions(ready=False, busy=True, real=True)
+        else:
+            self._apply_live_state()
         self._load_pool.start(self._live_task)
         return True
 
@@ -2473,6 +2495,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     @QtCore.Slot(object, object)
     def _task_finished(self, result, error):
+        browsing = getattr(self, "_browsing_stage", False)
+        self._browsing_stage = False
         callback = self._live_done
         on_finished = self._live_on_finished
         cancelled = self._live_task is not None and self._live_task.cancel.is_set()
@@ -2492,11 +2516,17 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.live_progress.setValue(100)
             try:
                 callback(result)
-                if self._live_task is None:
+                if self._live_task is None and not browsing:
                     super().log(self.live_status.text())  # Record; keep the callback's status.
             except Exception as exc:
                 self.live_status.setText(f"Could not display result: {exc}")
                 self.log(f"Could not display result: {exc}")
+        if browsing and self.mode == "Radiography" and self.stage == "Process":
+            if error is not None:
+                self.radiography_process._pending_sample = False
+                self.radiography_process.status.setText(self.live_status.text())
+            self.radiography_process.sync_actions(ready=True, busy=False, real=True)
+            return
         self._apply_live_state()
         if on_finished is not None and not cancelled:
             on_finished()
@@ -2510,14 +2540,79 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.live_status.setText("Cancellation requested; finishing the current block…")
 
     def choose_dataset_folder(self):
-        start = Path.home() / "orcd" / "scratch" / self.mode
+        start = self._source_directory(None if self.session.get("source_directories") else "projections")
+        if start == Path.home():
+            start = Path.home() / "orcd" / "scratch" / self.mode
         folder = QtWidgets.QFileDialog.getExistingDirectory(
             self,
             "Open TIFF dataset folder",
             str(start if start.is_dir() else Path.home()),
         )
         if folder:
-            self.import_dataset_folder(folder)
+            previous = self.session.get("source_directories", {}).get("dataset")
+            if previous and self.mode == "Radiography" and Path(folder).resolve() == Path(previous):
+                self.refresh_dataset_directory()
+            else:
+                self.import_dataset_folder(folder)
+
+    def refresh_dataset_directory(self):
+        if self._live_task is not None or self.session["demo"] or self.mode != "Radiography":
+            return
+        sources = self.session["sources"]
+        folders = self.session.get("source_directories", {})
+        recursive = self.include_subfolders.isChecked()
+        roots = {}
+        if folders.get("dataset"):
+            roots[folders["dataset"]] = set()
+        for role, files in sources.items():
+            if files and (role in folders or not folders.get("dataset")):
+                root = folders.get(role, str(Path(files[-1]).parent))
+                roots.setdefault(root, set()).add(role)
+        known = {str(Path(path).resolve()) for files in sources.values() for path in files}
+        known.update(self.session.get("radiography_exports", []))
+
+        def scan(progress, cancel):
+            import tifffile
+            from .exporting import EXPORT_SCHEMA
+
+            additions = {role: [] for role in sources}
+            for root, roles in sorted(roots.items(), key=lambda item: -len(item[0])):
+                if not Path(root).is_dir():
+                    raise ValueError(f"Folder unavailable · {root}")
+                discovered = self._backend().discover_dataset(root, recursive=recursive, cancel_event=cancel)
+                for role, files in discovered["sources"].items():
+                    target = (next(iter(roles)) if len(roles) == 1 and "projections" not in roles
+                              and root != folders.get("dataset") else role)
+                    for path in files:
+                        if path in known or cancel.is_set():
+                            continue
+                        with tifffile.TiffFile(path) as tif:
+                            description = tif.pages[0].description or ""
+                        if EXPORT_SCHEMA in description or "neutron-imaging-gui/scientific-array" in description:
+                            continue
+                        known.add(path)
+                        additions[target].append(path)
+            return additions
+
+        def loaded(additions):
+            count = sum(map(len, additions.values()))
+            if not count:
+                self.live_status.setText("No new TIFFs found. Current results retained.")
+                return
+            for role, paths in additions.items():
+                sources[role].extend(paths)
+            self.session.setdefault("source_directories", {})["recursive"] = recursive
+            self._live_result = None
+            for key in ("radiography_cache", "radiography_replay", "radiography_result_settings"):
+                self.session.pop(key, None)
+            self.radiography_process.clear_stage_results()
+            self._rebuild_tree()
+            self._refresh_file_table()
+            self._apply_live_state()
+            self.mark_dirty()
+            self.live_status.setText(f"Added {count} TIFFs. Process again to include the new data.")
+
+        self._start_operation("Checking for new TIFFs…", scan, loaded, show_activity=False)
 
     def import_dataset_folder(self, folder):
         recursive = self.include_subfolders.isChecked()
@@ -2538,6 +2633,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self._reset_workspace_file()
             self.session["demo"] = False
             self.session["name"] = Path(folder).name
+            self.session["display"].pop("radiography_crop_draft", None)
+            self.session["display"].pop("radiography_crop_editing", None)
+            self.session["source_directories"] = {"dataset": str(Path(folder).resolve()), "recursive": recursive}
+            self._workspace_settings.setValue("workspace/import_folder", str(Path(folder).resolve()))
+            self.session.pop("radiography_exports", None)
             self.session["sources"] = {
                 key: list(discovery["sources"].get(key, []))
                 for key in ("projections", "white", "dark")
@@ -2634,14 +2734,24 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             raise ValueError("Unknown image role")
         paths = tuple(paths)
         recursive = self._live_ready and self.include_subfolders.isChecked()
+
+        def added(found):
+            self._add_discovered_sources(role, found)
+            if found and not self.session["demo"]:
+                first = Path(paths[0]).expanduser().resolve()
+                directory = str(first if first.is_dir() else first.parent)
+                directories = self.session.setdefault("source_directories", {})
+                directories.update({role: directory, "last": directory, "recursive": recursive})
+                self._workspace_settings.setValue("workspace/import_folder", directory)
+
         if self._live_ready and (len(paths) > 32 or any(Path(p).expanduser().is_dir() for p in paths)):
             self._start_operation(
                 "Finding TIFF images…",
                 lambda _p, cancel: discover_tiffs(paths, recursive=recursive, cancel_event=cancel),
-                lambda found: self._add_discovered_sources(role, found), show_activity=False,
+                added, show_activity=False,
             )
             return
-        self._add_discovered_sources(role, discover_tiffs(paths, recursive=recursive))
+        added(discover_tiffs(paths, recursive=recursive))
 
     def _add_discovered_sources(self, role, paths):
         if not paths:
@@ -2924,7 +3034,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return self._radiography_step_state.copy()
         return {}
 
-    def preview_radiography_step(self, stage, comparison="sample", *, advance=False):
+    def preview_radiography_step(self, stage, comparison="sample", *, advance=False, input_only=False, browsing=False):
         from neutron_imaging_tools.resources import resource_context
 
         from .radiography_stages import process_all_groups, process_radiography_stage
@@ -2938,6 +3048,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             config, resources = self._radiography_config(through=stage, placing_dose=stage == "dose" and not advance)
             settings = self._radiography_settings_snapshot()
         except (ValueError, MemoryError, RuntimeError) as exc:
+            if browsing:
+                self.radiography_process.clear_stage_results()
+                self.radiography_process.sync_settings()
             self.radiography_process.status.setText(str(exc))
             self.live_status.setText(str(exc))
             return
@@ -2945,10 +3058,19 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         cache = self._stage_cache()
         previous = self.radiography_process.dose.trend
         step = stage.replace("_", " ")
+        if browsing and stage == "dose" and previous and not input_only:
+            try:
+                view = previous.cached_view(config, sample)
+            except OSError:
+                view = None
+            if view is not None:
+                self.radiography_process.stage_result(sample, stage, comparison, view, settings=settings)
+                self.live_status.setText(view.message)
+                return
 
         def run(progress, cancel):
             with resource_context(resources):
-                if stage == "dose" and config.dose_roi is not None:
+                if advance and stage == "dose" and config.dose_roi is not None:
                     from .dose_trend import preview_dose
 
                     return preview_dose(config, sample, cache, previous, progress, cancel, advance=advance)
@@ -2956,7 +3078,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                     process_all_groups(config, stage, cache, progress, cancel)
                 return process_radiography_stage(
                     config, stage, sample=sample, comparison=comparison, cache=cache,
-                    progress=None if advance else progress, cancel_event=cancel,
+                    progress=None if advance else progress, cancel_event=cancel, input_only=input_only,
                 ), None
 
         def show(output):
@@ -2965,22 +3087,25 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 return
             self._radiography_step_session = session
             self._radiography_step_state = cache
-            if stage == "dose":
+            if stage == "dose" and advance:
                 self.radiography_process.dose.trend = trend
+            if advance:
+                self.radiography_process.completed_through(stage)
             self.radiography_process.stage_result(
                 sample, stage, comparison, replace(result, state=None), settings=settings,
             )
             self.live_status.setText(result.message)
 
             if advance:
-                self.radiography_process.continue_after(stage)
-                self.live_status.setText(f"{step.capitalize()} complete for {len(config.sample_groups())} groups.")
+                self.live_status.setText(f"{step.capitalize()} complete for {len(config.sample_groups())} groups. Inspect samples or continue.")
 
         title = f"Processing {step} for all groups…" if advance else f"Previewing {step} · {sample}…"
-        if stage == "dose" and config.dose_roi:
+        if input_only:
+            title = f"Loading {step} input · {sample}…"
+        if advance and stage == "dose" and config.dose_roi:
             title = "Checking open-beam transmission across sample groups…"
         self.radiography_process.status.setText(title)
-        self._start_operation(title, run, show, show_activity=False)
+        self._start_operation(title, run, show, show_activity=False, browsing=browsing)
 
     def use_radiography_step_settings(self, stage, settings):
         """Restore the compared step without replacing choices in other tabs."""
@@ -3096,6 +3221,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     def _use_radiography_settings(self, variant):
         settings = variant["settings"]
+        self.session["display"].pop("radiography_crop_editing", None)
+        self.session["display"].pop("radiography_crop_draft", None)
         self.session["pipeline"].pop("radiography_alignment", None)
         self.session["pipeline"].pop("radiography_dose_rois", None)
         self.session["pipeline"]["combine_matching_scans"] = False
@@ -3130,7 +3257,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         else:
             self.live_status.setText("Restored previous step settings.")
 
-    def run_radiography(self):
+    def run_radiography(self, *, inspect=False):
         try:
             config, effective_resources = self._radiography_config()
             settings = self._radiography_settings_snapshot()
@@ -3149,6 +3276,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             if cache_root is None:
                 self.live_status.setText("Processing cancelled. No result folder selected.")
                 return
+        panel = self.radiography_process
+        selected = panel.selected_files()[0]
+        stage, role = panel.selected_stage(), panel.comparison()
         stage_cache = self._stage_cache()
 
         def reduce(progress, cancel):
@@ -3159,14 +3289,20 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             with resource_context(effective_resources):
                 result = run_reduction(config, progress=progress, cancel_event=cancel,
                                        interactive=True, stage_cache=stage_cache)
+                preview = None
+                if inspect:
+                    from .radiography_stages import process_radiography_stage
+
+                    preview = process_radiography_stage(config, stage, sample=selected, comparison=role,
+                                                         cache=stage_cache, cancel_event=cancel)
                 cache = None
                 if cache_root is not None:
                     progress(0.99, "Saving radiography result…")
                     cache = save_latest_reduction(result, cache_root, cancel_event=cancel)
-            return result, cache
+            return result, cache, preview
 
         def reduced(value):
-            result, cache = value
+            result, cache, preview = value
             self._radiography_step_session = self.session
             self._radiography_step_state = stage_cache
             self.radiography_process.completed_all()
@@ -3198,17 +3334,19 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.frame_slider.setRange(0, max(0, len(result.products) - 1))
             self.product_combo.setCurrentText("Transmission" if normalize else "Merged counts")
             self.compare_check.setChecked(False)
-            self.set_stage("Review", "Radiography")
-            self.refresh_images()
-            self._restore_roi_rectangle()
+            if inspect:
+                panel.stage_result(selected, stage, role, replace(preview, state=None), settings=settings)
+            else:
+                self.set_stage("Review", "Radiography")
+                self.refresh_images()
+                self._restore_roi_rectangle()
             self._rebuild_tree()
             self.mark_dirty()
             self.live_status.setText(
                 f"Reduction complete · {len(result.products)} group(s) · "
                 + ("normalized with dark correction" if result.dark_correction_applied else
                    "normalized without dark correction" if normalize else "merged detector counts")
-                + (" · reprocess on reopen" if "radiography_replay" in self.session else
-                   " · session only" if cache is None else "")
+                + (" · save workspace to keep results" if cache is None else "")
             )
 
         self._start_operation(
@@ -3561,12 +3699,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             open_editor,
         )
 
-    def _set_detector_crop(self, crop):
+    def _set_detector_crop(self, crop, *, editing=False):
         """Preserve the native footprint of a dose ROI within the retained crop."""
         if self.mode == "Radiography":
             self.session["pipeline"]["radiography_crop"] = list(crop) if crop else None
-            self.radio_crop_summary.setText(f"Native Y, X: {crop} (exclusive maxima)" if crop else "Full detector · crop disabled")
-            self.live_status.setText("Detector crop updated. Preview Crop to inspect the retained area.")
+            self.session["display"]["radiography_crop_editing"] = editing and not crop
+            self.live_status.setText("Detector crop updated." if crop else "Using the full detector.")
             self._apply_radiography_stage()
             self.mark_dirty()
             return
@@ -3860,10 +3998,15 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 use_subfolders=options.use_subfolders, embed_tiff_metadata=options.embed_tiff_metadata,
                 companion_json=options.companion_json, overwrite=options.overwrite
             ),
-            lambda result: self.live_status.setText(
-                f"Exported {len(result['files'])} scientific TIFF products"
-            ),
+            self._record_tiff_exports,
         )
+
+    def _record_tiff_exports(self, result):
+        paths = set(self.session.get("radiography_exports", []))
+        paths.update(str(path.resolve()) for path in result["files"])
+        self.session["radiography_exports"] = sorted(paths)
+        self.live_status.setText(f"Exported {len(result['files'])} scientific TIFF products")
+        self.mark_dirty()
 
     def preparation_action_state(self, recipe=None):
         """Describe the next Prepare action with a lightweight branch lookup."""
@@ -5126,6 +5269,17 @@ class LiveWorkspaceWindow(WorkspaceWindow):
     def _autosave_ready(self):
         return self._live_ready and self._live_task is None and super()._autosave_ready()
 
+    def _prepare_named_save(self, path):
+        cache = self.session.get("radiography_cache")
+        if self.session["demo"] or self._live_result is None or (cache and Path(cache).is_dir()):
+            return
+        from .processing import save_reduction_checkpoint
+
+        root = path.parent / (path.stem + ".results")
+        self.session["radiography_cache"] = save_reduction_checkpoint(
+            self._live_result, root / uuid.uuid4().hex
+        )
+
     def _save_workspace_results(self):
         payload = self._geometry_payload
         if payload is not None and self._geometry_signature == self._working_axis_signature():
@@ -6277,6 +6431,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
         def read(progress, cancel):
             if cache:
+                if not Path(cache).is_dir():
+                    raise ValueError(f"Missing result folder · {cache}. Restore it alongside the project or process again.")
                 return load_reduction_checkpoint(cache)
             return replay_reduction(replay, memory_mb=memory_mb, progress=progress, cancel_event=cancel)
 
@@ -6369,6 +6525,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if self._live_ready:
             self.jobs = deepcopy(session.get("execution_jobs", [])) if not demo else []
             self._load_live_options()
+            self.include_subfolders.setChecked(bool(session.get("source_directories", {}).get("recursive")))
             previous_updating = self._updating
             self._updating = True
             try:

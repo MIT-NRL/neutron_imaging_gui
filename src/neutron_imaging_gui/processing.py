@@ -1289,26 +1289,32 @@ def _load_reduction_stage(source):
         raise ValueError("Not a radiography reduction checkpoint.")
     group = store.open_stage(source.name, verify_data=True)
     config = reduction_config_from_dict(metadata["config"])
+
+    def plane(key):
+        # Map large restored planes one at a time, as in interactive processing.
+        image = np.asarray(group[key][:])
+        return _map_plane(image) if image.nbytes >= 8 * 1024**2 else image
+
     products = OrderedDict()
     for product in metadata["products"]:
         prefix, name = product["prefix"], product["name"]
         products[name] = ImageProducts(
             name=name, files=tuple(product["files"]),
-            combined=np.asarray(group[f"{prefix}_combined"][:]),
-            transmission=(np.asarray(group[f"{prefix}_transmission"][:])
+            combined=plane(f"{prefix}_combined"),
+            transmission=(plane(f"{prefix}_transmission")
                           if config.normalize else None),
-            attenuation=(np.asarray(group[f"{prefix}_attenuation"][:])
+            attenuation=(plane(f"{prefix}_attenuation")
                          if product["has_attenuation"] else None),
             dose_scale=product["dose_scale"],
             normalization_diagnostics=product.get("normalization_diagnostics"),
-            denoised_transmission=(np.asarray(group[f"{prefix}_denoised_transmission"][:])
+            denoised_transmission=(plane(f"{prefix}_denoised_transmission")
                                    if product.get("has_denoised_transmission", False) else None),
             denoising_diagnostics=product.get("denoising_diagnostics"),
         )
     white = dark = None
     if config.normalize:
-        white = np.asarray(group["white"][:])
-        dark = np.asarray(group["dark"][:]) if config.dark_files else np.zeros_like(white)
+        white = plane("white")
+        dark = plane("dark") if config.dark_files else np.zeros_like(white)
     return ReductionResult(
         white=white, dark=dark,
         products=products, config=config,

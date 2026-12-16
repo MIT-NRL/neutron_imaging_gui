@@ -4,6 +4,11 @@
    normalized transmission. Dark fields are optional.
    **Include subfolders** applies to opening a dataset and adding a folder.
    Leave it off to skip nested scans and previously exported images.
+   **Refresh directory** scans the imported folders for additional TIFFs.
+   Existing file assignments and settings are kept. New files invalidate
+   the completed result, so process again before Review. If no files were
+   added, the current result stays available. Folder pickers remember the
+   last import location for this project.
 2. **Process.** Start in **Overview**. Check the exposure and group counts.
    **Load settings…** and **Save settings…** transfer the processing recipe and
    dose ROI as JSON. Sources, output locations and machine limits stay local.
@@ -28,12 +33,16 @@
 
    - **Configure all steps** lets you visit the tabs, set the recipe and return
      to Overview. **Process dataset** runs the full recipe for all groups.
-     Crop loads the detector automatically. Use **Preview step** when you need
-     an image to choose other settings, such as an alignment spot.
-   - **Step by step** opens a preview for the selected group whenever you
-     enter a tab or switch groups. Choose **Start at Crop** to begin.
-     **Process and continue** applies the current step and its prerequisites
-     to all groups. The last operation uses **Process and review**.
+   - **Step by step** opens the selected input on each tab. **Preview step**
+     tests the current group or reference. **Process all** runs through this
+     step for all groups and stays on the tab. Inspect results with Previous,
+     Next or the slider. Choose **Continue** when ready. Disabled steps offer
+     **Skip**. After the last step, Continue opens Review.
+
+   Crop and the left side of Merge show the first exposure. Downstream
+   inputs use merged data. Large previews display a regular sample of the
+   detector pixels, so fine texture can differ from the full-resolution
+   Review display. Exports and calculations use native data.
 
    Return to Process after either workflow and choose a tab and group to
    inspect the input and output. Matching results are reused during the session.
@@ -41,7 +50,10 @@
    recalculated when requested. **Previous and current output** compares two
    previews of the selected step. **Use previous settings** restores that step.
 
-   **Crop** displays the full detector and the retained area side by side.
+   **Crop** is optional and starts off. Leave **Enable crop** unchecked to
+   use the full detector for all samples and references. Check it to see
+   the full detector and retained area side by side. Unchecking it keeps
+   the rectangle in the workspace so you can switch back.
    Drag the rectangle or enter native pixel bounds. End coordinates are
    excluded. Use **Apply rectangle** to refresh the preview or **Full detector**
    to reset it. Continuing from Crop also applies the rectangle. Crop, Merge
@@ -57,14 +69,13 @@
    after changing the crop. The exported white field stays unshifted.
 
    **Dose** opens pre-dose transmission in the main window. Drag a rectangle
-   on the left in an open-beam area. Moving or resizing it updates the
-   correction. **Draw open-beam ROI** starts a new rectangle. Scrub the group
+   on the left in an open-beam area. Moving or resizing it updates the readout
+   without running correction. Choose **Preview step** to test one group. **Draw open-beam ROI** starts a new rectangle. Scrub the group
    slider to check for specimen edges. The preview median and 5th to 95th
    percentile range describe the displayed pixels. The scale below the images
    uses native detector data. The corrected image appears on the right.
 
-   Editing the rectangle recalculates the trend for all groups in slider
-   order. The plot shows median transmission in each full-resolution ROI
+   **Process all** calculates the trend for all groups in slider order. The plot shows median transmission in each full-resolution ROI
    before and after dose correction. Click a group on the plot to inspect
    it. Drag the divider to resize the plot. The median can differ slightly
    from the dose scale, which uses separate sample and reference statistics.
@@ -143,15 +154,18 @@ processing settings preserved.
 
 ## Reopening results
 
-By default the workspace records a recipe and source identities for reductions
-using at most 128 exposures, including any references used. The TIFFs together
-must fit within 64 MiB on disk and within 64 MiB as full float32 frames before
-cropping. Reopening verifies file metadata and SHA-256 hashes, then reruns the
-saved settings in a background worker. Small numbered variants use the same
-policy when opened for comparison. If an input changes, review the files and
-process again. Keep the original paths available.
+**Save workspace** writes a JSON project, for example `experiment.json`.
+Existing `.nig.json` projects also open. The first named save or autosave
+after a full reduction writes a lossless checkpoint in `experiment.results/`.
+Keep that folder with the project when moving it. Further saves reuse the
+checkpoint until you process another result. Checkpoints can use substantial
+disk space. The optional **Also save a separate latest result** setting
+stores an extra copy under the selected reductions folder. Named projects
+using that option reference an immutable copy in `reductions/saved/`.
 
-Larger numbered variants use lossless checkpoints. Larger full reductions use temporary
-session storage by default. Reopen the settings and choose **Process dataset** to
-repeat them. To preserve exact pixels for any input size, enable **Keep latest
-result on disk for reopening** before processing and save the workspace.
+Review and Export reopen completed checkpoints without repeating the
+reduction. Editing steps, incomplete workflows and refreshing directories
+still need the original TIFFs. Temporary previews stay in the running
+session. Older projects with a recipe alone may verify and reprocess small
+inputs or require **Process dataset**. Save the project again after processing
+to retain a checkpoint. Numbered variants keep their own replay or checkpoint.

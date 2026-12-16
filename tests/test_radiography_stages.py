@@ -215,3 +215,29 @@ def test_counts_steps_ignore_unused_references(tmp_path):
     result = run_reduction(config, stage_cache=cache)
     np.testing.assert_array_equal(result.products["sample"].combined, sample[2:8, 3:7])
     assert result.white is None and result.dark is None
+
+
+def test_tab_inputs_stop_before_selected_step_and_match_merged_data(tmp_path):
+    def frame(name, value):
+        return _write(tmp_path / name, np.full((24, 32), value))
+
+    config = ReductionConfig(
+        white_files=(frame("white.tif", 100),), dark_files=(),
+        sample_files=(frame("part_0000.tif", 20), frame("part_0001.tif", 60)),
+        merge_method="mean", gamma_filter=False, dose_normalization=True, dose_roi=(1, 2, 5, 5),
+        normalized_filter={"enabled": True, "size": 3, "dif": .2, "backend": "scipy"},
+        denoise_method="tv", denoise_params={"sigma": .035},
+    )
+    cache = {}
+    for stage, expected, absent in (
+        ("merge", 20, "merge"), ("raw_filter", 40, "raw_filter"), ("normalize", 40, "normalize"),
+        ("dose", .4, "dose"), ("normalized_filter", 1., "normalized_filter"),
+        ("denoise", 1., "denoise"), ("attenuation", 1., "attenuation"),
+    ):
+        result = stages.process_radiography_stage(config, stage, input_only=True, cache=cache)
+        assert result.input_only
+        np.testing.assert_allclose(result.before, expected)
+        assert ("part", "sample", absent) not in cache
+    product = run_reduction(config, stage_cache=cache).products["part"]
+    np.testing.assert_array_equal(product.combined, cache["part", "sample", "merge"].array)
+    np.testing.assert_array_equal(product.transmission, cache["part", "sample", "normalized_filter"].array)
