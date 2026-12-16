@@ -1410,6 +1410,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         except Exception as exc:
             note = f"Local availability could not be detected: {exc}"
         note += " Cluster jobs request the chosen stage budget. Reserving GPUs does not accelerate CPU methods."
+        if sys.platform == "darwin":
+            from neutron_imaging_tools import denoising
+
+            if hasattr(denoising, "macos_bm3d_budget_mb"):
+                note += (" Local radiography CPU BM3D can use up to the selected budget or 80% of "
+                         "physical RAM, whichever is lower. macOS may compress memory or swap to disk.")
         description = label(note, muted=True)
         description.setWordWrap(True)
         form.addRow(description)

@@ -936,12 +936,26 @@ def _normalize_sample(group_name, combined, white, dark, denominator, valid_deno
     return transmission, dose_scale, normalization_diagnostics
 
 
-def _denoise_transmission(transmission, config, cancel_event):
-    from neutron_imaging_tools.denoising import denoise_image
+def _denoise_transmission(transmission, config, cancel_event, *, stage_budget=None, retained=0):
+    from neutron_imaging_tools import denoising
+    from neutron_imaging_tools.resources import detect_local_limits
 
-    return denoise_image(
+    budget = config.max_memory_mb
+    options = {}
+    # Older Tools releases only support the strict available-memory check.
+    policy = getattr(denoising, "macos_bm3d_budget_mb", None)
+    if config.denoise_method == "bm3d_cpu" and policy and budget is not None:
+        local_mb = policy(budget, detect_local_limits())
+        if local_mb is not None:
+            stage_budget = local_mb * 1024**2
+            options["allow_macos_reclaim"] = True
+    if stage_budget is not None:
+        budget = (stage_budget - retained) / 1024**2
+        if budget <= 0:
+            raise MemoryError("Retained images exceed the denoising budget.")
+    return denoising.denoise_image(
         transmission, config.denoise_method, config.denoise_params,
-        return_diagnostics=True, memory_budget_mb=config.max_memory_mb, cancel_event=cancel_event,
+        return_diagnostics=True, memory_budget_mb=budget, cancel_event=cancel_event, **options,
     )
 
 

@@ -60,3 +60,12 @@ produced different results at the same sigma.
 Implementation references: [BM3DORNL](https://github.com/ornlneutronimaging/bm3dornl),
 [Python GPU BM3D](https://pypi.org/project/bm3d-cupy/), and
 [scikit-image restoration](https://scikit-image.org/docs/stable/api/skimage.restoration.html).
+
+### Local CPU BM3D memory on macOS
+
+With the matching Neutron Imaging Tools memory policy, **View → Resource budget**
+sets the ceiling for CPU BM3D estimates, capped at 80% of physical RAM. The
+stage deducts tracked resident input arrays. macOS may reclaim memory, compress
+pages or swap to disk, so the run can slow down. This estimate does not enforce
+a hard process limit. Earlier processing steps, other denoisers, Linux, Slurm
+and older Tools builds keep their available-memory checks.

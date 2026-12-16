@@ -425,8 +425,10 @@ class _StageWork:
             def denoise():
                 self._check_memory(2 * filtered.array.nbytes, filtered.array)
                 self.update("denoise", "Denoising transmission")
-                runtime = replace(config, max_memory_mb=(self.budget - self._retained_bytes(filtered.array)) / 1024**2)
-                array, diagnostics = _denoise_transmission(filtered.array, runtime, self.cancel_event)
+                array, diagnostics = _denoise_transmission(
+                    filtered.array, config, self.cancel_event, stage_budget=self.budget,
+                    retained=self._retained_bytes(filtered.array),
+                )
                 return array, "", diagnostics
 
             denoised = self._image(

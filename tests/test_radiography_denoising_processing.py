@@ -69,3 +69,20 @@ def test_none_preserves_old_product_layout_and_invalid_settings_fail_before_load
     assert product.denoising_diagnostics is None
     with pytest.raises(ValueError, match="Unsupported"):
         replace(config, denoise_method="bm3d_gpu", denoise_params={"imaginary":1}).validate()
+
+
+def test_bm3d_local_budget_deducts_retained_images(tmp_path, monkeypatch):
+    from neutron_imaging_tools import denoising
+    from neutron_imaging_gui.processing import _denoise_transmission
+
+    config, image = make_config(tmp_path, "bm3d_cpu")
+    config = replace(config, max_memory_mb=8192)
+    monkeypatch.setattr(denoising, "macos_bm3d_budget_mb", lambda mb, limits: mb, raising=False)
+    monkeypatch.setattr(denoising, "denoise_image", lambda *args, **kw: kw)
+    params = _denoise_transmission(image, config, None, stage_budget=3 * 1024**3, retained=256 * 1024**2)
+    assert params["memory_budget_mb"] == 8192 - 256
+    assert params["allow_macos_reclaim"]
+    monkeypatch.delattr(denoising, "macos_bm3d_budget_mb")
+    params = _denoise_transmission(image, config, None, stage_budget=3 * 1024**3, retained=256 * 1024**2)
+    assert params["memory_budget_mb"] == 3072 - 256
+    assert "allow_macos_reclaim" not in params
