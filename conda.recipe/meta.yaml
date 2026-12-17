@@ -11,7 +11,7 @@ source:
 
 build:
   noarch: python
-  number: 0
+  number: 1
   script: "{{ PYTHON }} -m pip install . --no-deps --no-build-isolation"
 
 requirements:
@@ -23,7 +23,7 @@ requirements:
   run:
     - python >=3.10
     - matplotlib
-    - neutron-imaging-tools >=0.2.6
+    - neutron-imaging-tools >=0.2.7
     - zarr >=3,<4
     - numpy
     # Fast outlier filtering in NIT (cv2.medianBlur).

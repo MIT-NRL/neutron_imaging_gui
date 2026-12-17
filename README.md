@@ -275,7 +275,7 @@ neutron-imaging-gui
 ## Conda package
 
 The repository includes a `noarch: python` recipe in `conda.recipe`. The GUI
-requires `neutron-imaging-tools >=0.2.6`. Build the matching backend recipe
+requires `neutron-imaging-tools >=0.2.7`. Build the matching backend recipe
 first if this version is unavailable in your channels and include the local
 build channel with `-c local`.
 
