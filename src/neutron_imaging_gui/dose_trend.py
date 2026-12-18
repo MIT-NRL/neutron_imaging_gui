@@ -1,7 +1,6 @@
 """Group-wise native ROI measurements and recorded reactor-power channels."""
 
 from dataclasses import asdict, dataclass, replace
-import json
 import re
 
 import numpy as np
@@ -20,6 +19,7 @@ class DoseTrend:
     power: dict[str, np.ndarray]
     errors: dict[str, str]
     views: dict[str, RadiographyStageResult]
+    channel: str = "auto"
 
     def cached_view(self, config, group, *, downsample=False):
         if group not in self.views:
@@ -30,48 +30,54 @@ class DoseTrend:
         return None
 
 
-def _power_values(key, value):
-    """Accept explicit power labels only, never guess from a numeric tag ID."""
-    if isinstance(value, dict):
-        for name, item in value.items():
-            yield from _power_values(f"{key}:{name}" if key else name, item)
-        return
-    name = re.sub("[^a-z0-9]", "", key.lower())
-    if "reactorpower" not in name and "reactorpwr" not in name:
-        return
-    match = re.fullmatch(r"\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*([kmg]?w|%)?\s*",
-                         str(value), re.I)
-    if match and np.isfinite(number := float(match[1])):
-        yield key.strip() + (f" ({match[2]})" if match[2] else ""), number
+def read_power(path, channel="auto"):
+    """Read labeled reactor power or a single explicitly selected numeric channel."""
+    from neutron_imaging_tools.tiff_fields import selected_field, tiff_fields
 
-
-def read_power(path):
-    """Read areaDetector Name:Value strings and JSON descriptions without pixels."""
     values = {}
     with tifffile.TiffFile(path) as tif:
-        for tag in tif.pages[0].tags.values():
-            if tag.dtype != tifffile.DATATYPE.ASCII:
+        page = tif.pages[0]
+        if channel != "auto":
+            field = selected_field(page, channel)
+            fields = [field] if field else []
+        else:
+            fields = tiff_fields(page)
+        for field in fields:
+            if field.number is None:
                 continue
-            text = str(tag.value).strip()
-            if text.startswith("{"):
-                try:
-                    values.update(_power_values("", json.loads(text)))
-                except json.JSONDecodeError:
-                    pass
-            else:
-                for line in text.splitlines():
-                    parts = re.split(r"[:=](?=[^:=]*$)", line, maxsplit=1)
-                    if len(parts) == 2:
-                        values.update(_power_values(*parts))
+            if channel == "auto":
+                name = re.sub("[^a-z0-9]", "", field.name.lower())
+                if not re.search(r"reactor(?:thermal)?(?:power|pwr)", name):
+                    continue
+            label = field.name + (f" ({field.unit})" if field.unit else "")
+            values[label] = field.number
     return values
 
 
-def _power_means(files, cancel_event):
+def projection_power(files, channel, cancel):
+    """Keep every selected projection position, including unreadable or missing tags."""
+    readings = {}
+    failed = 0
+    for i, path in enumerate(files):
+        _check_cancelled(cancel)
+        try:
+            values = read_power(path, channel)
+        except (ValueError, OSError, IndexError):
+            failed += 1
+            continue
+        for name, value in values.items():
+            if name not in readings:
+                readings[name] = np.full(len(files), np.nan)
+            readings[name][i] = value
+    return readings, failed
+
+
+def _power_means(files, cancel_event, channel):
     readings = {}
     for path in files:
         _check_cancelled(cancel_event)
-        for channel, value in read_power(path).items():
-            readings.setdefault(channel, []).append(value)
+        for key, value in read_power(path, channel).items():
+            readings.setdefault(key, []).append(value)
     return {key: float(np.mean(values)) for key, values in readings.items()}
 
 
@@ -113,7 +119,7 @@ def preview_dose(config, sample, cache, previous=None, progress=None, cancel_eve
         if progress:
             progress("dose", index, size, f"Dose · {index+1}/{size} · {name}")
         region = (config.dose_rois or {}).get(name, config.dose_roi)
-        for key, value in _power_means(files, cancel_event).items():
+        for key, value in _power_means(files, cancel_event, config.dose_channel).items():
             if key not in power:
                 power[key] = np.full(size, np.nan)
             power[key][index] = value
@@ -141,4 +147,4 @@ def preview_dose(config, sample, cache, previous=None, progress=None, cancel_eve
         raise ValueError("A source TIFF changed during dose processing. Please retry.")
     if progress:
         progress("dose", size, size, "Dose trend ready")
-    return selected, DoseTrend(identity, tuple(groups), before, after, power, errors, views)
+    return selected, DoseTrend(identity, tuple(groups), before, after, power, errors, views, config.dose_channel)

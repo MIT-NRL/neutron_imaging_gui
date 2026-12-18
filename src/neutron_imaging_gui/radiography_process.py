@@ -147,7 +147,7 @@ class WhiteAlignmentControls(QtWidgets.QGroupBox):
 
     changed = QtCore.Signal()
 
-    def __init__(self):
+    def __init__(self, *, tomography=False):
         super().__init__("White-field alignment")
         self.hide()
         self.points = []
@@ -161,6 +161,10 @@ class WhiteAlignmentControls(QtWidgets.QGroupBox):
             "Check both transmissions below. Each group gets its own shift."
         )
         help_text.setWordWrap(True)
+        if tomography:
+            self.enabled_check.setText("Align white field before normalization")
+            help_text.setText("Click detector spots on the white field or use the automatic grid. "
+                              "One transform applies to the scan. Search sizes use unbinned pixels.")
         form.addRow(help_text)
         self.summary = QtWidgets.QLabel()
         self.summary.setWordWrap(True)
@@ -186,6 +190,8 @@ class WhiteAlignmentControls(QtWidgets.QGroupBox):
         self.method.addItem("Match local texture", "patch")
         self.method.addItem("Automatic grid", "grid")
         self.method.addItem("Darkest minimum", "minimum")
+        if tomography:
+            self.method.addItem("Legacy defect minimum", "defect_minimum")
         self.method.setToolTip("Automatic grid uses 49 patches instead of your picks.")
         form.addRow("Match", self.method)
         self.tilt = QtWidgets.QCheckBox("Correct in-plane tilt")

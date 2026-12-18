@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neutron-imaging-gui"
-version = "0.4.0"
+version = "0.4.1"
 description = "Interactive neutron-imaging data reduction workflow."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -18,7 +18,7 @@ dependencies = [
     "qtpy",
     "threadpoolctl",
     "tifffile",
-    "neutron-imaging-tools[workflow]>=0.2.7",
+    "neutron-imaging-tools[workflow]>=0.2.8",
 ]
 
 [project.optional-dependencies]

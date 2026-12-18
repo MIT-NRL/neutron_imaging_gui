@@ -99,11 +99,113 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.wait_for_task()
         self.assertEqual(r.browser.group["projections"].shape,(12,1,32))
 
+    def test_tomography_grid_alignment_tab_and_normalization(self):
+        import cv2
+        from neutron_imaging_tools.workflow import StageStore
+
+        w = self.window
+        rng = np.random.default_rng(42)
+        white = 100 + cv2.GaussianBlur(rng.normal(0, 12, (240, 256)).astype("f"), (0, 0), 1.5)
+        sample = np.roll(white, (3, -2), axis=(0, 1))
+        tifffile.imwrite(self.root / "white.tif", white)
+        w.add_source_paths("white", [str(self.root / "white.tif")])
+        paths = []
+        for i in range(4):
+            path = self.root / f"p{i}.tif"
+            tifffile.imwrite(path, sample, description=f"RotationAngle:{i * 40}")
+            paths.append(str(path))
+        w.add_source_paths("projections", paths)
+        w.binning_x.setValue(1)
+        w.binning_y.setValue(1)
+        w.raw_filter_check.setChecked(False)
+        w.set_stage("Prepare", "Tomography")
+        r = w.prepare_review
+        r.tabs.setCurrentIndex(r.tab_index["alignment"])
+        self.assertFalse(w.white_alignment_check.isChecked())
+        w.white_alignment_check.click()
+        controls = w.white_alignment_group
+        controls.method.setCurrentIndex(controls.method.findData("grid"))
+        controls.tilt.setChecked(True)
+        w.alignment_projection.setValue(1)
+        self.wait_for_widget(lambda: r.alignment.images[0].image is not None, w.live_status)
+        r.check_button.click()
+        self.wait_for_task()
+        self.assertIn("accepted", r.alignment.note.text(), w.live_status.text())
+        self.assertFalse(r.results_group.isHidden())
+        self.assertIs(r.alignment.note.parentWidget(), r.results_group)
+        self.assertIn("Tilt", r.alignment.note.text())
+        self.assertIn("X shift", r.alignment.note.text())
+        preview_text = r.alignment.note.text()
+        before, after = [c.image for c in r.alignment.images[2:]]
+        self.assertLess(after[10:-10,10:-10].std(), .15 * before[10:-10,10:-10].std())
+        r.step_button.click()
+        self.wait_for_task()
+        self.assertTrue(r.step_next.isEnabled(), w.live_status.text())
+        store = StageStore(Path(r.partial_path) / "checkpoints")
+        aligned = store.open_stage("references_aligned")
+        self.assertEqual(aligned.attrs["metadata"]["white_alignment_result"]["projection_index"], 1)
+        self.assertFalse(r.saved_alignment.isHidden())
+        self.assertEqual(r.saved_alignment.text(), preview_text)
+        np.testing.assert_allclose(aligned["white"][:], sample / after, rtol=1e-5)
+        self.assertFalse(store.stage_path("normalized").exists())
+        r.step_next.click()
+        self.assertEqual(r.tabs.currentIndex(), r.tab_index["normalization"])
+        self.assertTrue(r.saved_alignment.isHidden())
+        self.assertTrue(r.alignment.note.isHidden())
+        r.step_button.click()
+        self.wait_for_task()
+        np.testing.assert_allclose(store.open_stage("normalized")["projections"][1], after)
+        controls.enabled_check.setChecked(False)
+        self.assertIsNone(w._recipe()["preparation"]["white_alignment"])
+
+    def test_inline_roi_power_channels_and_stride(self):
+        w = self.window
+        w.add_source_paths("white", [self.write("white.tif", 100)])
+        paths = []
+        for i in range(6):
+            path = self.root / f"p{i}.tif"
+            tags = [(65035, "s", 0, f"ReactorPower:{i+1}", False)] if i != 2 else []
+            tags.append((65036, "s", 0, f"ReactorPowerThm:{i+5}", False))
+            tifffile.imwrite(path, np.full((48,64), 90, np.float32), extratags=tags)
+            paths.append(str(path))
+        w.add_source_paths("projections", paths)
+        w.projection_stride.setValue(2)
+        w.angle_source_combo.setCurrentText("Manual range")
+        w.set_stage("Prepare", "Tomography")
+        r = w.prepare_review
+        r.tabs.setCurrentIndex(r.tab_index["dose"])
+        w.tomography_dose_check.click()
+        self.wait_for_widget(lambda: r.dose_editor is not None and r.dose_editor._power_task is None,
+                             w.live_status)
+        editor = r.dose_editor
+        np.testing.assert_allclose(editor.power["ReactorPower"], [1, np.nan, 5])
+        np.testing.assert_allclose(editor.power["ReactorPowerThm"], [5,7,9])
+        self.assertFalse(editor.apply.isEnabled())
+        self.assertTrue(w.power_channel_button.isVisibleTo(w))
+        with mock.patch("neutron_imaging_gui.tiff_dialog.TiffDialog") as picker:
+            picker.return_value.exec.return_value = QtWidgets.QDialog.Accepted
+            picker.return_value.target = "dose channel"
+            picker.return_value.selection = "TIFF[65036] ReactorPowerThm"
+            w.power_channel_button.click()
+            self.assertEqual(list(picker.call_args.args[0]), paths[::2])
+        self.wait_for_widget(lambda: editor._power_task is None, editor.status)
+        self.assertEqual(list(editor.power), ["ReactorPowerThm"])
+        self.assertIs(r.dose_editor, editor)
+        editor._place(1, 2, 6, 5)
+        editor.commit()
+        self.assertEqual(editor.roi(), [1, 2, 5, 3])
+        editor.frames.setValue(2)
+        self.wait_for_widget(lambda: editor._current["index"] == 2, editor.status)
+        self.assertEqual(editor.power_marker.value(), 3)
+        editor.apply.click()
+        self.assertIsNone(r.dose_editor)
+        self.assertTrue(r.check_button.isEnabled())
+
     def test_white_alignment_recipe_and_controls_restore(self):
         config = {"method": "defect_minimum", "points_yx": [[12, 18]],
                   "projection_index": 0, "half": 8, "smooth_sigma": 2.,
                   "subpixel": True, "shift_mode": "fourier"}
-        self.window.white_alignment_settings.setPlainText(json.dumps(config))
+        self.window.white_alignment_group.restore(config)
         self.window.white_alignment_check.setChecked(True)
         recipe = self.window._backend().make_recipe(self.window.session, self.window._loading_options())
         self.assertEqual(recipe["preparation"]["white_alignment"], config)
@@ -111,8 +213,9 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.window._restore_scientific_recipe(recipe)
         self.window._apply_session()
         self.assertTrue(self.window.white_alignment_check.isChecked())
-        self.assertEqual(json.loads(self.window.white_alignment_settings.toPlainText()), config)
-        self.window.white_alignment_settings.setPlainText("invalid JSON")
+        self.assertEqual(self.window.white_alignment_group.points, config["points_yx"])
+        self.assertEqual(self.window.white_alignment_group.method.currentData(), config["method"])
+        self.window.session["pipeline"]["white_alignment_text"] = "invalid JSON"
         with self.assertRaises(ValueError):
             self.window._backend().make_recipe(self.window.session, self.window._loading_options())
 
@@ -211,56 +314,282 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(review.tabs.tabText(review.tabs.count() - 1), "Summary")
         self.assertTrue(w.preprocess_inspector.isAncestorOf(review.frames.run))
         self.assertTrue(w.preprocess_inspector.isAncestorOf(review.stripes.run_button))
-        review._populate_options()
-        actions = {a.text(): a for a in review.options.menu().actions()}
-        actions["Transmission outliers"].trigger()
+        w.session["display"]["hide_skipped_prepare_tabs"] = True
+        w.normalized_filter_check.click()
         self.assertTrue(w._recipe()["preparation"]["normalized_outliers"]["enabled"])
-        w.set_stage("Prepare", "Tomography")
-        review.tabs.setCurrentIndex(review.tab_index["stripe"])
-        w.ring_combo.setCurrentText("Sorting")
-        w.method_parameters.setPlainText('{"ring":{"size":7}}')
-        review._populate_options()
-        ring_menu = next(a.menu() for a in review.options.menu().actions() if a.text() == "Stripe removal")
-        next(a for a in ring_menu.actions() if a.text() == "Skip").trigger()
-        self.assertEqual(w._recipe()["preparation"]["ring_method"], "none")
-        review._hide_skipped(True)
-        self.assertFalse(review.tabs.isTabVisible(review.tab_index["stripe"]))
-        self.assertEqual(review.tabs.tabData(review.tabs.currentIndex()), "result")
-        self.assertTrue(review.tabs.isTabVisible(review.tab_index["raw"]))
-        self.assertTrue(review.tabs.isTabVisible(review.tab_index["normalization"]))
-        self.assertTrue(review.tabs.isTabVisible(review.tab_index["normalized_outliers"]))
-        self.assertEqual(review.summary.topLevelItem(6).text(1), "Skipped")
-        next(a for a in ring_menu.actions() if a.text() == "Sorting").trigger()
-        self.assertTrue(review.tabs.isTabVisible(review.tab_index["stripe"]))
-        self.assertEqual(w._recipe()["preparation"]["ring"]["size"], 7)
-        self.assertIn("Sorting", review.summary.topLevelItem(6).text(1))
+        for section, key, box, method in (("stripe", "ring", w.ring_combo, "Sorting"),
+                                           ("denoise", "denoise_params", w.denoise_combo, "Median")):
+            review.tabs.setCurrentIndex(review.tab_index[section])
+            check = review.method_checks[key]
+            self.assertTrue(w.inspector_column.isAncestorOf(check))
+            box.setCurrentText(method)
+            w.method_parameters.setPlainText(json.dumps({key: {"size": 7}}))
+            self.assertTrue(check.isChecked())
+            check.click()
+            self.assertEqual(box.currentText(), "None")
+            self.assertTrue(all(review.tabs.isTabVisible(i) for i in range(review.tabs.count())))
+            self.assertEqual(review.step_next.text(), "Skip")
+            check.click()
+            self.assertEqual(box.currentText(), method)
+            self.assertEqual(w._method_settings()[key]["size"], 7)
+            self.assertEqual(review.step_next.text(), "Continue")
 
-    def test_optional_steps_menu_keeps_selections_open_in_inspector(self):
-        from qtpy import QtTest
+    def test_reopen_ram_then_reprocess_from_later_tab(self):
+        self._reopen_preparation("RAM")
 
+    def test_reopen_disk_then_resume_from_later_tab(self):
+        self._reopen_preparation("Disk cache")
+
+    def _reopen_preparation(self, storage):
         w = self.window
+        w.add_source_paths("white", [self.write("white.tif", 100)])
+        w.add_source_paths("projections", [
+            self.write(f"p{i}.tif", 45+i, description=f"RotationAngle:{i * 30}") for i in range(6)
+        ])
+        w.binning_x.setValue(2)
+        w.binning_y.setValue(2)
+        w.processing_resources.storage.setCurrentText(storage)
         w.set_stage("Prepare", "Tomography")
-        w.show()
-        review = w.prepare_review
-        self.assertTrue(review.options_bar.isAncestorOf(review.options))
-        self.assertTrue(w.inspector_column.isAncestorOf(review.options))
-        self.assertTrue(review.tab_bar.isAncestorOf(review.tabs))
-        menu = review.options.menu()
-        menu.popup(review.options.mapToGlobal(QtCore.QPoint(0, review.options.height())))
+        w.ring_combo.setCurrentText("Sorting")
+        w.method_parameters.setPlainText('{"ring":{"size":3}}')
+        r = w.prepare_review
+        r.tabs.setCurrentIndex(r.tab_index["normalization"])
+        r.step_button.click()
+        self.wait_for_task()
+        self.assertTrue(r.step_next.isEnabled(), w.live_status.text())
+        project = self.root / "partial.json"
+        w.session_path = project
+        self.assertTrue(w.save_workspace())
+        w.close()
+        self.window = w = LiveWorkspaceWindow(empty=True)
+        w._poll_timer.stop()
+        w._autosave_timer.setInterval(600_000)
+        self.assertTrue(w.open_session_path(project))
+        r = w.prepare_review
+        # Restoring the tab can start a delayed Before read on the next event loop.
         self.app.processEvents()
-        for title, control in (("Raw outliers", w.raw_filter_check),
-                               ("Beam-dose correction", w.tomography_dose_check)):
-            action = next(a for a in menu.actions() if a.text() == title)
-            old = control.isChecked()
-            QtTest.QTest.mouseClick(menu, QtCore.Qt.LeftButton, pos=menu.actionGeometry(action).center())
-            self.assertNotEqual(control.isChecked(), old)
-            self.assertTrue(menu.isVisible())
-        menu.setActiveAction(next(a for a in menu.actions() if a.text() == "Transmission outliers"))
-        QtTest.QTest.keyClick(menu, QtCore.Qt.Key_Space)
-        self.assertTrue(menu.isVisible())
-        menu.setActiveAction(menu.actions()[-1])
-        QtTest.QTest.keyClick(menu, QtCore.Qt.Key_Return)
-        self.assertFalse(menu.isVisible())
+        self.wait_for_widget(lambda: not r.input_timer.isActive() and w._live_task is None, w.live_status)
+        self.assertEqual(w.processing_resources.storage.currentText(), storage)
+        self.assertIsNone(r.ram_store)
+        self.assertEqual(r.step_next.isEnabled(), storage == "Disk cache")
+        r.tabs.setCurrentIndex(r.tab_index["stripe"])
+        self.assertTrue(r.method_checks["ring"].isChecked())
+        self.assertEqual(w._method_settings()["ring"]["size"], 3)
+        from neutron_imaging_tools import workflow_runner
+        with mock.patch.object(workflow_runner, "_reference_normalized_frame",
+                               wraps=workflow_runner._reference_normalized_frame) as normalize:
+            r.step_button.click()
+            self.wait_for_task()
+            self.assertTrue(r.step_next.isEnabled(), w.live_status.text())
+            self.assertEqual(normalize.call_count, 6 if storage == "RAM" else 0)
+        r.step_next.click()
+        self.assertEqual(r.step_next.text(), "Skip")
+        r.step_next.click()
+        self.assertTrue(r.next.isEnabled(), r.submission_note.text())
+        with mock.patch.object(workflow_runner, "_write_striped_rows",
+                               side_effect=AssertionError("Repeated stripe correction")):
+            r.next.click()
+            self.wait_for_task()
+        self.assertEqual(w.stage, "Geometry", w.live_status.text())
+
+    def test_tomography_refresh_and_cache_controls(self):
+        w = self.window
+        self.dataset()
+        w.set_stage("Dataset", "Tomography")
+        self.assertFalse(w.refresh_directory.isHidden())
+        self.assertFalse(w.include_subfolders.isHidden())
+        self.assertTrue(w.tomography_storage.isAncestorOf(w.prepare_review.cache_raw))
+        self.assertFalse(w.tomography_storage.isHidden())
+        w.processing_resources.storage.setCurrentText("RAM")
+        self.assertTrue(w.tomography_storage.isHidden())
+        self.assertFalse(w.processing_resources.isHidden())
+        w.processing_resources.storage.setCurrentText("Disk cache")
+        self.assertFalse(w.tomography_storage.isHidden())
+        handle = w._dataset
+        (self.root / "nested").mkdir()
+        extra = self.write("nested/extra.tif", 60, description="RotationAngle:365")
+        w.refresh_directory.click()
+        self.wait_for_task()
+        self.assertIs(w._dataset, handle)
+        self.place_roi((2, 3, 4, 5))
+        w.tomography_dose_check.setChecked(True)
+        angle = w.angle_field_combo.currentText()
+        w.include_subfolders.setChecked(True)
+        w.refresh_directory.click()
+        self.wait_for_task()
+        self.assertIsNone(w._dataset)
+        self.assertEqual(w.session["sources"]["projections"][-1], extra)
+        self.assertEqual(w.source_slider.maximum(), 12)
+        self.assertEqual(w.angle_field_combo.currentText(), angle)
+        self.assertTrue(w.tomography_dose_check.isChecked())
+        self.assertEqual(w.session["display"]["roi"], [2, 3, 4, 5])
+        self.assertIsNotNone(w._recipe()["preparation"]["dose_roi"])
+        w.refresh_directory.click()
+        self.wait_for_task()
+        self.assertEqual(len(w.session["sources"]["projections"]), 13)
+
+    def test_merge_then_raw_outliers_in_ram(self):
+        w = self.window
+        w.add_source_paths("white", [self.write("w1.tif", 100), self.write("w2.tif", 110)])
+        w.add_source_paths("projections", [self.write("p.tif", 50, description="RotationAngle:0")])
+        w.binning_x.setValue(1)
+        w.binning_y.setValue(1)
+        w.processing_resources.storage.setCurrentText("RAM")
+        w.set_stage("Prepare", "Tomography")
+        w.prepare_reference_combo.setCurrentText("Mean")
+        w.raw_filter_check.setChecked(True)
+        r = w.prepare_review
+        r.tabs.setCurrentIndex(r.tab_index["merge"])
+        self.assertEqual(r.frames.role.currentData(), "white")
+        self.assertEqual(r.frames.role.findData("dark"), -1)
+        r.check_button.click()
+        self.wait_for_task()
+        np.testing.assert_allclose(r.frames.images[0].image, 100)
+        np.testing.assert_allclose(r.frames.images[1].image, 105)
+        r.step_button.click()
+        self.wait_for_task()
+        self.assertTrue(r.step_next.isEnabled(), w.live_status.text())
+        self.assertEqual(set(r.ram_store.stages), {"references"})
+        r.step_next.click()
+        self.assertEqual(r.tabs.currentIndex(), r.tab_index["raw"])
+        r.frames.role.setCurrentIndex(r.frames.role.findData("white"))
+        r.check_button.click()
+        self.wait_for_task()
+        np.testing.assert_allclose(r.frames.images[0].image, 105)
+        self.assertTrue(r.frames.display_controls.outlier_view)
+        self.assertIsNotNone(r.frames.display_controls.editors)
+        self.assertFalse(r.frames.images[1].isHidden())
+        previous_size = w.raw_filter_controls["size"].value()
+        w.raw_filter_controls["size"].setValue(3 if previous_size != 3 else 5)
+        r.check_button.click()
+        self.wait_for_task()
+        self.assertFalse(r.frames.history_bar.isHidden())
+        r.frames.comparison_mode.setCurrentIndex(1)
+        self.assertEqual(r.frames.images[0].title_label.text(), "Previous output")
+        r.frames.use_previous.click()
+        self.assertEqual(w.raw_filter_controls["size"].value(), previous_size)
+        r.step_button.click()
+        self.wait_for_task()
+        self.assertIn("references_filtered", r.ram_store.stages, w.live_status.text())
+        self.assertIn("raw_filtered", r.ram_store.stages)
+
+    def test_ram_summary_can_prepare_everything_without_tab_runs(self):
+        w = self.window
+        w.add_source_paths("white", [self.write("white.tif", 100)])
+        w.add_source_paths("projections", [
+            self.write(f"p{i}.tif", 50, description=f"RotationAngle:{i * 30}") for i in range(6)
+        ])
+        w.processing_resources.storage.setCurrentText("RAM")
+        w.set_stage("Prepare", "Tomography")
+        w.ring_combo.setCurrentText("Sorting")
+        r = w.prepare_review
+        r.select_result()
+        self.assertFalse(r.next.isEnabled())
+        self.assertFalse(w.prepare_button.isHidden())
+        w.prepare_button.click()
+        self.wait_for_task()
+        self.assertTrue(r.next.isEnabled(), w.live_status.text())
+        np.testing.assert_allclose(w._dataset.projection(), .5)
+        w.preprocess_view.setCurrentText("Attenuation")
+        np.testing.assert_allclose(w.preprocess_b.image, -np.log(np.float32(.5)))
+        r.next.click()
+        self.assertEqual(w.stage, "Geometry")
+
+    def test_ram_summary_reuses_dose_after_skipping_stripes(self):
+        w = self.window
+        w.add_source_paths("white", [self.write("white.tif", 100)])
+        w.add_source_paths("projections", [
+            self.write(f"p{i}.tif", 40+i, description=f"RotationAngle:{i * 25}") for i in range(6)
+        ])
+        w.binning_x.setValue(1)
+        w.binning_y.setValue(1)
+        w.processing_resources.storage.setCurrentText("RAM")
+        w.set_stage("Prepare", "Tomography")
+        w.ring_combo.setCurrentText("Sorting")
+        self.place_roi((2, 3, 4, 5))
+        w.tomography_dose_check.setChecked(True)
+        r = w.prepare_review
+        r.tabs.setCurrentIndex(r.tab_index["dose"])
+        r.step_button.click()
+        self.wait_for_task()
+        self.assertIsNotNone(r.ram_store, w.live_status.text())
+        self.assertIsNone(w._dataset)
+        r.tabs.setCurrentIndex(r.tab_index["stripe"])
+        with mock.patch("neutron_imaging_gui.prepare_preview_inputs.PreparePreviewInputs._transmission_views",
+                        side_effect=AssertionError("Preview repeated normalization")):
+            self.wait_for_widget(lambda: not r.input_timer.isActive() and w._live_task is None
+                                 and r.stripes.images[0].image is not None, w.live_status)
+            self.assertIs(r.source._store, r.ram_store)
+            np.testing.assert_allclose(r.source.sinogram_rows(0, 1), 1)
+        r.method_checks["ring"].click()
+        r.step_next.click()
+        r.step_next.click()
+        self.assertEqual(r.tabs.currentIndex(), r.tab_index["result"])
+        self.assertTrue(r.next.isEnabled(), r.submission_note.text())
+        w.normalized_filter_check.setChecked(True)
+        self.assertFalse(r.next.isEnabled())
+        w.normalized_filter_check.setChecked(False)
+        self.assertTrue(r.next.isEnabled())
+        with mock.patch("neutron_imaging_tools.workflow_runner._reference_normalized_frame",
+                        side_effect=AssertionError("Repeated normalization")):
+            r.next.click()
+            self.wait_for_task()
+        self.assertEqual(w.stage, "Geometry", w.live_status.text())
+        np.testing.assert_allclose(w._dataset.stage("attenuation")["projections"][0], 0, atol=1e-6)
+
+    def test_prepare_before_follows_saved_projection_and_preview_is_explicit(self):
+        w = self.window
+        w.add_source_paths("white", [self.write("white.tif", 100)])
+        w.add_source_paths("projections", [
+            self.write(f"p{i}.tif", 40 + i, description=f"RotationAngle:{i * 25}") for i in range(6)
+        ])
+        w.set_stage("Prepare", "Tomography")
+        r = w.prepare_review
+        w.raw_filter_check.setChecked(True)
+        r.cache_raw.setChecked(True)
+        r.tabs.setCurrentIndex(r.tab_index["raw"])
+
+        def before(expected):
+            self.wait_for_widget(lambda: not r.input_timer.isActive() and w._live_task is None
+                                 and r.frames.images[0].image is not None, w.live_status)
+            self.assertIs(r.stack.currentWidget(), r.frames)
+            self.assertIn("Before", r.frames.images[0].title_label.text())
+            np.testing.assert_allclose(r.frames.images[0].image, expected)
+            self.assertIsNone(r.frames.images[1].image)
+            self.assertIsNone(r.frames.images[2].image)
+            self.assertTrue(r.frames.images[1].isHidden())
+
+        before(40)
+        self.assertEqual(r.check_button.text(), "Preview")
+        self.assertEqual(r.step_button.text(), "Process all")
+        self.assertEqual(r.step_next.text(), "Continue")
+        r.step_button.click()
+        self.wait_for_task()
+        self.assertEqual(r.step_button.text(), "Reprocess")
+        r.browser.slider.setValue(4)
+        r.step_next.click()
+        self.assertEqual(r.tabs.currentIndex(), r.tab_index["alignment"])
+        self.assertEqual(r.step_next.text(), "Skip")
+        r.step_next.click()
+        before(44)
+        self.assertFalse(r.step_next.isEnabled())
+        r.check_button.click()
+        self.wait_for_task()
+        np.testing.assert_allclose(r.frames.images[1].image, .44)
+        self.assertFalse(r.frames.images[1].isHidden())
+        self.assertFalse(r.step_next.isEnabled())
+        r.step_button.click()
+        self.wait_for_task()
+        self.assertTrue(r.step_next.isEnabled())
+        w.normalized_filter_check.setChecked(True)
+        r.tabs.setCurrentIndex(r.tab_index["normalized_outliers"])
+        before(.44)
+        r.frames.slider.setValue(2)
+        self.assertEqual(r.frames.index.value(), 2)
+        before(.42)
+        r.tabs.setCurrentIndex(r.tab_index["normalization"])
+        before(42)
+        self.assertEqual(r.step_button.text(), "Reprocess")
 
     def test_continue_visits_off_steps_and_shows_their_input(self):
         self.dataset()
@@ -276,14 +605,14 @@ class LiveWorkspaceTests(unittest.TestCase):
         for section, following in (("dose", "normalized_outliers"),
                                    ("normalized_outliers", "stripe"), ("stripe", "denoise")):
             self.assertEqual(r.tabs.currentIndex(), r.tab_index[section])
-            self.assertTrue(r.enable_button.isVisibleTo(r.dock))
+            self.assertEqual(r.step_next.text(), "Skip")
             self.assertIs(r.stack.currentWidget(), r.browser, section)
             self.assertIn("passes through", r.browser.title.text())
             r.step_next.click()
             self.assertEqual(r.tabs.currentIndex(), r.tab_index[following])
         # Disabling a step after previewing it falls back to the pass-through input.
         r.tabs.setCurrentIndex(r.tab_index["normalized_outliers"])
-        r.enable_button.click()
+        w.normalized_filter_check.click()
         r.check_button.click()
         self.wait_for_task()
         self.assertIs(r.stack.currentWidget(), r.frames)
@@ -292,7 +621,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.session["display"]["hide_skipped_prepare_tabs"] = True
         r.tabs.setCurrentIndex(r.tab_index["normalization"])
         r.step_next.click()
-        self.assertEqual(r.tabs.currentIndex(), r.tab_index["result"])
+        self.assertEqual(r.tabs.currentIndex(), r.tab_index["dose"])
 
     def test_dose_step_requires_roi_before_preview_and_save(self):
         self.dataset()
@@ -300,7 +629,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.set_stage("Prepare", "Tomography")
         r = w.prepare_review
         r.tabs.setCurrentIndex(r.tab_index["dose"])
-        r.enable_button.click()
+        w.tomography_dose_check.click()
         self.assertTrue(r.dose_roi_button.isVisibleTo(r.dock))
         self.assertFalse(r.check_button.isEnabled())
         self.assertFalse(r.step_button.isEnabled())
@@ -400,7 +729,7 @@ class LiveWorkspaceTests(unittest.TestCase):
             button.click()
             self.wait_for_task()
             self.assertNotIn("failed", w.live_status.text().lower())
-        go("raw")
+        go("merge")
         for method, key, default, control, caption in review.references.controls:
             if (method, key) == ("MAD adaptive", "bright_clip_sigma"):
                 control.setValue(4.)
@@ -410,8 +739,11 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.raw_filter_check.setChecked(True)
         w.raw_filter_controls["threshold_kind"].setCurrentText("Manual")
         w.raw_filter_controls["dif"].setValue(50)
+        go("raw")
         run(review.frames.run)
         self.assertIn("Remaining candidates", review.frames.metrics.text())
+        self.assertIs(review.frames.metrics.parentWidget(), review.results_group)
+        self.assertFalse(review.results_group.isHidden())
         self.assertIn("Changed pixels: 1", review.frames.metrics.text())
         # The bright replacement uses the first outlier color.
         self.assertEqual(review.frames.images[2].image[11, 14], 1)
@@ -419,6 +751,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertTrue(review.frames.display_controls.outlier_legend.isVisibleTo(w))
         self.assertIn("Sparse outlier replacement", review.frames.verdict.text())
         self.assertTrue(review.frames.charts.isHidden())
+        go("merge")
         review.frames.role.setCurrentIndex(review.frames.role.findData("white"))
         review.frames.pixel_row.setValue(11)
         review.frames.pixel_col.setValue(14)
@@ -438,6 +771,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         run(review.frames.run)
         self.assertTrue(review.frames.factors.isHidden())
         go("dose")
+        review.frames.role.setCurrentIndex(review.frames.role.findData("sinogram"))
         review.frames.dose_row.setValue(11)
         run(review.frames.run)
         self.assertEqual(review.frames.images[0].image.shape, (12, 32))
@@ -451,7 +785,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(len(review.frames.factors.listDataItems()[0].yData), 12)
         self.assertIn("Dose multiplier", review.frames.metrics.text())
         go("normalized_outliers")
-        self.assertTrue(review.enable_button.isVisibleTo(w))  # Filter is off here.
+        self.assertEqual(review.step_next.text(), "Skip")
         self.assertFalse(review.step_button.isVisibleTo(w))
         w.normalized_filter_check.setChecked(True)
         w._apply_live_state()
@@ -517,6 +851,8 @@ class LiveWorkspaceTests(unittest.TestCase):
         review.mode_buttons["check"].click()
         self.assertIs(review.stack.currentWidget(), review.frames)
         review.step_next.click()
+        self.assertEqual(review.step_next.text(), "Skip")
+        review.step_next.click()
         self.assertEqual(review.tabs.currentIndex(), review.tab_index["normalization"])
         run(review.step_button)
         self.assertTrue((branch / "checkpoints/flat_corrected/complete.json").is_file())
@@ -555,6 +891,8 @@ class LiveWorkspaceTests(unittest.TestCase):
                                ("dose", "normalized"), ("stripe", "striped")):
             with self.subTest(section=section):
                 go(section)
+                self.assertTrue(review.mode_buttons["check"].isChecked())
+                review.mode_buttons["saved"].click()
                 self.assertIs(review.stack.currentWidget(), review.browser)
                 self.assertEqual(review.browser.stage, stage)
                 self.assertIsNotNone(review.browser.canvas.image)
@@ -565,8 +903,11 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.prepare_target_combo.setCurrentText("Cluster")
         self.assertEqual(w.prepare_button.text(), "Submit preparation to cluster")
         w.prepare_target_combo.setCurrentText("Local")
-        self.assertEqual(w.prepare_button.text(), "Prepare all selected projections")
-        run(w.prepare_button)
+        self.assertTrue(review.next.isEnabled(), review.submission_note.text())
+        run(review.next)
+        self.assertEqual(w.stage, "Geometry")
+        w.set_stage("Prepare", "Tomography")
+        review.select_result()
         np.testing.assert_allclose(w._dataset.sinogram(11), expected, rtol=1e-6)
         self.assertTrue(review.keep.isEnabled())
         self.assertIn("reclaimable", review.storage_note.text())
@@ -2016,9 +2357,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         np.testing.assert_allclose(w.image_b.image, 0.25)
 
     def place_roi(self, roi, *, frames=(), accept=True):
-        """Drive the modal dose-ROI dialog: scrub ``frames``, set ``roi`` and accept."""
-        from neutron_imaging_gui.dose_roi_dialog import DoseRoiDialog
-
+        """Scrub the inline dose editor and apply or discard the rectangle."""
         seen = {}
 
         def run(dialog):
@@ -2040,12 +2379,16 @@ class LiveWorkspaceTests(unittest.TestCase):
             seen["last_title"] = dialog.canvas.title_label.text()
             return QtWidgets.QDialog.Accepted if accept else QtWidgets.QDialog.Rejected
 
-        with mock.patch.object(DoseRoiDialog, "exec", run):
-            self.window._edit_dose_roi()
-            self.wait_for_task()
+        self.window._edit_dose_roi()
+        self.wait_for_task()
+        editor = self.window.prepare_review.dose_editor
+        self.assertIsNotNone(editor, self.window.live_status.text())
+        self.assertIs(self.window.prepare_review.stack.currentWidget(), editor)
+        run(editor)
+        (editor.accepted if accept else editor.rejected).emit()
         return seen
 
-    def test_dose_roi_dialog_uses_pre_dose_transmission_and_scrubs_projections(self):
+    def test_inline_dose_roi_uses_pre_dose_transmission_and_scrubs_projections(self):
         self.dataset()
         w = self.window
         review = w.prepare_review
@@ -2064,7 +2407,10 @@ class LiveWorkspaceTests(unittest.TestCase):
         review.check_button.click()
         self.wait_for_task()
         self.assertIsNotNone(review.frames.images[1].image, w.live_status.text())
-        self.assertEqual(review.frames.images[0].image.shape, (12, 32))  # Sinogram default.
+        self.assertEqual(review.frames.images[0].image.shape, (24, 32))
+        for box in review.frames.dose_boxes:
+            self.assertTrue(box.isVisible())
+            self.assertEqual(box.rect().getRect(), (2, 3, 4, 5))
         # Cancel leaves the ROI unchanged.
         self.place_roi((0, 0, 3, 3), accept=False)
         self.assertEqual(w._recipe()["preparation"]["dose_roi"], [3, 8, 2, 6])
@@ -2089,7 +2435,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.window.tomography_dose_check.setChecked(True)
         with self.assertRaisesRegex(ValueError, "Set open-beam ROI"):
             self.window._recipe()
-        # Before any preparation the dialog normalizes the view in memory.
+        # Before any preparation the editor normalizes the view in memory.
         seen = self.place_roi((2, 3, 4, 5), accept=False)
         self.assertIsNone(self.window._dataset)
         self.assertEqual(seen["first"].shape, (20, 24))
@@ -2707,7 +3053,6 @@ class LiveWorkspaceTests(unittest.TestCase):
             self.window._recipe()
 
     def test_roi_fast_scrubbing_displays_latest_request(self):
-        from neutron_imaging_gui.dose_roi_dialog import DoseRoiDialog
         from neutron_imaging_gui.prepare_preview_inputs import PreparePreviewInputs
 
         self.window.add_source_paths("white", [self.write("white.tif", 100)])
@@ -2744,10 +3089,12 @@ class LiveWorkspaceTests(unittest.TestCase):
             seen["image"] = dialog.canvas.image.copy()
             return QtWidgets.QDialog.Rejected
 
-        with mock.patch.object(PreparePreviewInputs, "pre_dose_projection", read), \
-                mock.patch.object(DoseRoiDialog, "exec", run):
+        with mock.patch.object(PreparePreviewInputs, "pre_dose_projection", read):
             self.window._edit_dose_roi()
             self.wait_for_task()
+            editor = self.window.prepare_review.dose_editor
+            run(editor)
+            editor.rejected.emit()
         self.assertEqual(seen["index"], 3)
         np.testing.assert_allclose(seen["image"], 0.04, rtol=1e-5)  # (4 - 0) / (100 - 0)
         self.assertNotIn(2, calls)  # Only the latest pending request is loaded.
@@ -2804,6 +3151,114 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.window.ring_combo.currentText(), "None")
         self.assertEqual(self.window.session["geometry"]["center"], trial["geometry"]["center"])
         self.assertTrue(self.window.session["geometry"]["adopted"])
+
+    def test_dataset_image_slider_tracks_rows_and_roles(self):
+        w = self.window
+        w.add_source_paths("white", [self.write("white.tif", 100)])
+        w.add_source_paths("projections", [self.write(f"p{i}.tif", i) for i in range(6)])
+        for mode in ("Tomography", "Radiography"):
+            w.set_stage("Dataset", mode)
+            w.source_tabs.setCurrentIndex(0)
+            self.assertEqual(w.source_slider.maximum(), 5)
+            w.source_slider.setSliderDown(True)
+            for i in (2, 5, 1, 4):
+                w.source_slider.setValue(i)
+            w.source_slider.setSliderDown(False)
+            self.assertEqual(w.file_table.currentRow(), 4)
+            self.assertEqual(w.source_position.text(), "5 / 6")
+            deadline = time.monotonic() + 5
+            while w._preview_task is not None and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(.005)
+            self.assertIsNone(w._preview_task)
+            np.testing.assert_array_equal(w.data_canvas.image, 4)
+            w.file_table.setCurrentCell(2, 0)
+            self.assertEqual(w.source_slider.value(), 2)
+            w.source_tabs.setCurrentIndex(1)
+            self.assertFalse(w.source_slider.isEnabled())
+            self.assertEqual(w.source_position.text(), "1 / 1")
+            w.source_tabs.setCurrentIndex(2)
+            self.assertEqual(w.source_position.text(), "0 / 0")
+            self.assertIsNone(w.data_canvas.image)
+
+    def test_tomography_white_only_then_add_darks(self):
+        w = self.window
+        w.add_source_paths("projections", [
+            self.write(f"p{i}.tif", 60, description=f"RotationAngle:{i * 25}") for i in range(6)
+        ])
+        w.set_stage("Dataset", "Tomography")
+        step = w.stage_docks.continue_buttons["Dataset"]
+        self.assertFalse(step.isEnabled())
+        w.add_source_paths("white", [self.write("white.tif", 110)])
+        self.assertTrue(step.isEnabled())
+        self.assertIn("without dark", w.stage_docks.status["Dataset"].text())
+        step.click()
+        self.assertEqual(w.stage, "Prepare")
+        w.outlier_check.setChecked(False)
+        w.ring_combo.setCurrentText("None")
+        self.assertTrue(w.preparation_action_state()["enabled"])
+        w.prepare_real_dataset()
+        self.wait_for_task()
+        self.assertIsNotNone(w._dataset, w.live_status.text())
+        np.testing.assert_allclose(w._dataset.projection(), 60 / 110)
+        first = w._real_run_dir
+        w.add_source_paths("dark", [self.write("dark.tif", 10)])
+        w.set_stage("Prepare", "Tomography")
+        w.prepare_real_dataset()
+        self.wait_for_task()
+        self.assertIsNotNone(w._dataset, w.live_status.text())
+        self.assertNotEqual(w._real_run_dir, first)
+        np.testing.assert_allclose(w._dataset.projection(), .5)
+
+    def test_tiff_viewer_navigation_and_role_selection(self):
+        from neutron_imaging_gui.tiff_dialog import TiffDialog
+        from neutron_imaging_gui.radiography_settings import encode_settings, load_settings
+
+        w = self.window
+        paths = [self.write(f"sample_{i}.tif", 100, description=f"Motor:{i}; BeamMonitor:{i + 10}")
+                 for i in range(2)]
+        w.add_source_paths("projections", paths)
+        w.file_table.setCurrentCell(1, 0)
+        self.assertTrue(w.tiff_button.isEnabled())
+
+        def choose(dialog):
+            self.assertEqual(dialog.files.currentIndex(), 1)
+            dialog.search.setText(field.lower())
+            dialog.previous.click()
+            self.assertEqual(dialog.files.currentIndex(), 0)
+            visible = [i for i in range(dialog.table.rowCount()) if not dialog.table.isRowHidden(i)]
+            self.assertEqual(len(visible), 1)
+            dialog.table.setCurrentCell(visible[0], 0)
+            self.assertTrue(dialog.use.isEnabled())
+            dialog.use.click()
+            return dialog.result()
+
+        with mock.patch.object(TiffDialog, "exec", choose):
+            field = "Motor"
+            w.angle_source_combo.setCurrentText("Manual range")
+            w._inspect_tiff()
+            self.assertEqual(w.angle_source_combo.currentData(), "metadata")
+            self.assertEqual(w.angle_field_combo.currentText(), "TIFF[270] Motor")
+            w.set_stage("Dataset", "Radiography")
+            w.file_table.setCurrentCell(1, 0)
+            field = "BeamMonitor"
+            w._inspect_tiff()
+        snapshot = w._radiography_settings_snapshot()
+        path = self.root / "channel.json"
+        path.write_text(encode_settings(snapshot), encoding="utf8")
+        w._apply_tiff_selection("dose channel", "auto")
+        w._use_radiography_settings({"settings": load_settings(path)})
+        self.assertEqual(w._tiff_target(), ("dose channel", "TIFF[270] BeamMonitor"))
+
+    def test_stage_three_angle_fields_round_trip(self):
+        self.dataset()
+        for field in ("SampleTheta3_VAL", "SampleTheta3_RVAL"):
+            self.window.angle_field_combo.setCurrentText(field)
+            recipe = self.window._recipe()
+            self.assertEqual(recipe["input"]["angle_key"], field)
+            self.window.angle_field_combo.setCurrentText("auto")
+            self.window._restore_scientific_recipe(recipe)
+            self.assertEqual(self.window.angle_field_combo.currentText(), field)
 
     def test_angle_metadata_selection_transform_and_inspection_round_trip(self):
         self.dataset()
@@ -3621,7 +4076,6 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertIn("Geometry", [root.child(i).text(0) for i in range(root.childCount())])
 
     def test_roi_after_preparation_uses_changed_stride_and_projection_limit(self):
-        from neutron_imaging_gui.dose_roi_dialog import DoseRoiDialog
 
         self.dataset()
         # The checkpoint retains the previous TIFF values. A changed selection
@@ -3646,9 +4100,11 @@ class LiveWorkspaceTests(unittest.TestCase):
             seen["second"] = dialog.canvas.image.copy()
             return QtWidgets.QDialog.Rejected
 
-        with mock.patch.object(DoseRoiDialog, "exec", run):
-            self.window._edit_dose_roi()
-            self.wait_for_task()
+        self.window._edit_dose_roi()
+        self.wait_for_task()
+        editor = self.window.prepare_review.dose_editor
+        run(editor)
+        editor.rejected.emit()
         self.assertEqual(seen["count"], 2)
         np.testing.assert_allclose(seen["first"], 0.5)
         np.testing.assert_allclose(seen["second"], 0.63)  # (73 - 10) / (110 - 10)

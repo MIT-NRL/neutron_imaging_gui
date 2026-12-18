@@ -295,6 +295,9 @@ def _validate_session(session: Any) -> dict[str, Any]:
         for key in ("merge_all_samples", "combine_matching_scans", "save_reduction_checkpoint"):
             if key in value:
                 check(value[key], False, f"{label}.{key}")
+        if "dose_channel" in value:
+            from .radiography_settings import validate_dose_channel
+            validate_dose_channel(value["dose_channel"])
         if "radiography_dose_rois" in value:
             from .radiography_settings import validate_dose_overrides
             validate_dose_overrides(value["radiography_dose_rois"])

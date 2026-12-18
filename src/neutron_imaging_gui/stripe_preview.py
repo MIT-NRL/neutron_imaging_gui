@@ -404,6 +404,7 @@ class StripeMethodControls(QtWidgets.QWidget):
 
 
 class StripePreviewPanel(QtWidgets.QWidget):
+    resultsChanged = QtCore.Signal()
     runRequested = QtCore.Signal(dict)
     applyRequested = QtCore.Signal(str, dict)
 
@@ -493,7 +494,7 @@ class StripePreviewPanel(QtWidgets.QWidget):
         view_options.addWidget(self.show_original)
         view_options.addStretch()
         layout.addLayout(view_options)
-        self.display_controls = ComparisonDisplay()
+        self.display_controls = ComparisonDisplay(editable=True)
         layout.addWidget(self.display_controls)
         views = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         views.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Ignored)
@@ -501,9 +502,11 @@ class StripePreviewPanel(QtWidgets.QWidget):
         self.images = [ImageCanvas(name) for name in ("A", "B", "B − A")]
         for canvas in self.images:
             views.addWidget(canvas)
-        for canvas in self.images[1:]:
-            canvas.view_box.setXLink(self.images[0].view_box)
-            canvas.view_box.setYLink(self.images[0].view_box)
+        from .view_navigation import LinkedImageViews
+        self.links = LinkedImageViews()
+        for canvas in self.images:
+            self.links.add(canvas)
+        self._display_grid = None
         layout.addWidget(views, 1)
         from .analysis_panel import AnalysisPanel
         self.analysis = AnalysisPanel(self.images[:2])
@@ -619,6 +622,7 @@ class StripePreviewPanel(QtWidgets.QWidget):
         self._result = None
         self.status.setText(message or "Settings changed. Run a preview to compare these settings.")
         self.metrics.clear()
+        self.resultsChanged.emit()
         self.set_busy(self._busy)
         self._render()
 
@@ -708,15 +712,16 @@ class StripePreviewPanel(QtWidgets.QWidget):
         units = "mm⁻¹" if sliced else "transmission"
         for canvas in self.images:
             canvas.view_box.setAspectLocked(sliced)
-        self.display_controls.set_images(
-            self.images,
-            left,
-            right,
-            diff,
-            titles=(f"A · {a['label']}", f"B · {b['label']}", "B − A"),
-            comparable=True,
-            units=units,
-        )
+        self.images[1].show()
+        if self._display_grid != (field, left.shape):
+            self.links.reset()
+            self._display_grid = field, left.shape
+        with self.links.updating_images():
+            self.display_controls.set_images(
+                self.images, left, right, diff,
+                titles=(f"A · {a['label']}", f"B · {b['label']}", "B − A"),
+                comparable=True, units=units,
+            )
         for curve, result in zip(self.curves, (a, b)):
             curve.setData(result["metrics"]["column_residual"])
         descriptions = []
@@ -729,3 +734,4 @@ class StripePreviewPanel(QtWidgets.QWidget):
                 f"{m['nonpositive']:,} nonpositive samples"
             )
         self.metrics.setText("\n".join(descriptions))
+        self.resultsChanged.emit()

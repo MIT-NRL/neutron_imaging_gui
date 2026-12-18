@@ -72,6 +72,7 @@ class ReductionConfig:
     normalize: bool = True
     merge_all_samples: bool = False
     white_alignment: dict | None = None
+    dose_channel: str = "auto"
 
     def sample_groups(self):
         return group_repeated_files(self.sample_files, combine_scans=self.combine_matching_scans,

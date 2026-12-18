@@ -220,7 +220,7 @@ class TomographyWorkspace(QtWidgets.QWidget):
         explicit_layout = QtWidgets.QVBoxLayout(explicit)
         self.projection_card = FileSelectionCard("Projections", "One image per projection angle.")
         self.white_card = FileSelectionCard("White fields", "Repeated open-beam references.")
-        self.dark_card = FileSelectionCard("Dark fields", "Repeated beam-off references.")
+        self.dark_card = FileSelectionCard("Dark fields", "Optional beam-off references.")
         for card in (self.projection_card, self.white_card, self.dark_card):
             card.set_last_directory(self._last_directory)
             explicit_layout.addWidget(card)
@@ -1097,7 +1097,7 @@ class TomographyWorkspace(QtWidgets.QWidget):
         if kind == "scan":
             self._manifest = result
             summary = result.angle_summary
-            self.dataset_summary.setPlainText("\n".join((f"Projections: {len(result.files['projections'])}", f"White fields: {len(result.files['white'])}", f"Dark fields: {len(result.files['dark'])}", f"Image: {result.shape[1]} × {result.shape[0]} · {result.dtype}", f"Estimated raw input: {result.estimated_bytes / 1024**3:.3f} GiB", f"Angles ({result.angle_source}): {summary['finite_count']}/{summary['count']} · {summary['minimum']} to {summary['maximum']} · median step {summary['median_step']}")))
+            self.dataset_summary.setPlainText("\n".join((f"Projections: {len(result.files['projections'])}", f"White fields: {len(result.files['white'])}", f"Dark fields: {len(result.files['dark'])}" if result.files["dark"] else "Preliminary · no dark correction", f"Image: {result.shape[1]} × {result.shape[0]} · {result.dtype}", f"Estimated raw input: {result.estimated_bytes / 1024**3:.3f} GiB", f"Angles ({result.angle_source}): {summary['finite_count']}/{summary['count']} · {summary['minimum']} to {summary['maximum']} · median step {summary['median_step']}")))
             self.angle_plot.clear()
             self.angle_plot.plot(np.arange(len(result.angles)), result.angles, pen=pg.mkPen("#2f6f9f", width=2), symbol="o", symbolSize=4)
             self.local_data_edit.setText(self.data_directory_edit.text().strip())

@@ -48,7 +48,7 @@ class TomographyInput:
             groups = {
                 "projections": tuple(str(path.resolve()) for path in sorted(root.glob(self.projection_pattern))),
                 "white": tuple(str(path.resolve()) for path in sorted(root.glob(self.white_pattern))),
-                "dark": tuple(str(path.resolve()) for path in sorted(root.glob(self.dark_pattern))),
+                "dark": tuple(str(path.resolve()) for path in sorted(root.glob(self.dark_pattern))) if self.dark_pattern else (),
             }
         else:
             groups = {
@@ -57,7 +57,7 @@ class TomographyInput:
                 "dark": _resolve_existing(self.dark_files),
             }
         for name, files in groups.items():
-            if not files:
+            if name != "dark" and not files:
                 raise FileNotFoundError(f"No {name} TIFF images were selected or matched.")
         return groups
 
@@ -370,11 +370,14 @@ def load_tomography_data(manifest, settings, *, progress=None, cancel_event=None
         skip=settings.get("white_skip_files", 1), maximum=settings.get("white_max_files"),
         dtype=dtype, workers=workers, progress=progress, cancel_event=cancel_event, stage="white",
     )
-    darks, dark_files = _load_group(
-        manifest.files["dark"], crop=crop, binning=binning,
-        skip=settings.get("dark_skip_files", 1), maximum=settings.get("dark_max_files"),
-        dtype=dtype, workers=workers, progress=progress, cancel_event=cancel_event, stage="dark",
-    )
+    if manifest.files["dark"]:
+        darks, dark_files = _load_group(
+            manifest.files["dark"], crop=crop, binning=binning,
+            skip=settings.get("dark_skip_files", 1), maximum=settings.get("dark_max_files"),
+            dtype=dtype, workers=workers, progress=progress, cancel_event=cancel_event, stage="dark",
+        )
+    else:
+        darks, dark_files = np.zeros_like(whites[:1]), ()
     indices = np.arange(len(manifest.files["projections"]))[:: max(1, int(settings.get("skip_files", 1)))]
     if settings.get("max_files") is not None:
         indices = indices[: int(settings["max_files"])]
@@ -421,7 +424,8 @@ def prepare_tomography(manifest, settings, *, progress=None, cancel_event=None) 
     check("prepare", 1, "Merging white and dark references")
     data = recon.combine_tomography_references(data, method=settings.get("reference_method", "mad_adaptive"))
     previews["Merged white"] = data.white_combined.copy()
-    previews["Merged dark"] = data.dark_combined.copy()
+    if manifest.files["dark"]:
+        previews["Merged dark"] = data.dark_combined.copy()
 
     check("prepare", 2, "Filtering detector and gamma outliers")
     outlier = dict(settings.get("outlier", {}))
@@ -447,9 +451,9 @@ def prepare_tomography(manifest, settings, *, progress=None, cancel_event=None) 
         )
         previews["Aligned white"] = data.white_shifted.copy()
 
-    check("prepare", 4, "Normalizing white and dark fields")
+    check("prepare", 4, "Normalizing white and dark fields" if manifest.files["dark"] else "White-only normalization")
     data = recon.normalize_white_dark(data)
-    previews["White/dark normalized"] = data.projections[projection_index].copy()
+    previews["White/dark normalized" if manifest.files["dark"] else "White-only normalized"] = data.projections[projection_index].copy()
 
     dose = settings.get("dose", {})
     check("prepare", 5, "Applying optional beam-dose normalization")

@@ -30,27 +30,64 @@ def footprint(shape, indices, rows):
     return 20*plane + 2*output + 128*1024**2, output
 
 
+def full_ram_stage(recipe, through, previous, progress, cancel):
+    """Use production kernels and retain their verified outputs until Summary."""
+    from neutron_imaging_tools.ram_preparation import RamPreparation
+    from neutron_imaging_tools.workflow_runner import prepare_recipe
+
+    store = RamPreparation()
+    result = prepare_recipe(recipe, run_dir=store.root.parent, through=through,
+                            ram_store=store, ram_source=previous, progress=progress, cancel_event=cancel)
+    # Keep only inherited stages, not the whole previous branch or task callbacks.
+    store.ram_source = store.ram_callbacks = None
+    stage = result["completed_stage"]
+    return ram_view(store, recipe, stage), f"{stage} · full scan", store
+
+
+def ram_view(store, recipe, stage):
+    """Expose a read-only selection of a full-scan RAM checkpoint to the browser."""
+    group = store.open_stage(stage)
+    data = {key: group[key] for key in group.array_keys()}
+    if not recipe["input"]["dark_files"]:
+        data.pop("dark", None)
+    if stage == "references_aligned":
+        data["white_alignment_result"] = group.attrs["metadata"]["white_alignment_result"]
+    if "projections" in data:
+        data.update(indices=list(range(data["projections"].shape[0])), row_offset=0)
+    return data
+
+
 def ram_stage(recipe, section, request, progress, cancel):
     from neutron_imaging_tools.advanced import _stripe_rows
     from .prepare_preview_inputs import PreparePreviewInputs, _cancel
 
     trial = deepcopy(recipe)
     prep = trial["preparation"]
-    if section in ("raw", "normalization"):
+    if section == "merge":
+        prep["outliers"] = {"enabled": False}
+        prep["white_alignment"] = None
+        section = "raw"
+    if section in ("raw", "alignment", "normalization"):
         prep["dose_roi"] = None
     source = PreparePreviewInputs(trial, process_cap=True, cancel_event=cancel)
     indices, rows = selection(source.shape, *request)
     peak, retained = footprint(source.shape, indices, rows)
-    if section == "raw":
+    if section in ("raw", "alignment"):
         retained = 0
         peak = int(np.prod(source.frame_shape))*80 + 128*1024**2
     source._require_preview_memory(peak, "RAM trial including retained output")
     # Preserve the output reservation without charging it again as RSS grows.
     source.trial_headroom = max(0, source._preview_available_bytes() - retained)
     source._cache_limit = min(source._cache_limit, source.trial_headroom // 8)
-    if section == "raw":
+    if section in ("raw", "alignment"):
         white, dark = source._normalization_references(progress, cancel)
-        return {"white":white, "dark":dark}, "Merged references"
+        group = {"white": white}
+        if source.refs["dark"]:
+            group["dark"] = dark
+        if section == "alignment":
+            group["white_alignment_result"] = source.alignment_result()
+            return group, "Aligned white field"
+        return group, "Merged references" if "dark" in group else "Merged white · no dark correction"
     angles = [source.projection_angle(i) for i in indices]
     stripe = section in ("stripe","denoise") and source.prep["ring_method"] != "none"
     if stripe and len(indices) != source.shape[0]:
@@ -58,10 +95,26 @@ def ram_stage(recipe, section, request, progress, cancel):
     lo, hi = rows
     if rows != (0,source.shape[1]) and section == "denoise":
         raise ValueError("Denoising needs complete projections. Choose Full scan or disable stripes for a local projection test.")
+    # The GUI keeps the highest fraction it has seen. Each pass must own
+    # a separate interval, including when stripes precede denoising.
+    phases = 1 + int(stripe) + int(section == "denoise")
+    span = 0.98 / phases
+
+    def loading(fraction, message):
+        progress(span * fraction, message)
+
     if section in ("stripe","normalized_outliers","denoise") and len(indices) == source.shape[0]:
-        data = source.sinogram_rows(lo,hi,progress,cancel).copy()
+        data = source.sinogram_rows(lo, hi, loading, cancel).copy()
         if stripe:
-            _stripe_rows(data, source.prep["ring_method"], source.prep["ring"], cancel_event=cancel)
+            method = source.prep["ring_method"]
+            total = hi - lo
+
+            def report(done):
+                progress(span * (1 + done / total),
+                         f"Stripe correction · {method} · {done}/{total} detector rows")
+
+            report(0)
+            _stripe_rows(data, method, source.prep["ring"], cancel_event=cancel, report=report)
     else:
         data = np.empty((len(indices), hi-lo, source.shape[2]), np.float32)
         for j, i in enumerate(indices):
@@ -71,14 +124,18 @@ def ram_stage(recipe, section, request, progress, cancel):
             else:
                 frame, _ = source._before_denoising(i, None, cancel)
             data[j] = frame[lo:hi]
-            progress((j+1)/len(indices), f"Projection {i} · {angles[j]:.4g}°")
+            loading((j+1)/len(indices), f"Projection {i} · {angles[j]:.4g}°")
     if section == "denoise":
+        start = span * (phases - 1)
+        progress(start, f"Denoising · 0/{len(indices)} projections")
         for j in range(len(indices)):
             _cancel(cancel)
             data[j], _ = source._denoise_frame(data[j], source.prep["denoise"],
                                                source.prep["denoise_params"], None, cancel)
-            progress((j+1)/len(indices), f"Denoising projection {indices[j]}")
+            progress(start + span * (j+1)/len(indices),
+                     f"Denoising projection {indices[j]} · {j+1}/{len(indices)}")
     _cancel(cancel)
+    progress(0.99, "Checking source files before displaying the RAM result")
     if source._source_stats() != source._fingerprint:
         raise RuntimeError("Source files changed during the RAM trial.")
     label = f"{section} · {len(indices)} views · rows [{lo},{hi})"
@@ -143,8 +200,8 @@ class ProcessingResources(QtWidgets.QGroupBox):
         w = self.owner
         if self.ram and self.target.currentIndex():
             raise ValueError("Cluster preparation requires a shared disk cache.")
-        if production and self.ram:
-            raise ValueError("RAM trials run on individual tabs. Select Disk cache and Full scan to save production results.")
+        if production and self.ram and self.scope.currentText() != "Full scan":
+            raise ValueError("Select Full scan in Dataset to prepare all projections for Geometry.")
         if not self.ram and self.scope.currentIndex():
             raise ValueError("Choose RAM for subsets. Disk cache requires explicit Full scan.")
         from .workspace_model import GPU_BM3D_LABEL, GPU_VO_LABEL
@@ -183,7 +240,8 @@ class ProcessingResources(QtWidgets.QGroupBox):
                 directory = directory.parent
             free = shutil.disk_usage(directory).free/1024**3
             views = str(indices) if len(indices)<=6 else f"0–{indices[-1]}"
-            storage = "RAM only · no restart" if self.ram else f"Resumable · {free:.1f} GiB free"
+            storage = ("RAM until Summary · Continue saves checkpoints" if self.scope.currentText() == "Full scan"
+                       else "RAM trial only · no restart") if self.ram else f"Resumable · {free:.1f} GiB free"
             self.note.setText(f"Views {views} · rows [{rows[0]}, {rows[1]}) · {shape[2]} columns\n"
                               f"Trial estimate {peak/1024**3:.2f} GiB · output {output/1024**3:.2f} GiB\n"
                               f"{w.cpu_spin.value()} CPUs · {w.memory_spin.value()} GiB limit · {storage}")

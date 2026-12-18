@@ -501,9 +501,10 @@ def _local_recipe(recipe):
     return {**recipe, "execution": local_resources(recipe["execution"], process_cap=True)}
 
 
-def prepare_dataset(recipe, run_dir, progress=None, cancel_event=None):
+def prepare_dataset(recipe, run_dir, progress=None, cancel_event=None, *, ram_source=None):
     effective = {**recipe, "execution": local_resources(recipe["execution"], process_cap=True)}
-    return prepare_recipe(effective, run_dir=run_dir, progress=progress, cancel_event=cancel_event)
+    return prepare_recipe(effective, run_dir=run_dir, progress=progress, cancel_event=cancel_event,
+                          **({"ram_source": ram_source} if ram_source is not None else {}))
 
 
 def complete_prepared_attenuation(recipe, run_dir, progress=None, cancel_event=None):

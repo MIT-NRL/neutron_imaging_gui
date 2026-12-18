@@ -393,6 +393,23 @@ class ComparisonDisplay(QtWidgets.QWidget):
         self._apply()
 
     # -- images ---------------------------------------------------------------------
+    def set_input(self, canvases, image, title, units):
+        """Show one input with the same level and colormap controls as a comparison."""
+        self.clear()
+        self.canvases = tuple(canvases)
+        self.comparable = self.shared_scale = False
+        self.units = units
+        low, high, sample = _statistics(image)
+        robust = np.percentile(sample, [1, 99]) if sample.size else (low, high)
+        self.ranges = [(increasing_levels(*robust), increasing_levels(low, high))]
+        self._samples = [sample]
+        self.canvases[0].set_image(image, title=title, levels=self.ranges[0][0])
+        for canvas in self.canvases[1:]:
+            canvas.set_image(None)
+            canvas.hide()
+        self._sync_sliders()
+        self._apply()
+
     def set_images(self, canvases, left, right, diff, *, titles, comparable=True, units="",
                    outlier_map=None, shared_scale=False):
         self.canvases = tuple(canvases)
@@ -443,7 +460,7 @@ class ComparisonDisplay(QtWidgets.QWidget):
             return
         if self.raw_toggle.isChecked() and self.raw_levels is not None:
             # Raw limits are in one unit; incomparable images keep their own.
-            ranges = ([self.raw_levels] * len(self.ranges) if self.comparable or self.shared_scale
+            ranges = ([self.raw_levels] * len(self.ranges) if len(self.ranges) == 1 or self.comparable or self.shared_scale
                       else [self.raw_levels, self._percentile_levels(1)])
         else:
             ranges = [self._percentile_levels(i) for i in range(len(self.ranges))]

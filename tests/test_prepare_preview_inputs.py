@@ -48,6 +48,36 @@ class PreparePreviewInputsTests(unittest.TestCase):
             "outliers": {"enabled": True, "dif": 50.0, "size": 3, "backend": "scipy"},
         })
 
+    def test_white_only_preview_matches_saved_dose_and_sinogram(self):
+        self.recipe["input"]["dark_files"] = []
+        source = PreparePreviewInputs(self.recipe)
+        frame = source.compare("normalization", 2)["after"]
+        rows = source.sinogram_rows(2, 5)
+        prepare_recipe(self.recipe, run_dir=self.root / "full")
+        group = StageStore(self.root / "full" / "checkpoints").open_stage("normalized")
+        np.testing.assert_allclose(frame, group["projections"][2])
+        np.testing.assert_allclose(rows, group["projections"][:, 2:5])
+
+    def test_ram_stripe_progress_reserves_time_for_correction(self):
+        from neutron_imaging_gui.processing_resources import ram_stage
+        from neutron_imaging_tools.advanced import _stripe_rows
+
+        self.recipe["preparation"].update(ring_method="sorting", ring={"size": 3})
+        events = []
+        result, _ = ram_stage(self.recipe, "stripe", ("Full scan", 0, 0, 1),
+                              lambda f, msg: events.append((f, msg)), Event())
+        expected = PreparePreviewInputs(self.recipe).sinogram_rows(0, 11)
+        _stripe_rows(expected, "sorting", {"size": 3})
+        np.testing.assert_allclose(result["projections"], expected)
+        steps = [(f, msg) for f, msg in events if msg.startswith("Stripe correction")]
+        self.assertIn("0/11 detector rows", steps[0][1])
+        self.assertIn("11/11 detector rows", steps[-1][1])
+        self.assertLess(steps[0][0], steps[5][0])
+        self.assertLess(steps[5][0], steps[-1][0])
+        self.assertLess(steps[-1][0], events[-1][0])
+        fractions = [f for f, _ in events]
+        self.assertEqual(fractions, sorted(fractions))
+
     def test_ram_subset_equivalence_and_transfer(self):
         from neutron_imaging_gui.processing_resources import ram_stage
         from neutron_imaging_gui.portable_trial import manifest, verify
@@ -287,7 +317,9 @@ class PreparePreviewInputsTests(unittest.TestCase):
             patch.object(prepare_preview_inputs, "_read", side_effect=AssertionError("unexpected TIFF read")),
             patch.object(prepare_preview_inputs, "_filter_frame", side_effect=AssertionError("unexpected filtering")),
         ):
+            counts = source.step_input("normalization", 2, "projection", -1, None, Event())[0]
             normalization = source.compare("normalization_only", index=2)
+            np.testing.assert_array_equal(counts, normalization["before"])
             from_raw = source.dose_sinogram(8)
         self.assertEqual(normalization["after_label"], "Normalized transmission")
         self.assertNotIn("trace", normalization)
@@ -298,12 +330,33 @@ class PreparePreviewInputsTests(unittest.TestCase):
             patch.object(source, "_normalization_references", side_effect=AssertionError("unexpected reference read")),
             patch.object(prepare_preview_inputs, "_read", side_effect=AssertionError("unexpected TIFF read")),
         ):
+            dose_input = source.step_input("dose", 2, "sinogram", 8, None, Event())
+            self.assertTrue(dose_input[2])
             from_flat = source.dose_sinogram(8)
+            np.testing.assert_array_equal(dose_input[0], from_flat["before"])
         np.testing.assert_array_equal(from_flat["before"], from_raw["before"])
         np.testing.assert_array_equal(from_flat["after"], from_raw["after"])
         np.testing.assert_array_equal(from_flat["trace"]["roi_median"], from_raw["trace"]["roi_median"])
         flat = StageStore(run / "checkpoints").open_stage("flat_corrected")
         np.testing.assert_array_equal(normalization["after"], flat["projections"][2])
+
+    def test_ram_stripes_feed_denoise_preview_until_method_changes(self):
+        from neutron_imaging_gui.processing_resources import full_ram_stage
+
+        recipe = deepcopy(self.recipe)
+        recipe["preparation"].update(ring_method="sorting", ring={"size": 3}, denoise="median")
+        group, _, store = full_ram_stage(recipe, "striped", None, None, Event())
+        source = PreparePreviewInputs(recipe, ram_checkpoint=(store, recipe))
+        with patch.object(source, "_normalized_preview_input",
+                          side_effect=AssertionError("Repeated upstream processing")):
+            result = source.compare("denoise", index=4)
+            np.testing.assert_array_equal(result["before"], group["projections"][4])
+        edited = deepcopy(recipe)
+        edited["preparation"]["ring"]["size"] = 5
+        changed = source.with_methods(edited)
+        image, note = changed._before_denoising(4, None, Event())
+        self.assertIn("before stripe correction", note)
+        np.testing.assert_array_equal(image, store.open_stage("normalized")["projections"][4])
 
     def test_selected_dose_and_denoise_reuse_partial_preparation(self):
         recipe = deepcopy(self.recipe)
@@ -324,10 +377,28 @@ class PreparePreviewInputsTests(unittest.TestCase):
         source = PreparePreviewInputs(recipe, run)
         with patch.object(source, "_normalized_preview_input",
                           side_effect=AssertionError("unexpected read before stripes")):
+            denoise_input = source.step_input("denoise", 4, "projection", -1, None, Event())
             denoised = source.compare("denoise", index=4)
+            np.testing.assert_array_equal(denoise_input[0], denoised["before"])
         striped = StageStore(run / "checkpoints").open_stage("striped")
         np.testing.assert_array_equal(denoised["before"], striped["projections"][4])
         self.assertIn("includes the saved stripe correction", denoised["note"])
+
+    def test_before_reads_saved_stripe_row_or_selected_ram_input(self):
+        run = self.root / "before"
+        recipe = self.recipe
+        prepare_recipe(recipe, run_dir=run)
+        source = PreparePreviewInputs(recipe, run)
+        with patch.object(source, "_raw", side_effect=AssertionError("unexpected raw read")):
+            row, _, sinogram, _ = source.step_input("stripe", 2, "sinogram", 3, None, Event())
+            self.assertTrue(sinogram)
+            np.testing.assert_array_equal(row, source.sinogram_rows(3, 4)[:, 0])
+            ram = {"indices": [1, 4], "projections": np.full((2, *source.frame_shape), .123),
+                   "row_offset": 0}
+            image, label, _, _ = source.step_input("normalized_outliers", 4, "projection", -1,
+                                                   None, Event(), ram=ram)
+            self.assertIn("RAM", label)
+            np.testing.assert_array_equal(image, ram["projections"][1])
 
     def test_missing_transmission_repair_crosses_internal_preview_tile_boundary(self):
         from neutron_imaging_tools.workflow_runner import _normalized_frame

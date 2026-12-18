@@ -31,6 +31,21 @@ def recipe(tmp_path):
     return result
 
 
+def test_merge_then_filter_references_without_caching_projections(recipe, monkeypatch):
+    recipe["preparation"]["outliers"].update(enabled=True, dif=90, size=3, backend="scipy")
+    merged = process_prepare_stage(recipe, "merged")
+    assert [stage["name"] for stage in merged["stages"]] == ["references"]
+
+    def unexpected_merge(*args, **kwargs):
+        pytest.fail("Filtering references should reuse the merge")
+
+    monkeypatch.setattr(workflow_runner, "_merged_reference_tiles", unexpected_merge)
+    filtered = process_prepare_stage(recipe, "references")
+    store = StageStore(Path(filtered["run_dir"]) / "checkpoints")
+    store.open_stage("references_filtered", parent="references", verify_data=True)
+    assert not store.stage_path("raw_filtered").exists()
+
+
 def test_stop_at_references_reads_no_projection_payloads_or_angles(recipe, monkeypatch):
     def unexpected_angles(*args, **kwargs):
         pytest.fail("Reference merging must not inspect projection angles without alignment")

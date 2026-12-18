@@ -59,6 +59,32 @@ class AngleInspectionTests(unittest.TestCase):
         self.assertTrue(result["summary"]["monotonic"])
         self.assertFalse((Path(self.directory.name) / "checkpoints").exists())
 
+    def test_custom_numeric_angle(self):
+        for i, path in enumerate(self.session["sources"]["projections"]):
+            tifffile.imwrite(
+                path, np.zeros((6, 8), np.uint16),
+                extratags=[(65080, "d", 1, i * 0.75, False)],
+            )
+        result = inspect_angles(self.session, dict(self.options, angle_key="TIFF[65080] 65080"))
+        self.assertEqual(result["angles_deg"], [0, 1.5, 3])
+
+    def test_stage_three_private_tiff_tags(self):
+        for i, path in enumerate(self.session["sources"]["projections"]):
+            tifffile.imwrite(
+                path, np.zeros((6, 8), np.uint16),
+                extratags=[
+                    (65054, "s", 0, "SampleTheta1_VAL:0.002500", False),
+                    (65064, "s", 0, f"SampleTheta3_VAL:{i}", False),
+                    (65065, "s", 0, f"SampleTheta3_RVAL:{i + 0.01}", False),
+                ],
+            )
+        for field, expected in [
+            ("SampleTheta3_VAL", [0, 2, 4]),
+            ("SampleTheta3_RVAL", [0.01, 2.01, 4.01]),
+        ]:
+            result = inspect_angles(self.session, dict(self.options, angle_key=field))
+            self.assertEqual(result["angles_deg"], expected)
+
     def test_constant_wrong_motor_warns_without_hiding_values(self):
         self.options["angle_key"] = "SampleTheta2_VAL"
         result = inspect_angles(self.session, self.options)

@@ -346,6 +346,14 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
             "Limit new Process previews to 1,000 pixels per side. Run Preview step to refresh."
         )
         self.downsample_previews.toggled.connect(lambda enabled: self._workspace_settings.setValue(key, enabled))
+        self.downsample_tomography = view.addAction("Downsample tomography previews")
+        self.downsample_tomography.setCheckable(True)
+        tomo_key = "workspace/downsample_tomography_previews"
+        self.downsample_tomography.setChecked(self._workspace_settings.value(tomo_key, False, type=bool))
+        self.downsample_tomography.setStatusTip(
+            "Limit new projection and reference comparisons to 1,536 pixels per side. Processing is unchanged."
+        )
+        self.downsample_tomography.toggled.connect(lambda enabled: self._workspace_settings.setValue(tomo_key, enabled))
         help_menu = self.menuBar().addMenu("Help")
         help_menu.addAction("About Neutron Imaging", self.show_about)
 
@@ -385,7 +393,11 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         for title in ("Projections / samples", "White fields", "Dark fields"):
             self.source_tabs.addTab(title)
         self.source_tabs.currentChanged.connect(self._source_role_changed)
-        layout.addWidget(self.source_tabs)
+        source_row = QtWidgets.QHBoxLayout()
+        source_row.addWidget(self.source_tabs, 1)
+        self.tiff_button = button("TIFF tags…", self._inspect_tiff)
+        source_row.addWidget(self.tiff_button)
+        layout.addLayout(source_row)
         self.file_table = QtWidgets.QTableWidget(0, 3)
         self.file_table.setHorizontalHeaderLabels(["File", "Role", "Location"])
         self.file_table.horizontalHeader().setSectionResizeMode(
@@ -398,6 +410,17 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         self.file_table.currentCellChanged.connect(self._file_selected)
         self.file_table.setMaximumHeight(190)
         layout.addWidget(self.file_table)
+        scrub = QtWidgets.QHBoxLayout()
+        self.source_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.source_slider.setAccessibleName("Dataset image")
+        self.source_slider.setToolTip("Drag to scrub through the selected files or use the arrow keys.")
+        self.source_slider.valueChanged.connect(lambda index: self.file_table.setCurrentCell(index, 0))
+        self.source_slider.sliderReleased.connect(self._source_scrub_finished)
+        self.source_position = QtWidgets.QLabel("0 / 0")
+        scrub.addWidget(label("Image"))
+        scrub.addWidget(self.source_slider, 1)
+        scrub.addWidget(self.source_position)
+        layout.addLayout(scrub)
         self.data_canvas = ImageCanvas("Selected detector image")
         layout.addWidget(self.data_canvas, 1)
         self.input_note = label("", muted=True)
@@ -1293,8 +1316,15 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
                 self.file_table.insertRow(row)
                 for col, value in enumerate((Path(path).name, role, str(Path(path).parent))):
                     self.file_table.setItem(row, col, QtWidgets.QTableWidgetItem(value))
-            self.input_note.setText(f"{len(paths)} {role} images · select a row to preview")
+            self.input_note.setText(f"{len(paths)} {role} images · select a row or drag the slider to preview")
         self.file_table.blockSignals(False)
+        count = self.file_table.rowCount()
+        with QtCore.QSignalBlocker(self.source_slider):
+            self.source_slider.setRange(0, max(0, count - 1))
+            self.source_slider.setValue(0)
+        self.source_slider.setEnabled(count > 1)
+        self.source_position.setText(f"{1 if count else 0} / {count}")
+        self.tiff_button.setEnabled(bool(paths) and not self.session["demo"])
         if self._source_preview_controls_slider():
             self.frame_slider.setRange(
                 0, (self.demo.frame_count - 1) if self.session["demo"] else max(0, len(paths) - 1)
@@ -1309,9 +1339,28 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         if self.session["demo"]:
             self.data_canvas.set_image(self._demo_product(role), reset=True)
 
+    def _inspect_tiff(self):
+        from .tiff_dialog import TiffDialog
+
+        paths = self.session["sources"][self._preview_role]
+        index = self.file_table.currentRow()
+        if self.session["demo"] or not 0 <= index < len(paths):
+            return
+        target, current = self._tiff_target()
+        dialog = TiffDialog(paths, index, target=target, current=current, parent=self)
+        if dialog.exec() == QtWidgets.QDialog.Accepted:
+            self._apply_tiff_selection(dialog.target, dialog.selection)
+        dialog.deleteLater()
+
+    def _tiff_target(self):
+        return None, None
+
     def _file_selected(self, row, _column, *_args):
         if row < 0:
             return
+        with QtCore.QSignalBlocker(self.source_slider):
+            self.source_slider.setValue(row)
+        self.source_position.setText(f"{row + 1} / {self.file_table.rowCount()}")
         if self.session["demo"]:
             self.data_canvas.set_image(self._demo_product(self._preview_role, row))
         else:
@@ -1319,6 +1368,10 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
             if row < len(paths):
                 self._preview_index = row
                 self._load_preview(paths[row])
+
+    def _source_scrub_finished(self):
+        if self._preview_task is None and self._source_preview_controls_slider():
+            self.refresh_images()
 
     def _load_preview(self, path):
         self._load_token += 1
@@ -1338,6 +1391,11 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
 
     def _preview_finished(self, token, path, array, note):
         self._preview_task = None
+        # During a drag the next request may already be pending. Show intermediate
+        # frames from this list without committing them as the final selection.
+        if (not self._closing and token != self._load_token and self.source_slider.isSliderDown()
+                and array is not None and path in self.session["sources"][self._preview_role]):
+            self.data_canvas.set_image(array, title=Path(path).name)
         self._preview_loaded(token, path, array, note)
         self._start_pending_preview()
 
@@ -1353,13 +1411,16 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
             return
         self._preview = array
         self._source_note = note
-        self.data_canvas.set_image(array, title=Path(path).name, reset=True)
+        self.data_canvas.set_image(array, title=Path(path).name)
         self.input_note.setText(note)
         self.frame_slider.blockSignals(True)
         self.frame_slider.setValue(self._preview_index)
         self.frame_slider.blockSignals(False)
-        self.refresh_images()
-        self.log(f"Preview loaded · {Path(path).name} · {note}")
+        if self.source_slider.isSliderDown():
+            self.status.setText(f"Preview · {Path(path).name}")
+        else:
+            self.refresh_images()
+            self.log(f"Preview loaded · {Path(path).name} · {note}")
 
     def _source_directory(self, role=None):
         directories = self.session.get("source_directories", {})
@@ -1470,8 +1531,7 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         else:
             paths = self.session["sources"][self._preview_role]
             if 0 <= value < len(paths):
-                self._preview_index = value
-                self._load_preview(paths[value])
+                self.file_table.setCurrentCell(value, 0)
 
     def _update_histogram_profile(self, image):
         self.histogram.clear()

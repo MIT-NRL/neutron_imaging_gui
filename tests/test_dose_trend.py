@@ -26,6 +26,30 @@ def _config(tmp_path):
     )
 
 
+def test_power_detection_with_multiple_fields_and_reused_id(tmp_path):
+    from neutron_imaging_gui.dose_trend import read_power
+
+    path = tmp_path / "frame.tif"
+    tifffile.imwrite(
+        path, np.ones((4, 4), np.uint16),
+        description="Motor:90; Reactor Thermal Power:5.45 MW; Gain:300",
+        extratags=[(65036, "s", 0, "ScintillatorThickness:20", False)],
+    )
+    assert read_power(path) == {"Reactor Thermal Power (MW)": 5.45}
+    assert read_power(path, "TIFF[65036] ReactorPowerThm") == {}
+
+
+def test_dose_channel_override_and_missing_field(tmp_path):
+    config = replace(_config(tmp_path), dose_channel="TIFF[270] Power")
+    _, trend = preview_dose(config, "a", {})
+    assert set(trend.power) == {"Power"}
+    np.testing.assert_allclose(trend.power["Power"], 12)
+    np.testing.assert_allclose(trend.after, 1)
+    config = replace(config, dose_channel="TIFF[65070] OtherField")
+    _, missing = preview_dose(config, "a", {}, trend)
+    assert not missing.power
+
+
 def test_dose_trend_native_shared_override_and_power(tmp_path):
     config = _config(tmp_path)
     cache = {}

@@ -73,6 +73,32 @@ def preparation_directory(recipe, *, reserve=False):
     return branch
 
 
+def _stage_keys():
+    reference = {"reference_method", "reference_params"}
+    flat = reference | {"outliers", "white_alignment"}
+    normal = flat | {"dose_roi"}
+    stripe_input = normal | {"normalized_outliers"}
+    striped = stripe_input | {"ring", "ring_method"}
+    return {
+        "references": reference,
+        "references_filtered": reference | {"outliers"},
+        "references_aligned": flat,
+        "raw_filtered": {"outliers"},
+        "flat_corrected": flat,
+        "normalized": normal,
+        "filtered": stripe_input,
+        "striped": striped,
+        "preprocessed": striped | {"denoise", "denoise_params"},
+    }
+
+
+def matches_stage(previous, recipe, stage):
+    saved, wanted = _settings(previous), _settings(recipe)
+    return (all(saved[k] == wanted[k] for k in ("input", "loading"))
+            and all(saved["preparation"].get(k) == wanted["preparation"].get(k)
+                    for k in _stage_keys()[stage]))
+
+
 def compatible_preparation_branch(recipe, priorities, preferred=()):
     """Find the best completed input for a preview, including prior recipe variants.
 
@@ -85,22 +111,7 @@ def compatible_preparation_branch(recipe, priorities, preferred=()):
         if root_or_variant.parent.name == "variants"
         else root_or_variant
     )
-    reference = {"reference_method", "reference_params"}
-    flat = reference | {"outliers", "white_alignment"}
-    normal = flat | {"dose_roi"}
-    stripe_input = normal | {"normalized_outliers"}
-    striped = stripe_input | {"ring", "ring_method"}
-    keys = {
-        "references": reference,
-        "references_filtered": reference | {"outliers"},
-        "references_aligned": flat,
-        "raw_filtered": {"outliers"},
-        "flat_corrected": flat,
-        "normalized": normal,
-        "filtered": stripe_input,
-        "striped": striped,
-        "preprocessed": striped | {"denoise", "denoise_params"},
-    }
+    keys = _stage_keys()
     wanted = _settings(recipe)
     best = root_or_variant, set()
     best_score = (False,) * len(priorities)
@@ -131,7 +142,7 @@ def compatible_preparation_branch(recipe, priorities, preferred=()):
         flat_alias = (
             saved["preparation"].get("dose_roi") is None
             and (checkpoints / "normalized" / "complete.json").is_file()
-            and all(saved["preparation"].get(k) == wanted["preparation"].get(k) for k in flat)
+            and all(saved["preparation"].get(k) == wanted["preparation"].get(k) for k in keys["flat_corrected"])
         )
         if flat_alias:
             completed.add("normalized (pre-dose)")

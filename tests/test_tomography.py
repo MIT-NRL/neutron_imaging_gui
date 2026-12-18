@@ -189,6 +189,16 @@ class TomographyCoreTests(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(trial.image)))
         self.assertIn("gradient_energy", trial.metrics)
 
+    def test_classic_white_only_normalization(self):
+        projections = tuple(self._write(f"p{i}.tif", 40, angle=i * 30) for i in range(6))
+        white = self._write("white.tif", 100)
+        manifest = inspect_dataset(TomographyInput(
+            mode="files", projection_files=projections, white_files=(white,),
+        ))
+        result = prepare_tomography(manifest, {"reference_method": "median", "ncore": 1})
+        np.testing.assert_allclose(result.previews["White-only normalized"], .4)
+        self.assertNotIn("Merged dark", result.previews)
+
     def test_actual_nit_preparation_pipeline(self):
         projections = tuple(
             self._write(f"StackTomo_{index:04d}.tif", 40 + index, angle=index * 15, shape=(16, 20))

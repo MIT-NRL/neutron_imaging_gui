@@ -208,11 +208,16 @@ class StageDocks:
         geometry = w.session["geometry"]
         trials = w.session.get("trials", [])
         volume = prepared and getattr(w._dataset, "volume", None) is not None
-        can_prepare = prepared or all(w.session["sources"][k] for k in ("projections", "white", "dark"))
+        sources = w.session["sources"]
+        can_prepare = prepared or bool(sources["projections"] and sources["white"])
+        dataset_hint = "Continue to review preparation."
+        if not can_prepare:
+            dataset_hint = "Add projections and white fields. Dark fields are optional."
+        elif not sources["dark"]:
+            dataset_hint = "Preliminary · projection / white without dark correction. Continue to Prepare."
         adopted = bool(geometry.get("adopted"))
         text, ready = {
-            "Dataset": ("Add projections, white and dark fields, set binning, then Continue."
-                        if not can_prepare else "Continue to review preparation.", can_prepare),
+            "Dataset": (dataset_hint, can_prepare),
             "Geometry": ("Finish preparation in Preprocessing first." if not current else
                          "Geometry adopted. Continue to tune reconstruction settings." if adopted else
                          "Estimate and adopt geometry, or continue with the working values.", current),

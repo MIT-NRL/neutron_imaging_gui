@@ -259,14 +259,14 @@ class ProcessingTests(unittest.TestCase):
         np.testing.assert_allclose(result.products["sample"].transmission[:2, :2], 1.0)
         np.testing.assert_allclose(result.products["sample"].transmission[2:, 2:], 0.5)
 
-    def test_tomography_still_requires_a_dark_reference(self):
+    def test_tomography_accepts_white_only(self):
         from neutron_imaging_gui.tomography import TomographyInput
 
         path = _write(self.temp_path / "image.tif", np.ones((5, 5)))
-        with self.assertRaisesRegex(FileNotFoundError, "No dark TIFF"):
-            TomographyInput(
-                mode="files", projection_files=(path,), white_files=(path,), dark_files=(),
-            ).resolve_files()
+        files = TomographyInput(
+            mode="files", projection_files=(path,), white_files=(path,), dark_files=(),
+        ).resolve_files()
+        self.assertEqual(files["dark"], ())
 
     def test_per_group_dose_rois_are_applied(self):
         shape = (6, 6)

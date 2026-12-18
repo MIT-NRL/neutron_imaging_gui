@@ -89,7 +89,8 @@ class DosePlot(QtWidgets.QWidget):
             self.primary.setXRange(.65, count + .35, padding=0)
             self.primary.enableAutoRange(axis="y")
             self.plot.getAxis("bottom").setTickSpacing(major=max(1, int(np.ceil(count/14))), minor=1)
-            if set(self.choices) != set(data.power):
+            if set(self.choices) != set(data.power) or getattr(self, "channel", None) != data.channel:
+                self.channel = data.channel
                 for check, curve in self.choices.values():
                     check.deleteLater()
                     self.secondary.removeItem(curve)
@@ -99,7 +100,7 @@ class DosePlot(QtWidgets.QWidget):
                     check = QtWidgets.QCheckBox(key)
                     check.setStyleSheet(f"color: {color}")
                     check.setToolTip("Mean of available TIFF readings per group, on the right axis.")
-                    check.setChecked(key in self.active)
+                    check.setChecked(data.channel != "auto" or key in self.active)
                     self.legend.addWidget(check)
                     self.choices[key] = check, self._curve(self.secondary, color)
                     check.toggled.connect(self._power)
@@ -108,8 +109,11 @@ class DosePlot(QtWidgets.QWidget):
         self.before.setText(f"● Before {data.before[index]:.5g}")
         if data.after is not None:
             self.after.setText(f"● After {data.after[index]:.5g}")
-        self.note.setText(f"{len(data.errors)} invalid ROI(s)" if data.errors else
-                          "Power PVs" if data.power else "No reactor power PVs in sample TIFFs")
+        if data.channel == "auto":
+            note = "Power PVs" if data.power else "No labeled reactor power · See Dataset → TIFF tags"
+        else:
+            note = "TIFF channel" if data.power else f"Missing or nonnumeric · {data.channel}"
+        self.note.setText(f"{len(data.errors)} invalid ROI(s)" if data.errors else note)
         self.note.setToolTip("\n".join(f"{name} · {msg}" for name, msg in data.errors.items()))
         for key, (check, _) in self.choices.items():
             value = data.power[key][index]
@@ -119,13 +123,38 @@ class DosePlot(QtWidgets.QWidget):
         self.active = {key for key, (check, _) in self.choices.items() if check.isChecked()}
         self.plot.getPlotItem().showAxis("right", bool(self.active))
         if self.active:
-            self.plot.setLabel("right", "Power PV")
+            self.plot.setLabel("right", "Power PV" if self.data.channel == "auto" else "TIFF value")
         for key, (_, curve) in self.choices.items():
             curve.setVisible(key in self.active)
             curve.setData(self.x, self.data.power[key])
         self.secondary.enableAutoRange(axis="y")
         self._align()
 
+
+def draw_rectangle(editor, event):
+    """Draw an inclusive pixel rectangle on either open-beam canvas."""
+    kind = event.type()
+    if kind not in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseMove,
+                    QtCore.QEvent.MouseButtonRelease):
+        return False
+    if editor.anchor is None:
+        if (kind != QtCore.QEvent.MouseButtonPress or event.button() != QtCore.Qt.LeftButton
+                or editor.canvas.roi.isVisible()):
+            return False
+    point = editor.canvas.view_box.mapSceneToView(editor.canvas.plot.mapToScene(event.pos()))
+    h, w = editor.canvas.image.shape
+    x, y = min(w-1, max(0, int(point.x()))), min(h-1, max(0, int(point.y())))
+    if editor.anchor is None:
+        if not (0 <= point.x() < w and 0 <= point.y() < h):
+            return False
+        editor.anchor = x, y
+    ax, ay = editor.anchor
+    editor._place(min(x, ax), min(y, ay), max(x, ax)+1, max(y, ay)+1)
+    if kind == QtCore.QEvent.MouseButtonRelease:
+        editor.anchor = None
+        editor.canvas.plot.viewport().unsetCursor()
+        editor.commit()
+    return True
 
 class DoseEditor(QtCore.QObject):
     """Draw in preview coordinates, save native detector [x, y, width, height]."""
@@ -213,28 +242,7 @@ class DoseEditor(QtCore.QObject):
     def eventFilter(self, obj, event):
         if self.grid is None or self.panel._busy:
             return False
-        kind = event.type()
-        if kind not in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseMove,
-                        QtCore.QEvent.MouseButtonRelease):
-            return False
-        if self.anchor is None:
-            if (kind != QtCore.QEvent.MouseButtonPress or event.button() != QtCore.Qt.LeftButton
-                    or self.canvas.roi.isVisible()):
-                return False
-        point = self.canvas.view_box.mapSceneToView(self.canvas.plot.mapToScene(event.pos()))
-        h, w = self.canvas.image.shape
-        x, y = min(w-1, max(0, int(point.x()))), min(h-1, max(0, int(point.y())))
-        if self.anchor is None:
-            if not (0 <= point.x() < w and 0 <= point.y() < h):
-                return False
-            self.anchor = x, y
-        ax, ay = self.anchor
-        self._place(min(x, ax), min(y, ay), max(x, ax)+1, max(y, ay)+1)
-        if kind == QtCore.QEvent.MouseButtonRelease:
-            self.anchor = None
-            self.canvas.plot.viewport().unsetCursor()
-            self.commit()
-        return True
+        return draw_rectangle(self, event)
 
     def _readout(self):
         x, y, width, height = self.canvas.roi_bounds()

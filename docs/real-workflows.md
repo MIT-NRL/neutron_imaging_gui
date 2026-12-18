@@ -19,6 +19,30 @@ acquisition parser.
 folder to the selected role. Use it when references have ordinary filenames or
 when adding another folder to an existing selection.
 
+Use **Include subfolders** to control the search depth. **Refresh directory** adds newly found files while keeping existing selections and processing settings. Review the updated angles before processing.
+
+Drag the **Image** slider below the file list to review rotation, or focus it
+and use the arrow keys to step one frame at a time. Zoom is preserved for
+images of the same dimensions. Select a sample, projection, white field or
+dark field and click **TIFF tags…**.
+Search by number, label or value. Previous and Next keep the filter as you
+browse the current file list. The viewer reads the first TIFF page and skips
+individual tag payloads over 1 MiB. Select a numeric field to assign it.
+The saved selection matches both the TIFF ID and field name. Use the corresponding reset button to restore automatic detection.
+
+Both Dose panels offer **Select power TIFF tag…**. Choose a numeric field and click **Plot selected tag**, or use **Reset to auto** to restore detection. This selection only affects the trend plot.
+
+- **Tomography** lets you assign the angle and dose plot channel independently.
+  Verify angles in **Inspect projection angles…**. **Use as dose channel**
+  replaces the automatic power traces with the selected numeric field.
+  **Reset dose channel** restores labeled reactor power readings.
+- **Radiography** shows the selected channel on the right axis after you
+  set an open-beam ROI and process the Dose step for all sample groups.
+  Each point averages the available readings in that group. Missing groups
+  have gaps. Automatic detection looks for labeled reactor power channels.
+  Dose normalization still uses the ROI median. The channel is included
+  in saved radiography settings.
+
 For large detectors, start with **8 × 8 binning**, projection stride, and/or a
 native-pixel crop `y0:y1,x0:x1`. Max projections zero means all selected projections.
 Changing binning changes the coordinate system: geometry centers and preview rows
@@ -34,13 +58,17 @@ enables `sample / white` transmission. Adding darks as well enables
 outlier filtering and skip reference processing. The group count shows how many
 sample images the reduction will produce. [Radiography workflow](radiography-workflow.md)
 
-**Tomography:** both white and dark fields are required. In Dataset, review
+**Tomography** requires projections and white fields. Without dark fields,
+preliminary transmission is projection / white. The reference checkpoint
+uses a zero offset and records that dark correction was skipped. Add dark
+fields and prepare again for (projection − dark) / (white − dark).
+In Dataset, review
 **Loading & projection angles**, then use **Continue** to navigate to Prepare.
 In Prepare, use the tabs to test settings. Open **Summary** to prepare all selected projections locally or submit them to the cluster.
 This runs normalization and preprocessing together. In Dataset, use **Inspect projection angles…**
-to review the angle-versus-frame plot, step sizes, and both rotation stages' raw
-metadata columns. Select `SampleTheta1_VAL` or `SampleTheta2_VAL` for a stage's
-setpoint, or the matching `RVAL` for its readback. `auto` preserves the original
+to review the angle-versus-frame plot, step sizes, and raw rotation metadata.
+Select `SampleTheta1_VAL`, `SampleTheta2_VAL`, or `SampleTheta3_VAL` for the
+setpoint, or the matching `RVAL` for the readback. `auto` preserves the original
 stage-1 preference. Missing fields never silently fall back after an explicit
 selection. The **Angle source** selector can use TIFF metadata, a manual range,
 or the explicit list stored in a reopened checkpoint. Switching to TIFF metadata
@@ -86,16 +114,35 @@ retain their original provenance.
 
 ### Review preprocessing settings on a sample
 
-Choose a tab in **Tomography → Preprocessing**. Use **Optional steps** in the right inspector to enable raw or transmission outlier removal, white-field alignment and dose correction, or choose a stripe or denoising method. The menu stays open while selecting several options. Press **Done**, Escape or click outside to close it. **Skip** excludes the selected method from the full recipe. **Hide skipped tabs** shortens the tab row to the active workflow. References, Normalize and Summary stay visible.
+All **Tomography → Preprocessing** tabs stay visible. Use each tab’s checkbox in the right column to enable or disable the correction. **Skip** moves past an unchecked step without changing the recipe. Reference merging and normalization remain required.
 
-Use **Check selected projection** to see one whole detector image after crop and binning. Use **Process and save locally** once the settings look right. Processing runs through the current tab and writes reusable checkpoints. A successful step enables **Next** at the bottom of the page. It navigates to the next enabled tab. Summary offers **Continue to geometry** after the final dataset is open. **Summary** can finish the recipe locally or submit it to Slurm. The cluster needs access to the same run directory and sources.
+When you reopen a project, jump directly to the step you want to work on.
+**Process all** runs any missing earlier steps using the saved settings.
+In **RAM** mode, review the final output folder on Summary before continuing to Geometry. In **Disk cache** mode, choose the folder and optional filtered projection cache on Dataset.
 
-| Tab | Check | Process and save locally |
+**RAM** loses unfinished results when you close the GUI. **Disk cache**
+retains completed steps across restarts. The GUI verifies the original TIFFs
+and checks the processing settings before reusing a checkpoint. Changing a
+step invalidates its result and the steps that depend on it.
+
+Each active step opens with its input in **Before**. The projection index
+follows the last projection you inspected. Dose opens on a single projection. Choose **Sinogram · all projections** for an across-angle comparison. Stripes shows a detector
+row across the scan when the upstream stack is available. Otherwise it
+shows one projection until you request the sinogram.show one projection until you request the sinogram.
+
+**Preview** tests the selected image or row in memory. **Process all** saves
+the step for the selected dataset and becomes **Reprocess**. **Continue**
+opens the following tab. Use **Browse saved** to inspect checkpoints.
+For a RAM subset, **Process scope** keeps only the trial in memory. With **Full scan**, work through the tabs or configure them and run the full preparation from **Summary**. Once the last enabled step is ready, **Continue · Geometry** verifies the full scan, saves the checkpoints and computes attenuation as needed. Closing a RAM session before this handoff discards the in-memory images. The cluster requires disk storage and access to the same run directory and sources.
+
+| Tab | Preview | Process all |
 | --- | --- | --- |
-| References | Compare a projection or a merged white/dark image before and after raw outlier filtering. For a reference, click a pixel or enter x and y to inspect every exposure and the merged value. | Save merged, filtered and aligned references as configured. With raw outliers enabled, **Save filtered projections for Normalize** also saves a compressed detector-count stack. Clearing it defers projection filtering to Normalize. Existing references-only checkpoints still contain the merged reference fields. |
-| Normalize | Inspect one whole projection in detector counts beside its flat/dark-corrected transmission. **White-field alignment** shows the alignment check. Both work before choosing a dose ROI. | When dose is enabled, save transmission before dose as `flat_corrected`. With dose off, this step saves the standard `normalized` checkpoint. |
-| Dose | Draw the open-beam ROI. The default sinogram shows the same selected row and all angles before and after applying dose. Choose a row using the slider or enter its index. **ROI center** selects the middle row of the rectangle. The plots show row consistency and the multiplier measured from the entire ROI for each projection. Select **Single projection** for a quick single-view check. | Read saved transmission, divide each projection by its open-beam median and save corrected transmission and dose diagnostics. Changing only the ROI allows reuse of pre-dose transmission and reference checkpoints. A check leaves its results in memory. |
-| Outliers | Compare transmission before and after filtering. The replacement map also appears in References and shows bright outliers in amber, dark outliers in blue and blocks containing both in violet. The check counts remaining candidates at the same threshold. | Save filtered transmission for all projections when enabled. |
+| Merge | Compare the first white or dark exposure with the merged field. Click a pixel or enter x and y to inspect every exposure and the merged value. | Merge reference exposures separately, keeping projection angles distinct. |
+| Raw outliers | Compare a projection or merged reference before and after filtering. | Filter the references. With **Cache filtered projections for Normalize** cleared in Dataset, disk mode defers projection filtering to Normalize. |
+| Align (optional) | Pick a projection and preview the white field registration. Use the automatic grid or mark matching features. Compare transmission before and after alignment. The right-hand results panel shows X and Y shifts, tilt and match counts. It also shows original detector shifts when binning changes the values. Use equal x and y binning to fit tilt. | Save the aligned white field for the whole scan. Skipping Align uses the unshifted field. |
+| Normalize | Inspect one whole projection in detector counts beside its flat/dark-corrected transmission. You can do this before choosing a dose ROI. | When dose is enabled, save transmission before dose as `flat_corrected`. With dose off, this step saves the standard `normalized` checkpoint. |
+| Dose | Draw the open-beam ROI on the pre-dose image. Scrub with the slider or click a plot to check that the sample stays outside the rectangle. The right-hand plots show measurements for viewed projections and recorded reactor power for the selected files. Missing power readings leave gaps. Apply the ROI to preview the correction. **Measure dose for every projection** checks the full scan while keeping the selected view and ROI visible. The optional sinogram shows the same selected row and all angles before and after applying dose. Choose a row using the slider or enter its index. **ROI center** selects the middle row of the rectangle. The plots show row consistency and the multiplier measured from the entire ROI for each projection. Select **Single projection** for a quick single-view check. | Read saved transmission, divide each projection by its open-beam median and save corrected transmission and dose diagnostics. Changing only the ROI allows reuse of pre-dose transmission and reference checkpoints. A check leaves its results in memory. |
+| Transmission outliers | Compare transmission before and after filtering. The replacement map also appears in Raw outliers and shows bright outliers in amber, dark outliers in blue and blocks containing both in violet. The check counts remaining candidates at the same threshold. | Save filtered transmission for all projections when enabled. |
 | Stripes | Slide, type or click to select a prepared detector row. Check two candidates on one sinogram covering all selected angles and detector columns. Compare the signed difference and column residuals. Use **Use A settings** or **Use B settings** to adopt the tested method. | Run the applied method on all detector rows. Saving this intermediate allows the denoise check to use corrected projections. |
 | Denoise | Test A and B on the same whole projection with independent median, bilateral, non-local means or CPU/GPU BM3D settings. Switch among A vs B, Input vs A and Input vs B. Use either candidate in the recipe. The readout identifies whether the input includes saved stripe correction. | Save final transmission and attenuation. |
 | Summary | Review the applied settings, selected views, crop, binning and destination. | Finish or open the prepared run. Inspect the projections and sinograms, review checkpoint storage or continue to geometry. |
@@ -104,7 +151,7 @@ The image and difference colormaps and scales can be changed after a comparison.
 
 Checks evaluate the full prepared detector for projection methods. Large images use a sampled display across the whole field, and the readout gives the sampling stride. The metrics still cover every prepared pixel. The reference trajectory uses the exact selected detector pixel. [iPod reference comparison](research/ipod-prepare-raw.png)
 
-On the native iPod crop (4,472 detector rows × 3,552 columns), a 1 GiB check displayed 1,491 × 1,184 samples covering the whole field. The raw outlier check counted 36,570 changed pixels and 54 remaining candidates, with 302 MiB peak process RSS. A selected-view dose check peaked at 591 MiB. Its first run took about 48 seconds with uncached white and dark merges. **Process references** saves those merges for subsequent checks. Timing depends on storage and reference settings.
+On the native iPod crop (4,472 detector rows × 3,552 columns), a 1 GiB check displayed 1,491 × 1,184 samples covering the whole field. The raw outlier check counted 36,570 changed pixels and 54 remaining candidates, with 302 MiB peak process RSS. A selected-view dose check peaked at 591 MiB. Its first run took about 48 seconds with uncached white and dark merges. **Process all** on Merge saves those merges for subsequent checks. Timing depends on storage and reference settings.
 
 On the binned iPod, the Dose tab displayed prepared row 75 across 96 selected projections and all 284 detector columns in about 1.1 seconds from saved pre-dose data. The illustrative ROI covers x=4–15 and y=4–15 in prepared detector pixels. The row plot samples the ROI's columns at row 75, outside the calibration rectangle. For this example its across-angle coefficient of variation rose from 9.58% to 18.17% after correction. An operator can use this independent row to decide whether the chosen reference patch tracks the background. [iPod dose sinogram](research/ipod-dose-sinogram.png)
 

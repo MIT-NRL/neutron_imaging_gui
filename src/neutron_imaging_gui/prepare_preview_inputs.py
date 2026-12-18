@@ -24,7 +24,7 @@ from neutron_imaging_tools.workflow import (
     validate_recipe,
 )
 from neutron_imaging_tools.workflow_runner import (
-    _aligned_white,
+    register_white,
     _angles,
     _calibrate_filter,
     _cancel,
@@ -56,9 +56,9 @@ _STRIPED_OPTIONS = _STRIPE_INPUT_OPTIONS | {"ring_method", "ring"}
 class _FieldComparison:
     """Accumulate whole-detector statistics and retain bounded display arrays."""
 
-    def __init__(self, shape, comparable=True, *, map_outliers=False):
+    def __init__(self, shape, comparable=True, *, map_outliers=False, downsample=True):
         h, w = self.shape = shape
-        self.stride = max(1, (max(h, w) + 1535) // 1536)
+        self.stride = max(1, (max(h, w) + 1535) // 1536) if downsample else 1
         stride = self.stride
         display_shape = ((h + stride - 1) // stride, (w + stride - 1) // stride)
         self.before = np.empty(display_shape, np.float32)
@@ -134,8 +134,8 @@ class _FieldComparison:
 
 
 def _image_comparison(before, after, labels, *, comparable=True, metrics=None, trace=None, note=None,
-                      map_outliers=False):
-    comparison = _FieldComparison(before.shape, comparable=comparable, map_outliers=map_outliers)
+                      map_outliers=False, downsample=True):
+    comparison = _FieldComparison(before.shape, comparable=comparable, map_outliers=map_outliers, downsample=downsample)
     comparison.native_pair = (before, after)
     for start in range(0, before.shape[0], 128):
         stop = start + 128
@@ -153,7 +153,9 @@ def _normalization_metrics(info):
 class PreparePreviewInputs:
     """One recipe snapshot and its reusable in-memory calibration and preview arrays."""
 
-    def __init__(self, recipe, run_dir=None, progress=None, cancel_event=None, *, process_cap=False):
+    def __init__(self, recipe, run_dir=None, progress=None, cancel_event=None, *, process_cap=False,
+                 ram_checkpoint=None, downsample=True):
+        self.downsample = downsample
         _cancel(cancel_event)
         self.recipe = validate_recipe(recipe)
         self.prep = self.recipe["preparation"]
@@ -176,7 +178,8 @@ class PreparePreviewInputs:
         self._checkpoint_recipe = None
         self._checkpoint_groups = {}
         self.reference_shift = None
-        self._open_checkpoints()
+        self.registration = {}
+        self._open_checkpoints(ram_checkpoint)
         self._fingerprint = self._source_stats()
         saved = self._checkpoint("normalized", _NORMALIZATION_OPTIONS)
         if saved is None:
@@ -302,21 +305,26 @@ class PreparePreviewInputs:
                 stats.append({"path": str(resolved), "size": size, "mtime_ns": mtime_ns})
         return stats
 
-    def _open_checkpoints(self):
-        if self.run_dir is None:
-            return
-        recipe_path = self.run_dir / "prepared-recipe.json"
-        if not recipe_path.is_file():
-            recipe_path = self.run_dir / "preparation-request.json"
+    def _open_checkpoints(self, ram_checkpoint):
+        if ram_checkpoint is not None:
+            store, recipe = ram_checkpoint
+        elif self.run_dir is not None:
+            recipe_path = self.run_dir / "prepared-recipe.json"
             if not recipe_path.is_file():
-                return
-        saved = preparation_settings(load_recipe(recipe_path))
+                recipe_path = self.run_dir / "preparation-request.json"
+                if not recipe_path.is_file():
+                    return
+            recipe = load_recipe(recipe_path)
+            store = StageStore(self.run_dir / "checkpoints")
+        else:
+            return
+        saved = preparation_settings(recipe)
         current = preparation_settings(self.recipe)
         if any(saved[k] != current[k] for k in ("input", "loading")):
             return
         self._checkpoint_recipe = saved["preparation"]
         self._active_settings = current["preparation"]
-        self._store = StageStore(self.run_dir / "checkpoints")
+        self._store = store
 
     def _checkpoint(self, name, keys):
         saved = self._checkpoint_recipe
@@ -403,13 +411,86 @@ class PreparePreviewInputs:
         _cancel(cancel)
 
         def read():
-            return _read(self.files[index], self.crop, self.binning, ncore=self.ncore)
+            frame = _read(self.files[index], self.crop, self.binning, ncore=self.ncore)
+            # A native float32 TIFF may still be mapped read-only. Avoid holding
+            # the source file open for the lifetime of a cached Qt preview.
+            return frame if frame.flags.writeable else frame.copy()
 
         # Threshold sampling can touch several full frames. Keep large raw
         # samples transient so that reference calibration survives navigation.
         if int(np.prod(self.frame_shape)) * 4 > self._cache_limit // 4:
             return read()
         return self._array(("raw", index), read)
+
+    def step_input(self, section, index, role, row, progress, cancel, *, ram=None):
+        """Read the upstream image only. Never launch a full scan to populate Before."""
+        self._index(index)
+        _cancel(cancel)
+        label = f"Projection {index}"
+        note = ""
+        if ram is not None:
+            indices, stack = ram["indices"], ram["projections"]
+            if role == "sinogram" and len(indices) == len(self.files):
+                roi = self.prep["dose_roi"] if section == "dose" else None
+                selected = row if row >= 0 else (
+                    (roi[0] + roi[1] - 1) // 2 if roi else self.frame_shape[0] // 2
+                )
+                offset = selected - ram["row_offset"]
+                if 0 <= offset < stack.shape[1]:
+                    return stack[:, offset, :], f"Detector row {selected} · RAM", True, ""
+            if role == "projection" and index in indices and stack.shape[1:] == self.frame_shape:
+                return stack[list(indices).index(index)], f"{label} · RAM", False, ""
+        if section == "merge":
+            image = self._first_reference(role)
+            label = f"First {role} exposure"
+        elif section == "raw":
+            if role in self.refs:
+                image = self._reference(role, progress, cancel)
+                label = f"Merged {role}"
+            else:
+                image = self._raw(index, cancel)
+        elif section == "normalization":
+            if role == "white_alignment":
+                image = self._filtered_reference("white", progress, cancel)[0]
+                label = "Filtered white"
+            else:
+                image = self._filtered_projection(index, progress, cancel)[0]
+        elif section in ("dose", "stripe"):
+            dose = section == "dose"
+            roi = self.prep["dose_roi"]
+            if row < 0:
+                row = (roi[0] + roi[1] - 1) // 2 if roi else self.frame_shape[0] // 2
+            if dose:
+                saved = self._flat_checkpoint()
+            elif outlier_options(self.prep["normalized_outliers"])["enabled"]:
+                saved = self._checkpoint("filtered", _STRIPE_INPUT_OPTIONS)
+            else:
+                saved = self._checkpoint("normalized", _NORMALIZATION_OPTIONS)
+                if saved is None and roi is None:
+                    saved = self._flat_checkpoint()
+            if role == "sinogram" and saved is not None:
+                if not 0 <= row < self.frame_shape[0]:
+                    raise ValueError("Choose a row inside the prepared detector.")
+                self._require_preview_memory(len(self.files) * self.frame_shape[1] * 4 + 32 * _MIB,
+                                             "Input sinogram")
+                image = np.asarray(saved["projections"][:, row, :], np.float32)
+                return image, f"Detector row {row}", True, note
+            if role == "sinogram":
+                note = "Showing one projection. Preview reads the selected row across all angles."
+            if dose:
+                image = self._preview_normalized_frame(index, progress, cancel, apply_dose=False)[1]
+            else:
+                image = self._normalized_preview_input(index, progress, cancel)
+                options = outlier_options(self.prep["normalized_outliers"])
+                if options["enabled"]:
+                    image = self._filter_transmission_input(image, options, index, progress, cancel)
+        elif section == "normalized_outliers":
+            image = self._normalized_preview_input(index, progress, cancel)
+        elif section == "denoise":
+            image, note = self._before_denoising(index, progress, cancel)
+        else:
+            raise ValueError(f"Unknown preparation step {section}")
+        return image, label, False, note or ""
 
     def locator_projection(self, index=0, cancel_event=None):
         """One prepared view for choosing detector rows: the latest saved stage if any."""
@@ -434,6 +515,12 @@ class PreparePreviewInputs:
     def _index(self, index):
         if not 0 <= index < len(self.files):
             raise IndexError("Choose a projection in the selected acquisition range.")
+
+    def _first_reference(self, role):
+        paths = self.refs.get(role)
+        if not paths:
+            raise ValueError(f"Select {role} TIFF files before previewing the merge.")
+        return _read(paths[0], self.crop, self.binning, ncore=self.ncore)
 
     def _reference(self, role, progress, cancel):
         if not self.refs[role]:
@@ -509,6 +596,8 @@ class PreparePreviewInputs:
         return _filter_frame(frame, options, threshold, self.ncore)
 
     def _filtered_reference(self, role, progress, cancel):
+        if role == "dark" and not self.refs["dark"]:
+            return np.zeros(self.frame_shape, np.float32), {}
         frame = self._reference(role, progress, cancel)
         filtered, info = self._filtered(
             frame, "outliers", role, lambda _i: frame, 1, progress, cancel,
@@ -529,6 +618,7 @@ class PreparePreviewInputs:
             if name == "references_aligned":
                 diagnostics = group.attrs["metadata"].get("white_alignment_result", {})
                 self.reference_shift = diagnostics.get("dy_dx_loaded")
+                self.registration = diagnostics
             if windowed:
                 return group["white"], group["dark"]
             return tuple(self._array(("normalization reference", role),
@@ -546,19 +636,41 @@ class PreparePreviewInputs:
             _emit(progress, 0, "Estimating white-field alignment")
             index = alignment["projection_index"]
             self._index(index)
-            points = np.asarray(alignment["points_yx"], dtype=float) / np.asarray(self.binning)
+            points = np.asarray(alignment["points_yx"], dtype=float).reshape(-1, 2) / np.asarray(self.binning)
             if np.any(points >= self.frame_shape):
                 raise ValueError("White-alignment coordinates must lie inside the loaded detector.")
             half = [max(1, int(np.ceil(alignment["half"] / b))) for b in self.binning]
             sigma = [alignment["smooth_sigma"] / b for b in self.binning]
             raw, _ = self._filtered_projection(index, progress, cancel)
-            aligned, delta = _aligned_white(raw, filtered, alignment, points, half, sigma)
+            aligned, delta, self.registration = register_white(
+                raw, filtered, alignment, points, half, sigma, self.binning,
+            )
             self.reference_shift = tuple(float(v) for v in delta)
             return aligned
 
         white = self._array(("normalization reference", "white"), white)
         dark = self._array(("normalization reference", "dark"), dark)
         return white, dark
+
+    def alignment_view(self, index, preview, progress, cancel):
+        """Display the registration pair and compare transmission with one fixed dark."""
+        self._index(index)
+        self._require_preview_memory(int(np.prod(self.frame_shape)) * 48 + 96 * _MIB,
+                                     "White-field alignment")
+        white = self._filtered_reference("white", progress, cancel)[0]
+        sample = self._filtered_projection(index, progress, cancel)[0]
+        if not preview:
+            return (white, sample), {}
+        aligned, dark = self._normalization_references(progress, cancel)
+        before = _normalized_frame(sample, white, dark, None)[0]
+        after = _normalized_frame(sample, aligned, dark, None)[0]
+        return (white, sample, before, after), self.alignment_result()
+
+    def alignment_result(self):
+        dy, dx = self.reference_shift
+        by, bx = self.binning
+        return dict(self.registration, dy_dx_loaded=[dy, dx], dy_dx_native=[dy * by, dx * bx],
+                    projection_index=self.prep["white_alignment"]["projection_index"])
 
     def _normalize_fresh(self, index, progress, cancel, references=None):
         white, dark = references or self._normalization_references(progress, cancel)
@@ -582,7 +694,8 @@ class PreparePreviewInputs:
             raise ValueError("Choose rows inside the prepared detector.")
         _cancel(cancel_event)
         filtered = outlier_options(self.prep["normalized_outliers"])["enabled"]
-        stage = self._checkpoint("filtered" if filtered else "normalized", _STRIPE_INPUT_OPTIONS)
+        stage = (self._checkpoint("filtered", _STRIPE_INPUT_OPTIONS) if filtered else
+                 self._checkpoint("normalized", _NORMALIZATION_OPTIONS))
         row_bytes = len(self.files) * (stop - start) * self.shape[2] * 4 * 4
         frame_bytes = (0 if stage is not None else
                        int(np.prod(self.native_shape)) * 8 + int(np.prod(self.frame_shape)) * 4 * 4)
@@ -730,7 +843,10 @@ class PreparePreviewInputs:
             )[0]
         return self._calibrations[key]
 
-    def _raw_comparison(self, index, role, progress, cancel, pixel_yx):
+    def _pair(self, *args, **kwargs):
+        return _image_comparison(*args, downsample=self.downsample, **kwargs)
+
+    def _raw_comparison(self, index, role, progress, cancel):
         options = outlier_options(self.prep["outliers"])
         rows, halo = self._raw_preview_tiles(options, len(self.refs.get(role, ())))
         if role == "projection":
@@ -754,7 +870,7 @@ class PreparePreviewInputs:
 
             labels = f"Merged {role}", f"Filtered {role}"
 
-        comparison = _FieldComparison(self.frame_shape, map_outliers=True)
+        comparison = _FieldComparison(self.frame_shape, map_outliers=True, downsample=self.downsample)
         threshold = (self._raw_preview_threshold(options, role, index, frame, progress, cancel)
                      if options["enabled"] else None)
         bright = dark = remaining_count = restored = 0
@@ -798,11 +914,15 @@ class PreparePreviewInputs:
                             "Remaining candidates at the same threshold": int(remaining_count)})
             if restored:
                 metrics["Nonfinite raw samples restored"] = int(restored)
-        result = comparison.result(*labels, metrics=metrics)
-        if role != "projection":
-            result["merge_trace"] = self.reference_trajectory(
-                role, pixel_yx, progress, cancel, merged=reference,
-            )
+        return comparison.result(*labels, metrics=metrics)
+
+    def _merge_comparison(self, role, pixel_yx, progress, cancel):
+        first = self._first_reference(role)
+        merged = self._reference(role, progress, cancel)
+        result = self._pair(first, merged, (f"First {role} exposure", f"Merged {role}"),
+                                   metrics={"Exposures": len(self.refs[role]),
+                                            "Method": self.prep["reference_method"]})
+        result["merge_trace"] = self.reference_trajectory(role, pixel_yx, progress, cancel, merged=merged)
         return result
 
     def _saved_doses(self):
@@ -1163,12 +1283,12 @@ class PreparePreviewInputs:
             return None
         h, w = self.frame_shape
         rows = min(h, 128)
-        display_step = max(1, (max(h, w) + 1535) // 1536)
+        display_step = max(1, (max(h, w) + 1535) // 1536) if self.downsample else 1
         display_bytes = ((h + display_step - 1) // display_step *
                          ((w + display_step - 1) // display_step) * 8)
         self._require_preview_memory(display_bytes + rows * w * 16 + 32 * _MIB,
                                      "Single-view normalization")
-        comparison = _FieldComparison(self.frame_shape, comparable=False)
+        comparison = _FieldComparison(self.frame_shape, comparable=False, downsample=self.downsample)
         counts, transmission = raw["projections"], flat["projections"]
         for start in range(0, h, rows):
             _cancel(cancel)
@@ -1189,7 +1309,7 @@ class PreparePreviewInputs:
             index, progress, cancel, return_counts=dose is None, apply_dose=False,
         )
         if dose is None:
-            return _image_comparison(
+            return self._pair(
                 before, uncorrected, ("Projection counts", "Normalized transmission"),
                 comparable=False, metrics=_normalization_metrics(info),
             )
@@ -1205,7 +1325,7 @@ class PreparePreviewInputs:
         metrics = _normalization_metrics(info)
         metrics.update({"Open-beam median before dose": info["dose_roi_median"],
                         "Dose multiplier": info["dose_multiplier"]})
-        return _image_comparison(
+        return self._pair(
             uncorrected, after, ("Normalized transmission", "After open-beam dose correction"),
             metrics=metrics, trace=trace,
         )
@@ -1296,10 +1416,13 @@ class PreparePreviewInputs:
         before = self._normalized_preview_input(index, progress, cancel)
         if not options["enabled"]:
             return before, note
+        return self._filter_transmission_input(before, options, index, progress, cancel), note
+
+    def _filter_transmission_input(self, before, options, index, progress, cancel):
         after = np.empty_like(before)
         for start, stop, tile, selected, _ in self._preview_outlier_tiles(before, options, index, progress, cancel):
             after[start:stop] = tile[selected]
-        return after, note
+        return after
 
     def _bm3d_preview(self, before, params, progress, cancel):
         from neutron_imaging_tools.denoising import denoise_image
@@ -1375,7 +1498,7 @@ class PreparePreviewInputs:
                 _emit(progress, .4 + .3 * (i + fraction), f"{'AB'[i]} · {message}")
 
             after, note = self._denoise_frame(before, method, params, report, cancel)
-            result = _image_comparison(
+            result = self._pair(
                 before, after, ("Input transmission", method),
                 metrics={"Nonpositive transmission samples": int(np.count_nonzero(after <= 0))},
                 note=note,
@@ -1395,8 +1518,10 @@ class PreparePreviewInputs:
         self._index(index)
         cancel = cancel_event
         _cancel(cancel)
-        if section == "raw" and (role == "projection" or role in self.refs):
-            result = self._raw_comparison(index, role, progress, cancel, pixel_yx)
+        if section == "merge":
+            result = self._merge_comparison(role, pixel_yx, progress, cancel)
+        elif section == "raw" and (role == "projection" or role in self.refs):
+            result = self._raw_comparison(index, role, progress, cancel)
         elif section == "white_alignment" or (section == "raw" and role == "white_alignment"):
             h, w = self.frame_shape
             self._require_preview_memory(h * w * 4 * 11 + 96 * _MIB, "White alignment")
@@ -1405,7 +1530,7 @@ class PreparePreviewInputs:
             metrics = {"White alignment enabled": self.prep["white_alignment"] is not None}
             if self.reference_shift is not None:
                 metrics.update(zip(("Row shift (prepared px)", "Column shift (prepared px)"), self.reference_shift))
-            result = _image_comparison(before, after, ("Filtered white", "Aligned white"), metrics=metrics)
+            result = self._pair(before, after, ("Filtered white", "Aligned white"), metrics=metrics)
         elif section in {"normalization", "normalization_only"}:
             dose = self.prep["dose_roi"] if section == "normalization" else None
             result = self._normalization_comparison(
@@ -1416,7 +1541,7 @@ class PreparePreviewInputs:
             options = outlier_options(self.prep["normalized_outliers"])
             labels = "Normalized transmission", "After transmission outlier filter"
             if options["enabled"]:
-                comparison = _FieldComparison(before.shape, map_outliers=True)
+                comparison = _FieldComparison(before.shape, map_outliers=True, downsample=self.downsample)
                 bright = dark = remaining = 0
                 for start, stop, tile, selected, threshold in self._preview_outlier_tiles(
                     before, options, index, progress, cancel,
@@ -1433,7 +1558,7 @@ class PreparePreviewInputs:
                     "Remaining candidates at the same threshold": int(remaining),
                 })
             else:
-                result = _image_comparison(
+                result = self._pair(
                     before, before, labels, metrics={"Filter enabled": False}, map_outliers=True,
                 )
         elif section == "denoise":
@@ -1442,7 +1567,7 @@ class PreparePreviewInputs:
             params = self.prep["denoise_params"]
             after, detail = self._denoise_frame(before, method, params, progress, cancel)
             note = " ".join(filter(None, (note, detail)))
-            result = _image_comparison(
+            result = self._pair(
                 before, after, ("Before projection denoising", "Denoised transmission"),
                 metrics={"Nonpositive transmission samples": int(np.count_nonzero(after <= 0))},
                 note=note,

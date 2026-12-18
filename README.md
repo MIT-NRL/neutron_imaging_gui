@@ -34,8 +34,10 @@ both white and dark corrections. **Merged counts only** skips normalization even
 when references are loaded. Saving a named workspace also keeps a lossless
 checkpoint of completed radiography results. Keep the sibling `.results`
 directory with the project so Review can reopen without processing.
-MAD adaptive is the default merge. Tomography
-supports lossless Zarr v3 stages, advanced preprocessing, measured center/roll,
+MAD adaptive is the default merge. Tomography requires white fields and uses
+projection / white for preliminary scans without darks. Add dark fields and
+prepare again for dark correction. The Image slider under the Dataset file
+list scrubs through each group in both modes. Tomography supports lossless Zarr v3 stages, advanced preprocessing, measured center/roll,
 actual top/middle/bottom reconstruction trials, and LEAP volume jobs locally or
 through Slurm. Prepare includes reference merge choices and independent outlier
 filters on raw projections plus merged white/dark references, and normalized transmission. Raw filtering defaults to the NIT kernel 5/auto sigma 8; normalized filtering
@@ -275,7 +277,7 @@ neutron-imaging-gui
 ## Conda package
 
 The repository includes a `noarch: python` recipe in `conda.recipe`. The GUI
-requires `neutron-imaging-tools >=0.2.7`. Build the matching backend recipe
+requires `neutron-imaging-tools >=0.2.8`. Build the matching backend recipe
 first if this version is unavailable in your channels and include the local
 build channel with `-c local`.
 

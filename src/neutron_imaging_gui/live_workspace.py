@@ -339,6 +339,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         for widget in (self.radio_output_combo, self.dose_check, *self._radio_dose_widgets[2:], self.roi_readout):
             form.takeRow(widget)
             dose_form.addRow(widget)
+        self.radio_channel_button = button("Select power TIFF tag…", self._pick_power_channel)
+        dose_form.addRow(self.radio_channel_button)
+        self._radio_dose_widgets.append(self.radio_channel_button)
         self.image_inspector.layout().insertWidget(3, self.radiography_dose_group)
 
         variants_row = self.preprocess_page.layout().itemAt(0).layout()
@@ -390,6 +393,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 "SampleTheta1_RVAL",
                 "SampleTheta2_VAL",
                 "SampleTheta2_RVAL",
+                "SampleTheta3_VAL",
+                "SampleTheta3_RVAL",
                 "SampleTheta_VAL",
                 "SampleTheta_RVAL",
                 "RotationAngle",
@@ -565,7 +570,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.preprocess_inspector.layout().insertWidget(5, group)
         self.live_groups.append(group)
         group, form = form_group("Open-beam dose correction")
-        self.tomography_dose_check = QtWidgets.QCheckBox("Beam-dose normalization")
+        self.tomography_dose_check = QtWidgets.QCheckBox("Enable beam-dose normalization")
         self.tomography_dose_check.toggled.connect(self.dose_check.setChecked)
         self.dose_check.toggled.connect(self.tomography_dose_check.setChecked)
         form.addRow(self.tomography_dose_check)
@@ -581,6 +586,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.dose_roi_summary = label("No open-beam ROI set", muted=True)
         self.dose_roi_summary.setWordWrap(True)
         form.addRow(self.dose_roi_summary)
+        self.power_channel_button = button("Select power TIFF tag…", self._pick_power_channel)
+        form.addRow(self.power_channel_button)
+        self.power_channel_note = label("", muted=True)
+        self.power_channel_note.setTextFormat(QtCore.Qt.PlainText)
+        self.power_channel_note.setWordWrap(True)
+        form.addRow(self.power_channel_note)
         form.addRow(
             label(
                 "Placed on normalized transmission before dose correction. Scrub all "
@@ -589,25 +600,21 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             )
         )
         self.dose_group = group
-        alignment_group, alignment_form = form_group("White-field / scintillator alignment")
-        self.white_alignment_group = alignment_group
-        alignment_form.addRow(self.edit_crop_button)
-        alignment_form.addRow(self.crop_summary)
-        self.white_alignment_check = QtWidgets.QCheckBox("Align white field using detector defect spots")
-        alignment_form.addRow(self.white_alignment_check)
-        self.white_alignment_settings = QtWidgets.QPlainTextEdit()
-        self.white_alignment_settings.setMaximumHeight(150)
-        alignment_form.addRow("Alignment settings (JSON)", self.white_alignment_settings)
-        alignment_form.addRow(label(
-            "points_yx are seed spots [Y, X] in the cropped, unbinned detector, not a shift. "
-            "projection_index selects the loaded projection; half is the native search half-width. "
-            "Adjust seeds when changing crop. Binning is applied automatically.", muted=True))
-        self.white_alignment_result = label("Alignment disabled", muted=True)
+        from .radiography_process import WhiteAlignmentControls
+        self.white_alignment_group = WhiteAlignmentControls(tomography=True)
+        self.white_alignment_check = self.white_alignment_group.enabled_check
+        alignment_form = self.white_alignment_group.layout()
+        self.alignment_projection = integer(0, 0, 999999)
+        alignment_form.addRow("Projection index", self.alignment_projection)
+        self.white_alignment_result = label("", muted=True)
+        self.white_alignment_result.setWordWrap(True)
         alignment_form.addRow(self.white_alignment_result)
-        self.live_groups.append(alignment_group)
-        self.white_alignment_check.toggled.connect(self._white_alignment_changed)
-        self.white_alignment_settings.textChanged.connect(self._white_alignment_changed)
-        self.normalization_note = label("White / dark normalization · required", muted=True)
+        self.live_groups.append(self.white_alignment_group)
+        self.white_alignment_group.changed.connect(self._white_alignment_changed)
+        self.alignment_projection.valueChanged.connect(self._white_alignment_changed)
+        self.reference_merge_group.layout().addRow(self.edit_crop_button)
+        self.reference_merge_group.layout().addRow(self.crop_summary)
+        self.normalization_note = label("White-field normalization", muted=True)
         self.live_groups.append(self.normalization_note)
         self.legacy_operations_group = self.outlier_check.parentWidget()
         self.preprocess_inspector.layout().insertWidget(2, group)
@@ -617,7 +624,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.tomography_storage = group
         from .processing_resources import ProcessingResources
         self.processing_resources = ProcessingResources(self)
-        form.addRow(self.processing_resources)
+        self.data_inspector.layout().insertWidget(5, self.processing_resources)
         checkout = Path(__file__).resolve().parents[2]
         default_dir = (checkout if (checkout / "pyproject.toml").is_file() else Path.cwd()) / "runs"
         default_dir /= datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -635,7 +642,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 muted=True,
             )
         )
-        self.data_inspector.layout().insertWidget(2, group)
+        self.data_inspector.layout().insertWidget(6, group)
         self.live_groups.append(group)
 
         group, form = form_group("Run preparation")
@@ -679,7 +686,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.prepare_button = button(
             "Normalize && preprocess", self.prepare_real_dataset, primary=True
         )
+        self.final_folder_button = button("Choose final output folder…", self.choose_output_folder)
+        form.addRow(self.final_folder_button)
         form.addRow(self.prepare_button)
+        self.preprocess_view.addItem("Attenuation")
         self.preparation_action_group = group
         self.preprocess_inspector.layout().addWidget(group)
         self.live_groups.append(group)
@@ -1029,11 +1039,13 @@ class LiveWorkspaceWindow(WorkspaceWindow):
     def _white_alignment_changed(self, *_args):
         if self._updating:
             return
-        self.session["pipeline"].update(
-            white_alignment_enabled=self.white_alignment_check.isChecked(),
-            white_alignment_text=self.white_alignment_settings.toPlainText(),
-        )
-        self.white_alignment_settings.setEnabled(self.white_alignment_check.isChecked())
+        settings = self.white_alignment_group.settings()
+        enabled = settings.pop("enabled")
+        settings.update(projection_index=self.alignment_projection.value(),
+                        shift_mode="affine" if settings["tilt"] else "fourier")
+        if settings["method"] == "defect_minimum" and not settings["tilt"]:
+            settings.pop("tilt")
+        self.session["pipeline"].update(white_alignment_enabled=enabled, white_alignment_text=json.dumps(settings))
         self.mark_dirty()
         if self._live_ready:
             self._apply_live_state()
@@ -1085,13 +1097,13 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._updating = True
         pipeline = self.session["pipeline"]
         alignment = (self.session.get("scientific_recipe") or {}).get("preparation", {}).get("white_alignment")
-        self.white_alignment_check.setChecked(pipeline.get("white_alignment_enabled", alignment is not None))
-        default_alignment = {"method": "defect_minimum", "points_yx": [[3341, 3535]],
-                             "projection_index": 0, "half": 180, "smooth_sigma": 5.0,
-                             "subpixel": True, "shift_mode": "fourier"}
-        self.white_alignment_settings.setPlainText(pipeline.get(
-            "white_alignment_text", json.dumps(alignment or default_alignment, indent=2)))
-        self.white_alignment_settings.setEnabled(self.white_alignment_check.isChecked())
+        text = pipeline.get("white_alignment_text")
+        settings = json.loads(text) if text else alignment or {"method": "grid"}
+        settings.setdefault("method", "defect_minimum")
+        self.white_alignment_group.restore(dict(settings, enabled=pipeline.get(
+            "white_alignment_enabled", alignment is not None)))
+        with QtCore.QSignalBlocker(self.alignment_projection):
+            self.alignment_projection.setValue(settings.get("projection_index", 0))
         for stage in ("raw", "normalized"):
             config = pipeline.get(f"{stage}_filter", {})
             enabled = (
@@ -1289,7 +1301,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     def _recipe(self, *, preview_section=None, snapshot_only=False):
         options = self._loading_options()
-        raw_preview = preview_section in ("raw", "locator", "white_alignment", "normalization_only")
+        raw_preview = preview_section in ("merge", "raw", "locator", "white_alignment", "normalization_only")
         if not raw_preview and self.session["pipeline"]["dose"] and (
             self._dose_roi_frame != "processed"
             or self._dose_roi_loading != self._roi_loading_signature(options)
@@ -1312,6 +1324,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         snapshot = session if snapshot_only else deepcopy(session)
         if raw_preview:
             snapshot["pipeline"]["dose"] = False
+        if preview_section in ("merge", "raw"):
+            snapshot["pipeline"]["white_alignment_enabled"] = False
         recipe = self._backend().make_recipe(snapshot, options)
         recipe.setdefault("execution", {}).update(self._resources())
         return recipe
@@ -1542,11 +1556,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 f"ROI x={roi[0]}, y={roi[1]} · {roi[2]} × {roi[3]} prepared px" if valid
                 else "No open-beam ROI set for this crop and binning"
             )
-            self.draw_dose_roi_button.setText("Edit open-beam ROI…" if valid else "Set open-beam ROI…")
-        alignment_summary = getattr(self._dataset, "summary", {}).get("white_alignment") if self._dataset else None
+            self.draw_dose_roi_button.setText("Edit open-beam ROI" if valid else "Set open-beam ROI")
         self.white_alignment_result.setText(
-            "Measured alignment: " + json.dumps(alignment_summary)
-            if alignment_summary else "Alignment will be measured during preparation"
+            "Preview to check the measured shift and tilt."
             if self.white_alignment_check.isChecked() else "Alignment disabled")
         self.legacy_operations_group.setVisible(not real)
         for widget in self._demo_only_controls:
@@ -1573,7 +1585,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                             self.raw_filter_group, self.radiography_dose_group]
             if not radiography:
                 ordered += [
-                    self.prepare_review.options_bar, self.reference_merge_group,
+                    self.prepare_review.results_group,
+                    self.reference_merge_group,
                     self.raw_filter_group,
                     self.white_alignment_group,
                     self.normalization_note,
@@ -1643,7 +1656,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.cancel_live_button,
         ]:
             widget.setVisible(real)
-        self.refresh_directory.setVisible(real and self.mode == "Radiography")
+        self.refresh_directory.setVisible(real)
+        self.include_subfolders.setEnabled(not busy)
         self.refresh_directory.setEnabled(self._live_task is None and any(self.session["sources"].values()))
         self.expert_group.setVisible(real and self.expert_toggle.isChecked())
         self.radiography_denoise_group.setVisible(real and self.mode == "Radiography")
@@ -1651,7 +1665,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.preparation_action_group.setVisible(real and self.mode == "Tomography")
         self.method_preview_button.setVisible(not real)
         self.scientific_loading_group.setVisible(real and self.mode == "Tomography")
-        self.tomography_storage.setVisible(real and self.mode == "Tomography")
+        self.processing_resources.setVisible(real and self.mode == "Tomography")
+        self.tomography_storage.setVisible(real and self.mode == "Tomography" and not self.processing_resources.ram)
+        self.final_folder_button.setVisible(self.processing_resources.ram)
+        self.final_folder_button.setEnabled(not busy)
         self.processing_resources.setEnabled(not busy)
         if real and self.mode == "Tomography" and self.stage == "Dataset":
             self.processing_resources.update_estimate()
@@ -1713,9 +1730,13 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                                      if self._radio_normalizes() and not has_white else
                                      "Process every sample group and open Review.")
         self.radiography_export_button.setEnabled(not busy and self._live_result is not None)
-        self.prepare_button.setEnabled(not busy and has_samples and has_white and has_dark)
+        self.normalization_note.setText(
+            "Transmission = (projection − dark) / (white − dark)" if has_dark else
+            "Preliminary · projection / white without dark correction"
+        )
+        self.prepare_button.setEnabled(self.mode == "Tomography" and not busy and has_samples and has_white)
         self.prepare_button.setToolTip(
-            "Tomography preparation requires projections, white and dark fields."
+            "Tomography requires projections and white fields. Dark correction is optional."
         )
         self.inspect_angles_button.setEnabled(not busy and has_samples)
         self.storage_button.setEnabled(not busy and has_samples)
@@ -1823,6 +1844,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.mode == "Tomography" and not busy and has_samples
         )
         self.draw_dose_roi_button.setEnabled(not busy and has_samples)
+        self.power_channel_button.setEnabled(not busy and has_samples)
+        self._sync_power_channel()
         self.voxel_spin.setEnabled(False)
         self.voxel_spin.setToolTip(
             "Volume sampling follows the loaded detector pitch. Change binning to change sampling."
@@ -2044,6 +2067,61 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             note = group.layout().itemAt(1, QtWidgets.QFormLayout.SpanningRole)
             if note is not None and note.widget() is not None:
                 note.widget().setVisible(not radio or getattr(self, f"{stage}_filter_check").isChecked())
+
+    def _sync_power_channel(self):
+        channel = self.session["pipeline"].get("dose_channel", "auto")
+        name = "Auto · labeled reactor power PVs" if channel == "auto" else channel
+        self.power_channel_note.setText(f"Plot · {name}")
+        for control in (self.radio_channel_button, self.power_channel_button):
+            control.setToolTip(f"Plot · {name}\nThe open-beam ROI determines the correction.")
+
+    def _pick_power_channel(self):
+        from .tiff_dialog import TiffDialog
+
+        if self._live_task is not None:
+            return
+        if self.mode == "Tomography":
+            review = self.prepare_review
+            editor = review.dose_editor
+            index = editor._current["index"] if editor else review.frames.index.value()
+            paths = self.session["sources"]["projections"][::self.projection_stride.value()]
+            paths = paths[:review.frames.index.maximum() + 1]
+        else:
+            _, paths = self.radiography_process.selected_files()
+            index = 0
+        if not paths:
+            self.live_status.setText("Select a sample image first.")
+            return
+        dialog = TiffDialog(paths, min(index, len(paths)-1), target="dose channel",
+                            current=self.session["pipeline"].get("dose_channel", "auto"), parent=self)
+        if dialog.exec() == QtWidgets.QDialog.Accepted:
+            self._apply_tiff_selection(dialog.target, dialog.selection)
+        dialog.deleteLater()
+
+    def _tiff_target(self):
+        if self._live_task is not None:
+            return None, None
+        if self.mode == "Tomography":
+            return "angle", self.angle_field_combo.currentText()
+        return "dose channel", self.session["pipeline"].get("dose_channel", "auto")
+
+    def _apply_tiff_selection(self, target, selector):
+        if self._live_task is not None:
+            return
+        if target == "angle":
+            self.angle_source_combo.setCurrentIndex(self.angle_source_combo.findData("metadata"))
+            if self.angle_field_combo.findText(selector) < 0:
+                self.angle_field_combo.addItem(selector)
+            self.angle_field_combo.setCurrentText(selector)
+        elif target == "dose channel":
+            self.session["pipeline"]["dose_channel"] = selector
+            self._sync_power_channel()
+            if self.mode == "Radiography":
+                self.radiography_process.invalidate("dose")
+            elif self.stage == "Prepare":
+                self.prepare_review.refresh_power(selector)
+            self.mark_dirty()
+        self.live_status.setText(f"TIFF {target} · {selector}")
 
     def _sync_mode_chrome(self):
         """Hide tomography/cluster concepts that have no meaning for radiography."""
@@ -2544,15 +2622,16 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         )
         if folder:
             previous = self.session.get("source_directories", {}).get("dataset")
-            if previous and self.mode == "Radiography" and Path(folder).resolve() == Path(previous):
+            if previous and Path(folder).resolve() == Path(previous):
                 self.refresh_dataset_directory()
             else:
                 self.import_dataset_folder(folder)
 
     def refresh_dataset_directory(self):
-        if self._live_task is not None or self.session["demo"] or self.mode != "Radiography":
+        if self._live_task is not None or self.session["demo"]:
             return
         sources = self.session["sources"]
+        tomography = self.mode == "Tomography"
         folders = self.session.get("source_directories", {})
         recursive = self.include_subfolders.isChecked()
         roots = {}
@@ -2590,9 +2669,17 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
         def loaded(additions):
             count = sum(map(len, additions.values()))
+            if recursive != bool(folders.get("recursive")):
+                self.session.setdefault("source_directories", {})["recursive"] = recursive
+                self.mark_dirty()
             if not count:
                 self.live_status.setText("No new TIFFs found. Current results retained.")
                 return
+            if tomography:
+                self._clear_real_data(keep_processing_settings=True)
+                self.session["geometry"]["adopted"] = False
+                self.session["trials"] = []
+                self._refresh_trials()
             for role, paths in additions.items():
                 sources[role].extend(paths)
             self.session.setdefault("source_directories", {})["recursive"] = recursive
@@ -2604,7 +2691,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self._refresh_file_table()
             self._apply_live_state()
             self.mark_dirty()
-            self.live_status.setText(f"Added {count} TIFFs. Process again to include the new data.")
+            extra = ""
+            if tomography and additions["projections"]:
+                extra = f" {len(sources['projections'])} projections total. Check angles and the projection limit."
+            self.live_status.setText(f"Added {count} TIFFs.{extra} Process again to include the new data.")
 
         self._start_operation("Checking for new TIFFs…", scan, loaded, show_activity=False)
 
@@ -2664,7 +2754,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         with QtCore.QSignalBlocker(self.radio_grouping):
             self.radio_grouping.setCurrentIndex(0)
 
-    def _clear_real_data(self):
+    def _clear_real_data(self, *, keep_processing_settings=False):
         if self._live_ready:
             self.postprocessing.clear()
             self.postprocessing.open_section("view", restore=True)
@@ -2690,28 +2780,33 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.session.pop("radiography_cache", None)
         self.session.pop("radiography_replay", None)
         self.session.pop("radiography_result_settings", None)
-        self.session["pipeline"].pop("radiography_dose_rois", None)
+        if not keep_processing_settings:
+            self.session["pipeline"].pop("radiography_dose_rois", None)
         self.session.pop("radiography_variants", None)
         self.session["display"].pop("radiography_process_step", None)
         self._radiography_step_state = self._radiography_step_session = None
         if self._live_ready:
             self.radiography_process.clear_stage_results()
-        self.session.pop("dose_roi_state", None)
+        if not keep_processing_settings:
+            self.session.pop("dose_roi_state", None)
+        self.session.pop("prepare_view", None)
         self.session.pop("geometry_preview", None)
         self.session.pop("selected_trial", None)
         self.session.pop("volume_indices", None)
         self.session.pop("selected_reconstruction_stage", None)
         self.session.pop("postprocessing_section", None)
-        self._dose_roi_frame = None
-        self._dose_roi_loading = self._dose_roi_active_loading = None
+        self._dose_roi_active_loading = None
         self._dose_roi_preview = None
         self._dose_roi_recipe = None
         self._roi_generation += 1
         self._roi_pending_index = None
-        self.session["pipeline"]["dose"] = False
-        self.session["display"].pop("roi", None)
-        if self._live_ready:
-            self.dose_check.setChecked(False)
+        if not keep_processing_settings:
+            self._dose_roi_frame = None
+            self._dose_roi_loading = None
+            self.session["pipeline"]["dose"] = False
+            self.session["display"].pop("roi", None)
+            if self._live_ready:
+                self.dose_check.setChecked(False)
         if self._live_ready:
             for canvas in (self.preprocess_a, self.preprocess_b, *self.trial_images):
                 canvas.set_image(None, title="No scientific checkpoint")
@@ -2919,6 +3014,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             denoise_method=denoise_method,
             denoise_params=denoise_params,
             dose_normalization=dose,
+            dose_channel=pipeline.get("dose_channel", "auto"),
             dose_roi=tuple(int(v) for v in roi) if roi and not preview else None,
             dose_rois={name: tuple(bounds) for name, bounds in overrides.items()} if overrides and (dose or through == "dose") else None,
             crop=pipeline.get("radiography_crop"),
@@ -2932,6 +3028,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             "outliers": self.outlier_check.isChecked(),
             "dose": self.dose_check.isChecked(),
             "radiography_crop": deepcopy(pipeline.get("radiography_crop")),
+            "dose_channel": pipeline.get("dose_channel", "auto"),
             "radiography_dose_rois": deepcopy(pipeline.get("radiography_dose_rois", {})),
             "radiography_output": self.radio_output_combo.currentText(),
             "radiography_alignment": self.radiography_process.alignment.settings(),
@@ -3136,6 +3233,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             else:
                 expert.pop(method, None)
         if stage == "dose":
+            target["dose_channel"] = source.get("dose_channel", "auto")
             current["dose_roi"] = deepcopy(settings.get("dose_roi"))
         self._use_radiography_settings({"settings": current})
         return True
@@ -3224,6 +3322,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.session["display"].pop("radiography_crop_draft", None)
         self.session["pipeline"].pop("radiography_alignment", None)
         self.session["pipeline"].pop("radiography_dose_rois", None)
+        self.session["pipeline"]["dose_channel"] = "auto"
         self.session["pipeline"]["combine_matching_scans"] = False
         self.session["pipeline"].update(deepcopy(settings["pipeline"]))
         roi = settings.get("dose_roi")
@@ -3569,7 +3668,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._preview = array
         self._source_note = note
         self.data_canvas.set_image(
-            array, title=Path(path).name if array is not None else "Preview unavailable", reset=True
+            array, title=Path(path).name if array is not None else "Preview unavailable"
         )
         self.input_note.setText(note)
 
@@ -3767,93 +3866,14 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             panel._preview()
 
     def _edit_tomography_dose_roi(self):
-        """Place the open-beam ROI on pre-dose transmission, scrubbing every view."""
-        from .dose_roi_dialog import DoseRoiDialog
-        from .prepare_preview_inputs import PreparePreviewInputs
-        from .preparation_runs import compatible_preparation_branch
-
-        try:
-            options = self._loading_options()
-            signature = self._roi_loading_signature(options)
-            session = deepcopy(self.session)
-            session["pipeline"]["dose"] = False
-            recipe = self._backend().make_recipe(session, options)
-            limits = self._backend().local_resources(self._resources(), process_cap=True)
-            recipe["execution"].update(memory_gb=limits["memory_gb"], cpus=limits["cpus"])
-            review = self.prepare_review
-            branch, saved = compatible_preparation_branch(
-                recipe, ("flat_corrected", "raw_filtered", "references_filtered", "references"),
-                (review.partial_path, self._real_run_dir),
-            )
-        except Exception as exc:
-            self.live_status.setText(str(exc))
+        if self._live_task is not None:
             return
-        run_dir = str(branch) if saved else None
-        index = self.prepare_review.frames.index.value()
-        current = self.session["display"].get("roi") if self._dose_roi_frame == "processed" else None
-        holder = {}
-
-        def load(i):
-            def work(progress, cancel):
-                from neutron_imaging_tools.resources import resource_context
-
-                with resource_context(recipe["execution"]):
-                    source = holder.get("source")
-                    if source is None:
-                        source = holder["source"] = PreparePreviewInputs(
-                            recipe, run_dir=run_dir, progress=progress, cancel_event=cancel,
-                            process_cap=True,
-                        )
-                    return source.pre_dose_projection(i, progress, cancel)
-            return work
-
-        def open_editor(preview):
-            dialog = DoseRoiDialog(preview, current, self)
-            state = {"task": None, "pending": None, "closed": False}
-
-            def request(i):
-                if state["closed"]:
-                    return
-                if state["task"] is not None:
-                    state["pending"] = i
-                    return
-                task = _Task(load(i))
-                state["task"] = task
-                dialog.status.setText(f"Normalizing projection {i + 1}…")
-                task.signals.finished.connect(finished)
-                self._load_pool.start(task)
-
-            def finished(result, error):
-                state["task"] = None
-                if state["closed"]:
-                    return
-                if error is not None:
-                    dialog.status.setText(str(error))
-                elif result["index"] == dialog.frames.value():
-                    dialog.show_projection(result)
-                pending, state["pending"] = state["pending"], None
-                if pending is not None:
-                    request(pending)
-
-            dialog.projectionRequested.connect(request)
-            accepted = dialog.exec() == QtWidgets.QDialog.Accepted
-            state["closed"] = True
-            if accepted:
-                self.session["display"]["roi"] = dialog.roi()
-                self._dose_roi_frame = "processed"
-                self._dose_roi_loading = deepcopy(signature)
-                x, y, width, height = dialog.roi()
-                self.roi_readout.setText(f"x={x}, y={y} · {width} × {height} prepared pixels")
-                self.tomography_dose_check.setChecked(True)
-                self.prepare_review.source = self.prepare_review.source_key = None
-                self.mark_dirty()
-                self.live_status.setText("Open-beam ROI set. Run check to compare before/after dose.")
-                self._apply_live_state()
-            dialog.deleteLater()
-
-        self._start_operation(
-            "Normalizing a projection for open-beam ROI placement…", load(index), open_editor,
-        )
+        review = self.prepare_review
+        if self.stage != "Prepare":
+            self.set_stage("Prepare", "Tomography")
+        self.tomography_dose_check.setChecked(True)
+        review.tabs.setCurrentIndex(review.tab_index["dose"])
+        review.edit_dose()
 
     def _roi_changed(self, bounds):
         if self._placing_dose_roi:
@@ -4009,9 +4029,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                  else "Prepare all selected projections")
         state = {"state": "ready", "label": label, "enabled": True, "message": "",
                  "run_dir": None, "recipe": None}
-        if not all(self.session["sources"][role] for role in ("projections", "white", "dark")):
+        if not all(self.session["sources"][role] for role in ("projections", "white")):
             state.update(state="blocked", enabled=False,
-                         message="Add projections, white fields and dark fields to prepare tomography.")
+                         message="Add projections and white fields to prepare tomography.")
             return state
         try:
             recipe = self._recipe(snapshot_only=True) if recipe is None else recipe
@@ -4049,19 +4069,20 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             state["enabled"] = False
         return state
 
-    def prepare_real_dataset(self):
+    def prepare_real_dataset(self, *, continue_geometry=False):
         if self._live_task is not None:
             return
         from .preparation_runs import (active_preparation_attempt, has_saved_preparation,
                                        preparation_action_lock, validate_saved_preparation)
         from .preparation_storage import preparation_storage
 
+        action = self.preparation_action_state()
         try:
-            self.processing_resources.validate(production=True)
+            if action["state"] not in ("saved", "prepared"):
+                self.processing_resources.validate(production=True)
         except ValueError as exc:
             self.live_status.setText(str(exc))
             return
-        action = self.preparation_action_state()
         if not action["enabled"] and action["state"] != "prepared":
             self.live_status.setText(action["message"])
             return
@@ -4075,6 +4096,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.session["prepare_gpus"] = self.prepare_gpu_spin.value()
         recipe["execution"].update(resources)
         jobs = deepcopy(self.jobs)
+        cache = self.prepare_review.ram_store if self.processing_resources.ram else None
 
         def launch(progress, cancel):
             from neutron_imaging_tools import execution
@@ -4107,7 +4129,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                     record = execution.submit_slurm(path, run_dir, resources, until="prepare")
                     return "submitted", run_dir, record
                 summary = self._backend().prepare_dataset(
-                    recipe, run_dir, progress=progress, cancel_event=cancel
+                    recipe, run_dir, progress=progress, cancel_event=cancel,
+                    **({"ram_source": cache} if cache is not None else {}),
                 )
                 handle = self._backend().open_dataset(run_dir)
                 report = preparation_storage(run_dir, cancel_event=cancel)
@@ -4162,7 +4185,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 f" · {summary.get('shape', self._dataset.shape)}"
             )
             self.prepare_review.select_result()
-            self.set_stage("Prepare", "Tomography")
+            self.set_stage("Geometry" if continue_geometry else "Prepare", "Tomography")
             self.mark_dirty()
 
         self._start_operation(
@@ -4320,8 +4343,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.session["pipeline"].update(
             white_alignment_enabled=preparation.get("white_alignment") is not None,
             white_alignment_text=json.dumps(preparation.get("white_alignment") or {
-                "method": "defect_minimum", "points_yx": [[3341, 3535]],
-                "projection_index": 0, "half": 180, "smooth_sigma": 5.0,
+                "method": "grid", "points_yx": [],
+                "projection_index": 0, "half": 32, "smooth_sigma": 2.0,
                 "subpixel": True, "shift_mode": "fourier"}, indent=2),
             reference_method=reference.get(preparation["reference_method"], "MAD adaptive"),
             outliers=bool(preparation["outliers"]["enabled"]),
@@ -4440,6 +4463,18 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if not self._live_ready or self.session["demo"] or self._dataset is None:
             return super().refresh_preprocessing(*_args)
         row = min(self.row_slider.value(), self._dataset.shape[1] - 1)
+        if self.preprocess_view.currentText() == "Attenuation":
+            index = min(self.frame_slider.value(), self._dataset.shape[0] - 1)
+            self.preprocess_a.set_image(self._dataset.projection(index), title="Prepared transmission")
+            self.residual_plot.clear()
+            self.compare_profile.clear()
+            if self._dataset.has_stage(self._backend().PREPARED_ATTENUATION):
+                values = self._dataset.stage(self._backend().PREPARED_ATTENUATION)["projections"][index]
+                self.preprocess_b.set_image(values, title="Attenuation · −log(transmission)")
+                self.preview_note.setText(f"Saved attenuation · projection {index + 1} of {self._dataset.shape[0]}")
+            else:
+                self.preprocess_b.set_image(None, title="No saved attenuation in this preparation")
+            return
         if getattr(self._dataset, "intermediates_cleared", False):
             image = (self._dataset.projection(self.frame_slider.value())
                      if self.preprocess_view.currentText() == "Projection" else self._dataset.sinogram(row))

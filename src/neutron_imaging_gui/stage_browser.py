@@ -71,7 +71,7 @@ class SavedStageBrowser(QtWidgets.QWidget):
         self.array_choice.setFixedWidth(90)
         header.addWidget(self.array_choice)
         layout.addLayout(header)
-        self.display = ComparisonDisplay()
+        self.display = ComparisonDisplay(editable=True)
         self.display.diff_row.hide()
         layout.addWidget(self.display)
         self.canvas = ImageCanvas("Saved")
@@ -131,6 +131,8 @@ class SavedStageBrowser(QtWidgets.QWidget):
     def open_group(self, group, name, run_dir):
         self.play.setChecked(False)
         arrays = [key for key in ("projections", "white", "dark") if key in group]
+        if "dark" in arrays and getattr(group, "attrs", {}).get("metadata", {}).get("dark_correction_applied") is False:
+            arrays.remove("dark")
         if not arrays:
             self.clear()
             return False
