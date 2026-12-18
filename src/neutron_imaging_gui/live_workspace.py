@@ -4656,6 +4656,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 initial = np.zeros((handle.shape[0], 5))
                 initial[:, 0] = -np.asarray(geometry["motion_shift_px"])
         workers = self.cpu_spin.value()
+        memory_gb = self.memory_spin.value()
 
         def estimate(progress, cancel):
             from neutron_imaging_tools.rigid_alignment import fit_rigid_alignment
@@ -4664,7 +4665,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             fit = fit_rigid_alignment(
                 data, handle.angles_deg, center, roll_deg=roll, initial=initial,
                 aspect=handle.pixel_height_mm / handle.pixel_size_mm, workers=workers,
-                progress=progress, cancel_event=cancel, **options,
+                progress=progress, cancel_event=cancel, memory_gb=memory_gb, **options,
             )
             fit["source_identity"] = handle.store.manifest("preprocessed")["identity"]
             return fit

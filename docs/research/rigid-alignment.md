@@ -27,6 +27,47 @@ NIT code to interpret these recipes.
    Disable the fit to return to the original geometry. Editing center or roll
    invalidates the alignment.
 
+## Refinement and diagnostics
+
+The GUI starts with 12 cycles divided across 64 and 96 pixel grids.
+Larger final grids can add 160 and 256 pixel stages before the final pass
+(up to 384 pixels). Each grid starts a fresh volume with poses from the
+preceding grid. Limits remain anchored to the start of the complete fit.
+Large grids can take substantial CPU time and RAM.
+
+Adaptive mode stops inner volume updates when weighted residuals rise.
+It ends a grid after three consecutive cycles with relative cost change
+below 0.0001 and RMS pose change below 0.002 grid pixels. Each grid retains
+the lowest cost poses encountered. Convergence shows cost relative to the
+start of each grid. Pose change scales rotations by half the detector width.
+Many views at a limit warrant checking the curves and reconstructed features
+before adopting. More iterations alone cannot move a fit beyond a bound.
+
+### Constraints and artifacts
+
+These options start at zero. Compare one change at a time.
+
+- Motion smoothing penalizes second differences in acquisition order.
+  Leave off for abrupt motion or irregular time intervals.
+- Detector bias estimates a shared column offset from the weighted
+  projection residual. Only high spatial frequencies on the fitting grid
+  are retained. The estimate is capped at 0.05 attenuation units and
+  applied to transmission before image registration. This experimental
+  model cannot recover features already erased by stripe removal.
+- Cylinder wall weight blends a shared radial profile into selected bands
+  of the fitting volume. Enter X and Y offsets from the uncropped slice
+  center, band half-width, then one or more wall radii in prepared pixels.
+  The solver samples nine heights to estimate a straight common axis and
+  refine radii. Bands too narrow for coarse grids are skipped there.
+  This assumes continuous coaxial walls of similar thickness along their
+  height. Leave off when measuring deformation or varying wall thickness.
+
+For dark displaced outlines, use **Set B to Sorting · 7 px** in Stripe
+preview, then **Run preview**. This only changes candidate B. Inspect
+several rows before applying B and preparing the new branch. The stripe
+preview uses center and roll. Verify the final result in Geometry with
+the full pose fit.
+
 ## Constrain motion with a cylinder
 
 Choose **Track cylinder motion** before fitting. Select the same cylindrical

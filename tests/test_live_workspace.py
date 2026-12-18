@@ -361,6 +361,23 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertFalse(dialog.options()["centroid"])
         dialog.close()
 
+    def test_rigid_refinement_settings_and_history(self):
+        from neutron_imaging_gui.rigid_alignment_dialog import RigidAlignmentDialog
+
+        fit = {"poses": [[0.] * 5] * 12, "levels": [
+            {"grid": [64, 64], "history": [[4., 3.], [2., 1.]], "selected": 2}
+        ]}
+        dialog = RigidAlignmentDialog(self.window, (12, 128, 128), {"rigid_alignment": fit})
+        self.assertTrue(dialog.options()["adaptive"])
+        self.assertTrue(dialog.options()["multiscale"])
+        self.assertTrue(all(widget.toolTip() for widget in dialog.fields.values()))
+        dialog.fields["shell_strength"].setValue(.1)
+        with self.assertRaises(ValueError):
+            dialog.options()
+        dialog.wall.setText("0, 0, 5, 20, 40")
+        self.assertEqual(dialog.options()["cylinder_shell"], [0, 0, 5, 20, 40])
+        dialog.close()
+
     def test_motion_recipe_separates_attenuation_and_preserves_open_beam(self):
         from neutron_imaging_tools.workflow_runner import attenuation_stage
 

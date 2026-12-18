@@ -372,6 +372,9 @@ class StripeMethodControls(QtWidgets.QWidget):
                 spin.setValue(cast(value))
                 spin.valueChanged.connect(self.changed)
             self.form.addRow(parameter.label, spin)
+            if label == "Sorting" and parameter.name == "size":
+                spin.setToolTip("Try 7 px for moving samples. Wider windows may remove real edges.")
+                self.form.labelForField(spin).setToolTip(spin.toolTip())
             self._controls[parameter.name] = spin
         if self.invalid_parameters:
             note = QtWidgets.QLabel(
@@ -467,6 +470,16 @@ class StripePreviewPanel(QtWidgets.QWidget):
         tabs.addTab(self.candidate, "B · Candidate")
         tabs.setCurrentWidget(self.candidate)
         controls_layout.addWidget(tabs)
+        self.gentle = QtWidgets.QPushButton("Set B to Sorting · 7 px")
+        self.gentle.setToolTip("Compare a narrow window for dark shadows. Run preview before applying.")
+
+        def gentle_candidate():
+            tabs.setCurrentWidget(self.candidate)
+            self.candidate.set_selection("Sorting", {"size": 7})
+            self.invalidate()
+
+        self.gentle.clicked.connect(gentle_candidate)
+        controls_layout.addWidget(self.gentle)
         self.reconstruct = QtWidgets.QCheckBox("Also reconstruct FBP slice")
         self.reconstruct.setToolTip("Use the working center and modeled roll from Geometry.")
         controls_layout.addWidget(self.reconstruct)
@@ -608,6 +621,7 @@ class StripePreviewPanel(QtWidgets.QWidget):
         self.reconstruct.setEnabled(self._shape is not None and not busy and self._slice_available)
         choices = (self.baseline, self.candidate)
         ready = self._shape is not None and not busy
+        self.gentle.setEnabled(ready)
         self.run_button.setEnabled(
             ready
             and all(
