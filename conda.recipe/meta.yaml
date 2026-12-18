@@ -23,7 +23,9 @@ requirements:
   run:
     - python >=3.10
     - matplotlib
-    - neutron-imaging-tools >=0.2.8
+    - neutron-imaging-tools >=0.2.9
+    - numba
+    - h5py
     - zarr >=3,<4
     - numpy
     # Fast outlier filtering in NIT (cv2.medianBlur).

@@ -4,6 +4,14 @@ Notable user-facing changes are recorded here. This project is still evolving,
 so early releases summarize major capabilities rather than every interface
 adjustment.
 
+## 0.4.2 · 18 December 2026
+
+- Review prepared projections and sinograms and open completed local volumes.
+- Fit rigid motion in Geometry, inspect per-view poses and optionally constrain
+  horizontal displacement using a tracked cylindrical wall.
+- Export registered transmission for external TomoCuPy reconstruction when
+  pitch is disabled. Requires Neutron Imaging Tools 0.2.9 or later.
+
 ## 0.4.0 · 16 December 2026
 
 - Match detector texture at chosen spots or across a grid, inspect matches, and optionally correct in-plane rotation before radiography normalization.

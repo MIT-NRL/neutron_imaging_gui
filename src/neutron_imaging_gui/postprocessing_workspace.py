@@ -354,7 +354,8 @@ class PostprocessingWorkspace(QtWidgets.QTabWidget):
         panel = self._panels.pop(key, None)
         if panel is not None:
             if key == "crop":
-                panel.viewer.set_available(False)
+                panel.viewer.set_volume(None)
+                panel.viewer._slice_pool.waitForDone()
             else:
                 panel.stop()
             self._pages[key].layout().removeWidget(panel)

@@ -38,3 +38,5 @@ class ReconstructionPlanTests(unittest.TestCase):
         self.assertIsNone(plan(ram_bytes=GIB).suggested_slices)
         self.assertEqual(plan(seconds_per_slice=12).suggested_slices, 5)
         self.assertEqual(plan(depth=2).suggested_slices, 2)
+        self.assertEqual(plan(method="FBP").suggested_slices, 320)
+        self.assertLess(plan(method="FBP", vram_bytes=4*GIB).suggested_slices, 320)

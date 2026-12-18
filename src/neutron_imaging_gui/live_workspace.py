@@ -33,6 +33,7 @@ from .reconstruction_comparison import (
 )
 from .volume_checkpoint import CROP_STAGE_PREFIX, POSTPROCESS_STAGE_PREFIX, delete_volume_checkpoint, is_volume_stage
 from .stage_browser import STAGE_TITLES, stage_title
+from .rigid_alignment_dialog import RigidAlignmentDialog, has_pitch, summary as rigid_summary
 from .workspace import STAGES, WorkspaceWindow, button, combo, decimal, form_group, integer, label
 from .workspace_model import (
     DENOISE_CODES, GPU_BM3D_LABEL, GPU_VO_LABEL, RADIOGRAPHY_PROCESS_STEPS,
@@ -83,6 +84,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._radiography_step_session = None
         self._radio_selections_restored = False
         self._dataset = None
+        self._pending_volume = None
         self._dataset_projection = None
         self._trial_payloads = {}
         self._populating_trials = False
@@ -686,10 +688,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.prepare_button = button(
             "Normalize && preprocess", self.prepare_real_dataset, primary=True
         )
-        self.final_folder_button = button("Choose final output folder…", self.choose_output_folder)
+        self.final_folder_button = button("Change checkpoint folder…", self.choose_output_folder)
         form.addRow(self.final_folder_button)
         form.addRow(self.prepare_button)
-        self.preprocess_view.addItem("Attenuation")
+        self.preprocess_view.addItems(["Attenuation", "Attenuation sinogram"])
         self.preparation_action_group = group
         self.preprocess_inspector.layout().addWidget(group)
         self.live_groups.append(group)
@@ -705,6 +707,18 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.preview_geometry,
             primary=True,
         )
+        self.motion_button = button("Track cylinder motion…", self._track_motion)
+        self.motion_button.setToolTip(
+            "Experimental lateral translation only. Requires a rigid cylinder, "
+            "visible edges and an ordered scan spanning at least 180°."
+        )
+        self.rigid_button = button("Fit 3D rigid motion…", self._fit_rigid_motion)
+        self.rigid_note = label("", muted=True)
+        self.rigid_note.setWordWrap(True)
+        self.rigid_clear = button("Disable rigid alignment", self._clear_rigid_motion)
+        self.rigid_export = button("Export TomoCuPy HDF5…", self._export_registered)
+        for control in (self.rigid_button, self.rigid_note, self.rigid_export, self.rigid_clear, self.motion_button):
+            self.geometry_inspector.layout().addWidget(control)
         self.geometry_inspector.layout().addWidget(self.reconstruct_rows_button)
         self.running_slices_button = button("View slices…", self._show_running_slices)
         self.job_body.layout().itemAt(1).layout().insertWidget(2, self.running_slices_button)
@@ -1577,7 +1591,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.processing_flow_note.setText(
                 "Crop → merge samples / references → filter samples / white / dark → normalization / dose → normalized outliers → denoising → attenuation"
                 if radiography
-                else "Bin → merge references → filter projections / white / dark → optional white alignment → normalization / dose → normalized outliers → rings / denoising"
+                else "Bin → merge references → filter projections / white / dark → optional white alignment → normalization / dose → normalized outliers → rings / denoising → attenuation"
             )
             ordered = []
             if radiography:
@@ -1677,7 +1691,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.dose_group.setVisible(real and self.mode == "Tomography")
         for widget, (demo_note, live_note) in self._live_notes.items():
             widget.setText(live_note if real else demo_note)
+        self.rigid_button.setVisible(real)
+        self.motion_button.setVisible(real)
         if not real:
+            self.rigid_clear.hide()
+            self.rigid_export.hide()
+            self.rigid_note.hide()
             self.voxel_spin.setEnabled(True)
             self.uncorrected_check.setEnabled(True)
             self.profile_combo.setEnabled(True)
@@ -1773,6 +1792,24 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             and self._selected_backend_available(self.trial_backend)
         )
         self.reconstruct_rows_button.setEnabled(self.create_trial_button.isEnabled())
+        fit = self.session["geometry"].get("rigid_alignment")
+        self.rigid_button.setEnabled(preparation_current and not busy)
+        self.rigid_button.setText("Inspect or refine rigid motion…" if fit else "Fit 3D rigid motion…")
+        self.rigid_clear.setVisible(bool(fit))
+        self.rigid_export.setVisible(bool(fit))
+        self.rigid_export.setEnabled(preparation_current and not busy and not has_pitch(fit))
+        self.rigid_export.setToolTip(
+            "Refit without pitch before exporting." if has_pitch(fit) else
+            "Write registered transmission, corrected angles and unit flat/zero dark for external reconstruction."
+        )
+        self.rigid_clear.setEnabled(not busy)
+        self.rigid_note.setVisible(bool(fit))
+        if fit:
+            self.rigid_note.setText(rigid_summary(fit) + ("\nPitch requires LEAP." if has_pitch(fit) else ""))
+        self.motion_button.setEnabled(preparation_current and not busy and not fit)
+        self.motion_button.setText("Disable cylinder motion correction"
+                                   if self.session["geometry"].get("motion_shift_px")
+                                   else "Track cylinder motion…")
         for widget, tip in (
             (self.estimate_button, "Estimate rotation center and detector roll."),
             (self.adopt_button, "Use this geometry for tuning and reconstruction."),
@@ -1891,7 +1928,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if self._dataset is None:
             return None
         height, width = self._dataset.shape[1:]
-        if self.correction_combo.currentText() == "Resample projections":
+        if self._deskew_enabled():
             start, stop, _, _ = deskew_bounds(
                 (height, width), self.roll_spin.value(), *self._run_detector_pitches()
             )
@@ -1926,8 +1963,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         panel.view.setEnabled(not busy)
         item = self._comparison_backend_item(panel.backend.currentText())
         backend_ok = item is not None and item.isEnabled()
+        fit = self.session["geometry"].get("rigid_alignment")
+        unsupported_pitch = panel.backend.currentText() == "TomoPy" and has_pitch(fit)
         unsupported_roll = (
-            panel.backend.currentText() == "TomoPy"
+            not fit and panel.backend.currentText() == "TomoPy"
             and self.correction_combo.currentText() != "Resample projections"
             and abs(self.roll_spin.value()) > 1e-12
         )
@@ -1935,12 +1974,13 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             "Prepare the current dataset first." if not current
             else (item.toolTip() if item is not None else "Select an available local backend.")
             if not backend_ok
+            else "Choose LEAP or refit with pitch disabled for TomoPy." if unsupported_pitch
             else "TomoPy needs Resample projections for nonzero roll." if unsupported_roll
             else "No fully supported slice remains at this roll." if not bounds or bounds[0] >= bounds[1]
             else "Reconstruct all variants on the same detector rows."
         )
         panel.run_button.setEnabled(
-            bool(current and backend_ok and not unsupported_roll and bounds and bounds[0] < bounds[1] and not busy)
+            bool(current and backend_ok and not unsupported_roll and not unsupported_pitch and bounds and bounds[0] < bounds[1] and not busy)
         )
         panel.run_button.setToolTip(message)
         panel.controls.setEnabled(not busy)
@@ -2407,7 +2447,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                     "Uses the central detector row and retains the working roll."
                     if available else "Optional Argonne model. See docs/research/tested-tomography-methods.md."
                 )
-        if not self.estimator_combo.model().item(self.estimator_combo.currentIndex()).isEnabled():
+        if (not self.session.get("scientific_recipe")
+                and not self.estimator_combo.model().item(self.estimator_combo.currentIndex()).isEnabled()):
             self.estimator_combo.setCurrentText("Multi-pair consensus")
         leap = records.get("leap", {})
         leap_available = self.target_combo.currentText() == "Cluster" or bool(leap.get("available", False))
@@ -2605,6 +2646,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if self._live_ready and not cancelled and error is None:
             self._refresh_gallery()
             self._show_job_progress()
+        self._open_pending_volume()
 
     def cancel_live_operation(self):
         if self._live_task is not None and self._live_task.cancellable:
@@ -2757,6 +2799,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
     def _clear_real_data(self, *, keep_processing_settings=False):
         if self._live_ready:
             self.postprocessing.clear()
+            self.volume_panel.set_volume(None)
+            self._release_volume()
             self.postprocessing.open_section("view", restore=True)
             self.prepare_review.reset()
             self.reconstruction_comparison.set_result(None, None)
@@ -2765,6 +2809,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.reconstruction_comparison.levels.restore(None)
             self.reconstruction_comparison.linked_views.reset()
         self._live_result = self._dataset = self._dataset_projection = None
+        self._pending_volume = None
+        self.session["geometry"].pop("motion_shift_px", None)
+        self.session["geometry"].pop("rigid_alignment", None)
         self._geometry_payload = None
         self._geometry_measurement = None
         self._geometry_signature = None
@@ -4184,6 +4231,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 f"{'Opened saved preparation' if outcome == 'reopened' else 'Preparation complete'}"
                 f" · {summary.get('shape', self._dataset.shape)}"
             )
+            self.prepare_review.show_images.setChecked(True)
             self.prepare_review.select_result()
             self.set_stage("Geometry" if continue_geometry else "Prepare", "Tomography")
             self.mark_dirty()
@@ -4206,6 +4254,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._dose_roi_recipe = None
         self._roi_generation += 1
         self.session["scientific_recipe"] = deepcopy(recipe)
+        if self._real_run_dir != run_dir:
+            self.session["geometry"].pop("motion_shift_px", None)
+            self.session["geometry"].pop("rigid_alignment", None)
         self._real_run_dir = run_dir
         self.session["run_dir"] = run_dir
         self.output_edit.setText(run_dir)
@@ -4250,11 +4301,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 if (path / "measured-geometry.json").exists()
                 else None
             )
-            geometry = None
-            if handle.volume is not None:
-                geometry = dict(handle.stage("reconstruction").attrs.get("metadata", {})).get(
-                    "geometry"
-                )
+            geometry = handle.volume_metadata.get("geometry") if handle.volume is not None else None
             from .preparation_storage import preparation_storage
             return handle, saved_recipe, measured, geometry, preparation_storage(folder, cancel_event=_c)
 
@@ -4281,10 +4328,15 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 handle, geometry=geometry, preserve_geometry=preserve_geometry
             )
             self._apply_live_state()
-            self.set_stage(saved_stage, saved_mode) if preserve_settings else self.set_stage(
-                "Geometry", "Tomography"
-            )
-            self.live_status.setText(f"Reopened checkpoint · {handle.shape}")
+            if reconstruction_stage and handle.volume is not None:
+                self.set_stage("Results", "Tomography")
+                self.live_status.setText(f"Volume ready · {handle.volume.shape} · {folder}")
+            else:
+                if preserve_settings:
+                    self.set_stage(saved_stage, saved_mode)
+                else:
+                    self.set_stage("Geometry", "Tomography")
+                self.live_status.setText(f"Reopened checkpoint · {handle.shape}")
             if not preserve_settings:
                 self.session.pop("radiography_cache", None)
                 self.session.pop("radiography_replay", None)
@@ -4413,6 +4465,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.row_slider.setValue(height // 2)
         self.frame_slider.setRange(0, count - 1)
         if not preserve_geometry:
+            self.session["geometry"].pop("motion_shift_px", None)
+            self.session["geometry"].pop("rigid_alignment", None)
+            if (geometry or {}).get("rigid_alignment"):
+                self.session["geometry"]["rigid_alignment"] = deepcopy(geometry["rigid_alignment"])
+            if (geometry or {}).get("motion_shift_px"):
+                self.session["geometry"]["motion_shift_px"] = geometry["motion_shift_px"]
             self.session["geometry"]["rows"] = [height // 8, height // 2, height * 7 // 8]
             center = (geometry or {}).get(
                 "center_col", (geometry or {}).get("center", (width - 1) / 2)
@@ -4463,6 +4521,19 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if not self._live_ready or self.session["demo"] or self._dataset is None:
             return super().refresh_preprocessing(*_args)
         row = min(self.row_slider.value(), self._dataset.shape[1] - 1)
+        if self.preprocess_view.currentText() == "Attenuation sinogram":
+            self.row_label.setText(f"{row} / {self._dataset.shape[1] - 1}")
+            self.residual_plot.clear()
+            self.compare_profile.clear()
+            self.preprocess_a.set_image(self._dataset.sinogram(row), title="Prepared transmission")
+            key = self._backend().PREPARED_ATTENUATION
+            if self._dataset.has_stage(key):
+                values = self._dataset.stage(key)["projections"][:, row, :]
+                self.preprocess_b.set_image(values, title="Attenuation · −log(transmission)")
+                self.preview_note.setText(f"Saved attenuation · detector row {row}")
+            else:
+                self.preprocess_b.set_image(None, title="No saved attenuation in this preparation")
+            return
         if self.preprocess_view.currentText() == "Attenuation":
             index = min(self.frame_slider.value(), self._dataset.shape[0] - 1)
             self.preprocess_a.set_image(self._dataset.projection(index), title="Prepared transmission")
@@ -4527,13 +4598,154 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             pixel_height_mm=self._dataset.pixel_height_mm,
         )
 
+    def _export_registered(self):
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export registered transmission", "registered.h5", "HDF5 (*.h5)"
+        )
+        if not path:
+            return
+        try:
+            recipe = self._recipe(snapshot_only=True)
+        except ValueError as exc:
+            self.live_status.setText(str(exc))
+            return
+        run_dir = self._real_run_dir
+
+        def export(progress, cancel):
+            from neutron_imaging_tools.rigid_geometry import export_registered_exchange
+
+            return export_registered_exchange(recipe, run_dir, path, progress, cancel)
+
+        self._start_operation(
+            "Exporting registered transmission…", export,
+            lambda saved: self.live_status.setText(f"Saved {saved} · apply minus log once in TomoCuPy"),
+        )
+
+    def _clear_rigid_motion(self):
+        self.session["geometry"].pop("rigid_alignment", None)
+        self._motion_changed()
+        self.live_status.setText("Rigid alignment disabled · reconstruct rows to compare")
+
+    def _motion_changed(self):
+        self.session["geometry"]["adopted"] = False
+        self.session.pop("geometry_preview", None)
+        self._geometry_changed()
+        self._apply_live_state()
+        self.mark_dirty()
+
+    def _fit_rigid_motion(self):
+        handle = self._dataset
+        if handle is None or self._live_task is not None:
+            return
+        geometry = self.session["geometry"]
+        dialog = RigidAlignmentDialog(self, handle.shape, geometry)
+        if dialog.exec() != QtWidgets.QDialog.Accepted:
+            return
+        options = dialog.options()
+        center, roll = self.center_spin.value(), self.roll_spin.value()
+        initial = None
+        if dialog.seed.isChecked():
+            if geometry.get("rigid_alignment"):
+                initial = geometry["rigid_alignment"]["poses"]
+            elif geometry.get("motion_shift_px"):
+                initial = np.zeros((handle.shape[0], 5))
+                initial[:, 0] = -np.asarray(geometry["motion_shift_px"])
+        workers = self.cpu_spin.value()
+
+        def estimate(progress, cancel):
+            from neutron_imaging_tools.rigid_alignment import fit_rigid_alignment
+
+            data = handle.stage(self._backend().PREPARED_ATTENUATION)["projections"]
+            fit = fit_rigid_alignment(
+                data, handle.angles_deg, center, roll_deg=roll, initial=initial,
+                aspect=handle.pixel_height_mm / handle.pixel_size_mm, workers=workers,
+                progress=progress, cancel_event=cancel, **options,
+            )
+            fit["source_identity"] = handle.store.manifest("preprocessed")["identity"]
+            return fit
+
+        def estimated(fit):
+            if (handle is not self._dataset or geometry is not self.session["geometry"]
+                    or (center, roll) != (self.center_spin.value(), self.roll_spin.value())):
+                self.live_status.setText("Geometry changed during fitting. Run alignment again.")
+                return
+            geometry.pop("motion_shift_px", None)
+            geometry["rigid_alignment"] = fit
+            self._motion_changed()
+            self.live_status.setText("Rigid alignment active · reconstruct rows to verify before adopting")
+
+        self._start_operation("Fitting rigid motion across all views…", estimate, estimated)
+
+    def _track_motion(self):
+        from .cylinder_motion import cylinder_shifts
+
+        handle = self._dataset
+        if handle is None or self._live_task is not None:
+            return
+
+        def apply(shifts=None):
+            geometry = self.session["geometry"]
+            geometry.pop("motion_shift_px", None)
+            if shifts is not None:
+                geometry["motion_shift_px"] = shifts.tolist()
+            self._motion_changed()
+
+        if self.session["geometry"].get("motion_shift_px"):
+            apply()
+            self.live_status.setText("Motion correction off · reconstruct rows to compare")
+            return
+        _, h, w = handle.shape
+        text, ok = QtWidgets.QInputDialog.getText(
+            self, "Track cylinder · horizontal motion only",
+            "Enter left and stop columns around the cylinder in projection 0, then three "
+            "rows with clear edges. Use zero-based prepared pixels.\n"
+            "The correction applies to all rows. Check other features before adopting.",
+            text=f"{round(.39*w)}, {round(.57*w)}, {round(.4*h)}, {h//2}, {round(.55*h)}",
+        )
+        if not ok:
+            return
+        try:
+            left, stop, y1, y2, y3 = map(int, text.split(","))
+        except ValueError:
+            self.live_status.setText("Enter five comma-separated integer coordinates.")
+            return
+
+        def estimate(progress, cancel):
+            data = handle.stage(self._backend().PREPARED_ATTENUATION)["projections"]
+            return cylinder_shifts(data, handle.angles_deg, left, stop, [y1, y2, y3],
+                                   progress, cancel)
+
+        def estimated(result):
+            shifts, score = result
+            if handle is self._dataset:
+                apply(shifts)
+                self.live_status.setText(
+                    f"Motion on · {shifts.min():+.2f} to {shifts.max():+.2f} px · "
+                    f"minimum correlation {score:.2f} · reconstruct rows to verify"
+                )
+
+        self._start_operation("Tracking cylinder edges…", estimate, estimated)
+
     def _working_axis_signature(self):
         return (self.center_spin.value(), self.roll_spin.value(),
-                tuple(self.session["geometry"]["rows"]), self.correction_combo.currentText())
+                tuple(self.session["geometry"]["rows"]), self.correction_combo.currentText(),
+                self.session["geometry"].get("motion_shift_px"),
+                self.session["geometry"].get("rigid_alignment"))
 
     def _geometry_changed(self, *_args):
         super()._geometry_changed(*_args)
         if self._live_ready and not self.session["demo"] and self._dataset is not None:
+            fit = self.session["geometry"].get("rigid_alignment")
+            if (fit and not self._updating
+                    and (abs(fit["center"] - self.center_spin.value()) > .001
+                         or abs(fit["roll_deg"] - self.roll_spin.value()) > .0001)):
+                self.session["geometry"].pop("rigid_alignment")
+                self.session.pop("geometry_preview", None)
+                self.live_status.setText("Center or roll changed · rigid alignment disabled. Refit motion.")
+                self.rigid_note.hide()
+                self.rigid_clear.hide()
+                self.rigid_export.hide()
+                self.rigid_button.setText("Fit 3D rigid motion…")
             signature = self._working_axis_signature()
             if signature != self._geometry_signature:
                 self._geometry_signature = signature
@@ -4728,6 +4940,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     def _load_gallery_payloads(self, identifiers):
         panel = self.reconstruction_comparison
+        # Restoring the source checkpoint owns the worker before trial reads.
+        if self._dataset is None and self.session.get("run_dir"):
+            return
         if (self._closing or self._updating or self._live_task is not None or self.session["demo"]
                 or self.mode != "Tomography" or self.stage != "Trials"
                 or panel.tabs.currentWidget() is not panel.gallery):
@@ -4919,6 +5134,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 backend=self.trial_backend.currentText().lower(),
                 method=self.trial_method.currentText(),
             )
+            if not save and has_pitch(recipe["geometry"].get("rigid_alignment")):
+                recipe["reconstruction"].update(backend="leap", method="FBP", regularization={})
             trial_method = self.trial_method.currentText().upper()
             if self.trial_backend.currentText() != "LEAP" or trial_method in {"FBP", "SIRT"}:
                 recipe["reconstruction"]["regularization"] = {}
@@ -4928,7 +5145,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.live_status.setText(str(exc))
             return
         rows = list(self.session["geometry"]["rows"])
-        if recipe["geometry"]["correction"] == "resample":
+        if self._deskew_enabled():
             geo = recipe["geometry"]
             y0, y1, _, _ = deskew_bounds(
                 self._dataset.shape[1:], geo["roll_deg"], geo["pixel_size_mm"],
@@ -4960,7 +5177,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return payload
 
         def reconstructed(payload):
-            signature = (geometry["center"], geometry["roll"], tuple(rows), geometry["correction"])
+            signature = (geometry["center"], geometry["roll"], tuple(rows), geometry["correction"],
+                         geometry.get("motion_shift_px"), geometry.get("rigid_alignment"))
             current = self._working_axis_signature()
             if signature == current and run_dir == self._real_run_dir:
                 self._geometry_signature = signature
@@ -4991,7 +5209,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 panel.tabs.setCurrentWidget(panel.gallery)
                 self.set_stage("Trials", "Tomography")
                 self.mark_dirty()
-            self.live_status.setText("Reconstructed actual top / middle / bottom slices")
+            self.live_status.setText(
+                f"Reconstructed rows {', '.join(map(str, rows))} · {payload['backend']} {payload['method']}"
+            )
             self._rebuild_tree()
 
         self._start_operation("Reconstructing selected detector rows…", reconstruct, reconstructed)
@@ -5070,7 +5290,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if payload is None:
             panel.saved_slice.hide()
             checkpoint = trial.get("checkpoint")
-            if checkpoint and Path(checkpoint).is_dir():
+            if checkpoint and Path(checkpoint).is_dir() and self._dataset is not None:
                 identifier = trial.get("id")
                 self._start_operation(
                     "Reading saved variant…",
@@ -5341,9 +5561,13 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         native = display["pixel_size_mm"]
         return native * self.binning_x.value(), display.get("pixel_height_mm", native) * self.binning_y.value()
 
+    def _deskew_enabled(self):
+        return (self.correction_combo.currentText() == "Resample projections"
+                and not self.session["geometry"].get("rigid_alignment"))
+
     def _run_shape(self):
         n, height, width = self._dataset.shape
-        if self.correction_combo.currentText() == "Resample projections":
+        if self._deskew_enabled():
             y0, y1, x0, x1 = deskew_bounds(
                 (height, width), self.roll_spin.value(), *self._run_detector_pitches(),
             )
@@ -5396,6 +5620,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 return
         gpu = self._local_vram_bytes if local else self.cluster_vram_spin.value() * GIB or None
         roll = self.roll_spin.value() if self.correction_combo.currentText() != "Resample projections" else 0
+        fit = self.session["geometry"].get("rigid_alignment")
+        if fit:
+            roll = max(abs(pose[3]) for pose in fit["poses"])
         pitch_x, pitch_y = self._run_detector_pitches()
         aspect = pitch_x / pitch_y
         method = self.method_combo.currentText()
@@ -5434,6 +5661,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             tip = f"Suggested block: {plan.suggested_slices} core slices"
             if gpu is None:
                 tip += " (RAM only; GPU capacity unknown)"
+            if plan.suggested_slices == depth:
+                tip += " · entire volume in one block"
             lines.append(tip + ".")
             self.apply_slab_suggestion.setEnabled(chunk != plan.suggested_slices and self._live_task is None)
         else:
@@ -5629,7 +5858,16 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 if any(j is previous for j in self.jobs):
                     if previous["status"].lower() in {"completed", "complete"}:
                         self.live_progress.setValue(100)
-                    self.live_status.setText(f"{previous['name']} · {previous['status']}")
+                    record = previous["record"]
+                    message = f"{previous['name']} · {previous['status']}"
+                    if record.get("result_error") or previous["status"].lower() == "failed":
+                        message += " · " + (record.get("result_error") or "See Jobs / Activity")
+                        if self._dataset is not None and self._dataset.volume is None:
+                            self.volume_panel.empty_label.setText(
+                                f"{message}\n{record.get('log_path', '')}\n"
+                                "Open Jobs / Activity to inspect saved slices or resume a failed job."
+                            )
+                    self.live_status.setText(message)
             return
         self._showing_job = job
         telemetry = job["record"].get("telemetry")
@@ -5883,7 +6121,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 + (f" · {gpu_type} GPU" if gpu_type else "")
                 + (f" · {telemetry['message']}" if telemetry.get("message") else "")
             )
-            self.job_detail.setToolTip(record.get("run_dir", ""))
+            if record.get("result_error"):
+                self.job_detail.setText(f"{self.jobs[row]['status']} · {record['result_error']}")
+            self.job_detail.setToolTip(record.get("log_path") or record.get("run_dir", ""))
         else:
             self.job_detail.setText("No submitted jobs")
             self.job_detail.setToolTip("")
@@ -5943,6 +6183,15 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                         if record.get("kind") == "slurm"
                         else execution.poll_local(record["status_path"])
                     )
+                    if state.get("status") == "failed" and record.get("log_path"):
+                        try:
+                            with Path(record["log_path"]).open("rb") as stream:
+                                stream.seek(max(0, stream.seek(0, 2) - 4096))
+                                tail = stream.read().decode(errors="replace").strip()
+                            if tail:
+                                state["result_error"] = tail.splitlines()[-1][:500]
+                        except OSError:
+                            pass
                     telemetry = self._read_job_progress(record)
                     if telemetry is not None:
                         state["telemetry"] = telemetry
@@ -6030,12 +6279,20 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if updates:
             self.session["execution_jobs"] = deepcopy(self.jobs)
             self.mark_dirty()
-        if self._live_task is None:
-            if prepared_dirs:
-                self.open_checkpoint(prepared_dirs[-1], preserve_settings=True)
-            elif self._real_run_dir in completed_volumes:
-                self.open_checkpoint(self._real_run_dir, preserve_settings=True,
-                                     reconstruction_stage=completed_volumes[self._real_run_dir])
+        if self._real_run_dir in completed_volumes:
+            self._pending_volume = self._real_run_dir, completed_volumes[self._real_run_dir]
+        if self._live_task is None and prepared_dirs:
+            self.open_checkpoint(prepared_dirs[-1], preserve_settings=True)
+        else:
+            self._open_pending_volume()
+
+    def _open_pending_volume(self):
+        if self._live_task is not None or self._closing or self._pending_volume is None:
+            return
+        folder, stage = self._pending_volume
+        self._pending_volume = None
+        if folder == self._real_run_dir and self.mode == "Tomography":
+            self.open_checkpoint(folder, preserve_settings=True, reconstruction_stage=stage)
 
     @staticmethod
     def _read_job_progress(record):
@@ -6195,6 +6452,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         dialog.show()
 
     def _select_volume_checkpoint(self, handle, *, indices=None):
+        if handle is not self._dataset:
+            self.volume_panel.set_volume(None)
+            self._release_volume()
         self._dataset = handle
         self.session["selected_reconstruction_stage"] = handle.reconstruction_stage
         self._update_volume_view(handle, indices=indices)
@@ -6570,6 +6830,20 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self._refresh_jobs()
             if not demo:
                 self._restore_workspace_results()
+
+    def closeEvent(self, event):
+        super().closeEvent(event)
+        if event.isAccepted():
+            self.volume_panel.set_volume(None)
+            self._release_volume()
+            self._dataset = None
+
+    def _release_volume(self):
+        store = getattr(getattr(self._dataset, "volume", None), "store", None)
+        if store is not None:
+            self.volume_panel._slice_pool.waitForDone()
+            # Windows locks an archive until the reader releases the handle.
+            store.close()
 
     def _stop_background_tasks(self):
         super()._stop_background_tasks()

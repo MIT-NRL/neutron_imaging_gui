@@ -227,7 +227,7 @@ class StageDocks:
                        "Select a variant to use its settings in Run." if trials else
                        "Run variants in Setup to compare their results here.",
                        current),
-            "Run": ("Open Jobs / Activity for progress and saved slices."
+            "Run": ("Open Jobs / Activity for saved slices. The volume opens after final verification."
                     if w._run_in_progress(w._real_run_dir) else
                     "A volume is ready to view." if volume else
                     "Finish preparation in Preprocessing first." if not current else
@@ -235,6 +235,19 @@ class StageDocks:
         }[active]
         self.status[active].setText(text)
         if active == "Run":
+            last = next((job for job in reversed(w.jobs) if job.get("stage") != "prepare"
+                         and job.get("record", {}).get("run_dir") == w._real_run_dir), None)
+            if last and not w._run_in_progress(w._real_run_dir):
+                error = last["record"].get("result_error")
+                if error or last["status"].lower() in {"failed", "launch_failed", "out_of_memory"}:
+                    text = "Last reconstruction failed. " if not error else f"{error}\n"
+                    text += ("Showing a previously saved volume. " if volume else "No volume opened. ")
+                    text += "See Jobs / Activity for details."
+            if geometry.get("rigid_alignment"):
+                text = "3D rigid alignment enabled. " + text
+            elif geometry.get("motion_shift_px"):
+                text = "Cylinder motion correction enabled. " + text
+            self.status[active].setText(text)
             chosen = next((trial for trial in trials if trial.get("promoted")), None)
             if chosen is not None:
                 self.status[active].setText(f"Settings loaded from {chosen['name']}\n{text}")

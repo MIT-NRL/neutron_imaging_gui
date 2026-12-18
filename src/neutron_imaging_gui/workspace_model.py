@@ -265,6 +265,14 @@ def _validate_session(session: Any) -> dict[str, Any]:
         check(value, defaults["geometry"], label)
         bounded(value["center"], -100000, 100000, f"{label}.center")
         bounded(value["roll"], -45, 45, f"{label}.roll")
+        if "rigid_alignment" in value:
+            try:
+                from neutron_imaging_tools.rigid_geometry import validate_alignment
+            except ImportError as exc:
+                raise ValueError("Update NeutronImagingTools to open rigid-alignment workspaces.") from exc
+            validate_alignment(value["rigid_alignment"])
+            if "motion_shift_px" in value:
+                raise ValueError("Select one motion correction per geometry.")
         rows = value["rows"]
         if len(rows) != 3:
             raise ValueError(f"{label}.rows must contain exactly three row indices")

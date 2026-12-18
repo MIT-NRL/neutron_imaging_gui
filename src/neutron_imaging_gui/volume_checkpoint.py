@@ -42,6 +42,9 @@ def delete_volume_checkpoint(handle, name):
             raise ValueError("Remove dependent volume checkpoints first.")
         if parked.exists():
             raise ValueError("A previous deletion is still present in this checkpoint directory.")
+        if path.is_file() and handle.reconstruction_stage == name:
+            # Windows cannot rename a ZIP while the active reader owns it.
+            handle.volume.store.close()
         path.rename(parked)
         if parked.is_dir():
             rmtree(parked)

@@ -108,6 +108,9 @@ def plan_reconstruction(shape, *, depth, slices, padding, method, model_roll, pi
     limit = min(depth, 32, max(8, math.ceil(depth / 4)))
     if seconds_per_slice > 0:
         limit = min(limit, max(1, math.floor(60 / seconds_per_slice)))
+    # With a known GPU budget FBP can amortize I/O over a larger slab.
+    if not iterative and vram_bytes is not None and not seconds_per_slice:
+        limit = depth
     suggestion = None
     for core in range(limit, 0, -1):
         host, device, _ = memory(core)

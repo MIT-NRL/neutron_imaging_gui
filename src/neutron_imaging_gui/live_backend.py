@@ -161,6 +161,12 @@ def make_recipe(session, options):
     else:
         preparation.setdefault("white_alignment", None)
     geometry = session["geometry"]
+    recipe["geometry"].pop("rigid_alignment", None)
+    if geometry.get("rigid_alignment"):
+        recipe["geometry"]["rigid_alignment"] = deepcopy(geometry["rigid_alignment"])
+    recipe["geometry"].pop("motion_shift_px", None)
+    if geometry.get("motion_shift_px"):
+        recipe["geometry"]["motion_shift_px"] = list(geometry["motion_shift_px"])
     recon = session["reconstruction"]
     _apply_input_settings(recipe, session, options)
     rings = {
@@ -452,7 +458,8 @@ def preview_for_roi(recipe, index=0):
         raise ValueError("ROI projection index is outside the selected acquisition")
     metadata = tiff_metadata(files[index])
     crop, _ = _geometry(recipe, metadata["shape"])
-    image = _read(files[index], crop, recipe["loading"]["binning"])
+    # The ROI editor can outlive its source folder. Release any TIFF mapping.
+    image = _read(files[index], crop, recipe["loading"]["binning"]).copy()
     return {
         "image": image,
         "pixel_size_mm": recipe["geometry"]["pixel_size_mm"],
@@ -511,6 +518,8 @@ def complete_prepared_attenuation(recipe, run_dir, progress=None, cancel_event=N
     """Add the native checkpoint when attaching an older prepared run."""
     request = _local_recipe(recipe)
     request["geometry"] = {**recipe["geometry"], "correction": "model"}
+    request["geometry"].pop("rigid_alignment", None)
+    request["geometry"].pop("motion_shift_px", None)
     return attenuation_stage(request, run_dir, progress=progress, cancel_event=cancel_event)
 
 
@@ -576,7 +585,7 @@ def checkpoint_storage_estimate(recipe, prepared_shape=None):
         prepare_ram = max(stages_ram.values())
     geo = recipe["geometry"]
     out_h, out_w = height, width
-    if geo["correction"] == "resample":
+    if geo["correction"] == "resample" and "rigid_alignment" not in geo:
         y0, y1, x0, x1 = deskew_bounds(
             (height, width), geo["roll_deg"], geo["pixel_size_mm"], geo.get("pixel_height_mm", geo["pixel_size_mm"])
         )
@@ -584,6 +593,8 @@ def checkpoint_storage_estimate(recipe, prepared_shape=None):
         if min(out_h, out_w) == 0:
             raise ValueError("No detector area remains after deskewing.")
     reconstruction = {}
+    if "rigid_alignment" in geo:
+        reconstruction["Rigid-aligned attenuation"] = count * (height * width * 4 + 8)
     if _resamples_projections(recipe):
         reconstruction["Deskewed attenuation projections"] = count * (out_h * out_w * 4 + 8)
     if recipe["reconstruction"]["backend"].lower() == "leap":

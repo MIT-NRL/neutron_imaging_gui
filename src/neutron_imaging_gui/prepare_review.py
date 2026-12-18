@@ -29,7 +29,7 @@ SECTIONS = (
     ("Transmission outliers", "normalized_outliers", "Optional outlier replacement in normalized transmission"),
     ("Stripes", "stripe", "Optional detector-row stripe removal"),
     ("Denoise", "denoise", "Optional projection denoising"),
-    ("Summary", "result", "Review the complete preparation and submit it"),
+    ("Review", "result", "Inspect prepared projections and sinograms"),
 )
 
 
@@ -828,6 +828,7 @@ class PrepareReview:
         self.submission_note.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         self.submission_note.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
         self.show_images = QtWidgets.QCheckBox("Inspect prepared projections and sinograms")
+        self.show_images.setChecked(True)
         self.show_images.toggled.connect(lambda: w._apply_live_state() if w._live_ready else None)
         self.checkpoint_view = QtWidgets.QWidget()
         existing = QtWidgets.QVBoxLayout(self.checkpoint_view)
@@ -1118,7 +1119,7 @@ class PrepareReview:
         finally:
             self._applying = False
         w.live_status.setText(
-            f"Preparation recipe now uses {method}. Export it from Summary or File → Export scientific recipe…"
+            f"Preparation recipe now uses {method}. Export it from Review or File → Export scientific recipe…"
         )
 
     def apply_denoise(self, method, params):
@@ -1268,9 +1269,20 @@ class PrepareReview:
         self._sync_storage(False, current, str(path) if has_checkpoints else None)
         finish = self._can_finish(state)
         self.next.setEnabled(current or finish)
+        w.preparation_action_group.setVisible(not current and state["state"] != "saved")
+        w.final_folder_button.setVisible(w.processing_resources.ram and not current and not finish)
+        self.next.setText("Continue · Geometry ▸" if current else
+                          "Open prepared images" if state["state"] == "saved" else
+                          "Finish · Calculate attenuation")
+        self.next.setToolTip("Continue to Geometry" if current else
+                             "Open prepared images, reusing completed steps.")
+        if current:
+            self.summary_heading.setText("Prepared projections and sinograms")
+            self.submission_note.setText(str(path))
+            self.dock_status.setText("Preparation complete · Inspect images or continue to Geometry.")
         if finish:
             note = ("Verify and open the saved preparation." if state["state"] == "saved" else
-                    "Continue verifies completed steps, saves transmission and computes attenuation for Geometry.")
+                    "Full scan ready. Finish saves transmission and calculates attenuation from completed steps.")
             self.submission_note.setText(f"{note}\n{path}")
             self.dock_status.setText(note)
         elif w.processing_resources.ram and not current and state["state"] == "ready":
@@ -1318,7 +1330,7 @@ class PrepareReview:
         if state["state"] == "prepared":
             w.set_stage("Geometry", "Tomography")
         elif self._can_finish(state):
-            w.prepare_real_dataset(continue_geometry=True)
+            w.prepare_real_dataset()
 
     def select_result(self):
         self.project_stage = None
@@ -1367,7 +1379,7 @@ class PrepareReview:
         self.denoise_comparison.reset()
         self.stripes.set_source(None)
         with QtCore.QSignalBlocker(self.show_images):
-            self.show_images.setChecked(False)
+            self.show_images.setChecked(True)
 
     def workspace_view(self):
         return {
@@ -1392,7 +1404,7 @@ class PrepareReview:
         with QtCore.QSignalBlocker(self.tabs), QtCore.QSignalBlocker(self.show_images):
             if isinstance(section, str) and section in self.tab_index:
                 self.tabs.setCurrentIndex(self.tab_index[section])
-            self.show_images.setChecked(state.get("inspect") is True)
+            self.show_images.setChecked(True)
         self._last_section = self.tabs.tabData(self.tabs.currentIndex())
         project_stage = state.get("project_stage")
         self.project_stage = (tuple(project_stage) if isinstance(project_stage, (list, tuple))
@@ -1439,7 +1451,7 @@ class PrepareReview:
             self._last_section = section
             self.project_stage = None
             self.browser.play.setChecked(False)
-            self.mode_buttons["check"].setChecked(True)
+            self.mode_buttons["saved" if preparation_current else "check"].setChecked(True)
             self._input_key = None
             if section == "stripe":
                 self.stripes.invalidate()
@@ -1713,7 +1725,7 @@ class PrepareReview:
                 )
             elif needs_local_cuda:
                 self.dock_status.setText(
-                    "This method needs local CUDA. To run on a cluster GPU, use Summary → Cluster."
+                    "This method needs local CUDA. To run on a cluster GPU, use Review → Cluster."
                 )
             else:
                 self.dock_status.setText(
@@ -2330,7 +2342,12 @@ class PrepareReview:
 
     def advance_step(self):
         if self.step_next.isEnabled():
-            self.tabs.setCurrentIndex(self._next_tab())
+            destination = self._next_tab()
+            self.tabs.setCurrentIndex(destination)
+            if destination == self.tab_index["result"]:
+                state = self.window.preparation_action_state()
+                if self._can_finish(state):
+                    self.window.prepare_real_dataset()
 
     def _step_recipe(self, section):
         w = self.window
@@ -2382,7 +2399,7 @@ class PrepareReview:
             return
         if w.processing_resources.ram:
             self.step_note.setText(
-                "Full-scan results stay in memory until you finish from Summary. "
+                "Full-scan results stay in memory until you finish from Review. "
                 "Use Disk cache to resume unfinished steps after reopening the project."
                 if w.processing_resources.scope.currentText() == "Full scan" else
                 "Subset trials stay in memory. Choose Full scan to continue to Geometry."

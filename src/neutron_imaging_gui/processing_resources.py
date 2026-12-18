@@ -31,7 +31,7 @@ def footprint(shape, indices, rows):
 
 
 def full_ram_stage(recipe, through, previous, progress, cancel):
-    """Use production kernels and retain their verified outputs until Summary."""
+    """Use production kernels and retain their verified outputs until Review."""
     from neutron_imaging_tools.ram_preparation import RamPreparation
     from neutron_imaging_tools.workflow_runner import prepare_recipe
 
@@ -240,7 +240,7 @@ class ProcessingResources(QtWidgets.QGroupBox):
                 directory = directory.parent
             free = shutil.disk_usage(directory).free/1024**3
             views = str(indices) if len(indices)<=6 else f"0–{indices[-1]}"
-            storage = ("RAM until Summary · Continue saves checkpoints" if self.scope.currentText() == "Full scan"
+            storage = ("RAM until Review · Finish saves checkpoints" if self.scope.currentText() == "Full scan"
                        else "RAM trial only · no restart") if self.ram else f"Resumable · {free:.1f} GiB free"
             self.note.setText(f"Views {views} · rows [{rows[0]}, {rows[1]}) · {shape[2]} columns\n"
                               f"Trial estimate {peak/1024**3:.2f} GiB · output {output/1024**3:.2f} GiB\n"

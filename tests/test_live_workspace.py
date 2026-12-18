@@ -306,12 +306,81 @@ class LiveWorkspaceTests(unittest.TestCase):
             self.window._dataset.stage("attenuation")["projections"][0], -np.log(np.float32(0.5))
         )
 
+    def test_completed_job_displays_volume_after_busy_operation(self):
+        self.dataset()
+        w = self.window
+        w.set_stage("Run", "Tomography")
+        stage = "reconstruction-fbp"
+        volume = np.ones((3, 6, 6), np.float32)
+        w._dataset.store.write_stage(stage, {"volume": volume}, {"units": "inverse_mm"},
+                                     parent="attenuation-prepared")
+        w._pending_volume = w._real_run_dir, stage
+        w._start_operation("Busy", lambda p, c: None, lambda value: None)
+        w._open_pending_volume()
+        self.assertIsNotNone(w._pending_volume)
+        self.wait_for_task()
+        self.assertEqual(w.stage, "Results", w.live_status.text())
+        self.assertEqual(w._dataset.reconstruction_stage, stage)
+        self.wait_for_volume_slices()
+        np.testing.assert_array_equal(w.volume_panel.canvases[0].image, volume[1])
+
+    def test_rigid_geometry_fit_review_and_disable(self):
+        from neutron_imaging_gui.rigid_alignment_dialog import RigidAlignmentDialog
+
+        self.dataset()
+        w = self.window
+
+        def fit(data, angles, center, **options):
+            return dict(version=1, shape=list(data.shape), angles_deg=np.asarray(angles).tolist(),
+                        poses=[[0., 0., 0., .1, 0.]] * len(angles), center=float(center),
+                        roll_deg=float(options["roll_deg"]), aspect=float(options["aspect"]))
+
+        with mock.patch.object(RigidAlignmentDialog, "exec", return_value=QtWidgets.QDialog.Accepted), \
+                mock.patch("neutron_imaging_tools.rigid_alignment.fit_rigid_alignment", side_effect=fit):
+            w.rigid_button.click()
+            self.wait_for_task()
+        geometry = w._recipe()["geometry"]
+        self.assertEqual(len(geometry["rigid_alignment"]["poses"]), 12)
+        dialog = RigidAlignmentDialog(w, w._dataset.shape, geometry)
+        self.assertTrue(dialog.seed.isChecked())
+        dialog.close()
+        w.rigid_clear.click()
+        self.assertNotIn("rigid_alignment", w._recipe()["geometry"])
+
+    def test_rigid_cylinder_constraint_is_optional(self):
+        from neutron_imaging_gui.rigid_alignment_dialog import RigidAlignmentDialog
+
+        track = [0.1] * 12
+        dialog = RigidAlignmentDialog(self.window, (12, 24, 32), {"motion_shift_px": track})
+        self.assertIsNone(dialog.options()["cylinder_shift_px"])
+        dialog.constrain.setChecked(True)
+        dialog.tolerance.setValue(0)
+        self.assertEqual(dialog.options()["cylinder_shift_px"], track)
+        self.assertEqual(dialog.options()["cylinder_tolerance_px"], 0)
+        self.assertFalse(dialog.options()["centroid"])
+        dialog.close()
+
+    def test_motion_recipe_separates_attenuation_and_preserves_open_beam(self):
+        from neutron_imaging_tools.workflow_runner import attenuation_stage
+
+        self.dataset()
+        w = self.window
+        w.session["geometry"]["motion_shift_px"] = [2.0] * 12
+        corrected = attenuation_stage(w._recipe(), w._real_run_dir)
+        image = corrected["projections"][0]
+        np.testing.assert_allclose(image[:, :2], 0)
+        np.testing.assert_allclose(image[:, 2:], -np.log(np.float32(.5)))
+        w._track_motion()
+        self.assertNotIn("motion_shift_px", w._recipe()["geometry"])
+        native = attenuation_stage(w._recipe(), w._real_run_dir)
+        np.testing.assert_allclose(native["projections"][0], -np.log(np.float32(.5)))
+
     def test_prepare_tabs_and_optional_steps_follow_the_recipe(self):
         w = self.window
         w.set_stage("Prepare", "Tomography")
         review = w.prepare_review
         self.assertIsInstance(review.tabs, QtWidgets.QTabBar)
-        self.assertEqual(review.tabs.tabText(review.tabs.count() - 1), "Summary")
+        self.assertEqual(review.tabs.tabText(review.tabs.count() - 1), "Review")
         self.assertTrue(w.preprocess_inspector.isAncestorOf(review.frames.run))
         self.assertTrue(w.preprocess_inspector.isAncestorOf(review.stripes.run_button))
         w.session["display"]["hide_skipped_prepare_tabs"] = True
@@ -384,12 +453,13 @@ class LiveWorkspaceTests(unittest.TestCase):
             self.assertEqual(normalize.call_count, 6 if storage == "RAM" else 0)
         r.step_next.click()
         self.assertEqual(r.step_next.text(), "Skip")
-        r.step_next.click()
-        self.assertTrue(r.next.isEnabled(), r.submission_note.text())
         with mock.patch.object(workflow_runner, "_write_striped_rows",
                                side_effect=AssertionError("Repeated stripe correction")):
-            r.next.click()
+            r.step_next.click()
             self.wait_for_task()
+        self.assertTrue(r.next.isEnabled(), r.submission_note.text())
+        self.assertFalse(r.checkpoint_view.isHidden())
+        r.next.click()
         self.assertEqual(w.stage, "Geometry", w.live_status.text())
 
     def test_tomography_refresh_and_cache_controls(self):
@@ -489,6 +559,11 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.prepare_button.click()
         self.wait_for_task()
         self.assertTrue(r.next.isEnabled(), w.live_status.text())
+        self.assertFalse(r.checkpoint_view.isHidden())
+        self.assertTrue(r.summary.isHidden())
+        self.assertTrue(w.preparation_action_group.isHidden())
+        w.preprocess_view.setCurrentText("Attenuation sinogram")
+        np.testing.assert_allclose(w.preprocess_b.image, -np.log(np.float32(.5)))
         np.testing.assert_allclose(w._dataset.projection(), .5)
         w.preprocess_view.setCurrentText("Attenuation")
         np.testing.assert_allclose(w.preprocess_b.image, -np.log(np.float32(.5)))
@@ -523,7 +598,10 @@ class LiveWorkspaceTests(unittest.TestCase):
             np.testing.assert_allclose(r.source.sinogram_rows(0, 1), 1)
         r.method_checks["ring"].click()
         r.step_next.click()
-        r.step_next.click()
+        with mock.patch("neutron_imaging_tools.workflow_runner._reference_normalized_frame",
+                        side_effect=AssertionError("Repeated normalization")):
+            r.step_next.click()
+            self.wait_for_task()
         self.assertEqual(r.tabs.currentIndex(), r.tab_index["result"])
         self.assertTrue(r.next.isEnabled(), r.submission_note.text())
         w.normalized_filter_check.setChecked(True)
@@ -905,6 +983,9 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.prepare_target_combo.setCurrentText("Local")
         self.assertTrue(review.next.isEnabled(), review.submission_note.text())
         run(review.next)
+        self.assertEqual(w.stage, "Prepare")
+        self.assertFalse(review.checkpoint_view.isHidden())
+        review.next.click()
         self.assertEqual(w.stage, "Geometry")
         w.set_stage("Prepare", "Tomography")
         review.select_result()
