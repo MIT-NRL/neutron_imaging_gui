@@ -45,8 +45,22 @@ retains kernel 3/auto sigma 5. Saved explicit settings are preserved. An open-be
 be selected before the first preparation. `--demo` opens the synthetic design
 demonstration.
 
-Dataset **Continue** opens **Preprocessing**. Each tab has a read-only sample check and a local action to save the stage for the next tab. Normalize shows a projection. Dose and stripe comparisons default to one detector row across all selected angles. A successful step enables **Next** and later tabs can reuse its compressed checkpoints. The **Summary** tab shows included steps and lets you prepare all selected projections locally or submit a cluster job. After completion the storage controls can
-retain the final transmission and clear earlier checkpoints. New datasets default to stripe removal **None**.
+Dataset **Continue** opens **Preprocessing**. Set the native detector area in
+**Crop** before binning. After **Merge**, use **Raw outliers** to inspect
+replaced pixels or switch to a signed difference image. **Outliers** after
+**Dose** works on transmission. Use **Continue** or **Skip** to advance.
+**Attenuation** previews transmission alongside −log(T). If stripe removal is
+enabled, process **Stripes** before previewing attenuation.
+
+In **Review**, check the cache output folder in the right column. Changing
+folders leaves existing checkpoints in place. Prepare the full scan locally
+or submit a cluster job. If all required steps are available locally, choose
+**Save and continue to Geometry**. Already prepared data has a direct
+**Continue to Geometry** action.
+
+In **Postprocessing**, Denoise and Ring Removal display the selected volume's
+input slice. Preview the filter to compare its output and signed difference.
+Save a derived volume to apply the filter across the stack.
 [Selected-row iPod comparison](docs/research/ipod-stripe-preview.md)
 Choose **Local / Cluster** in **Preprocessing**, and use **View → Resource budget…** for shared
 CPU/memory/GPU settings. Previews use this CPU budget for independent views

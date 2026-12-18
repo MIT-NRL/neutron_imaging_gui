@@ -11,6 +11,7 @@ from scipy import ndimage
 
 from neutron_imaging_gui.volume_postprocessing import (
     POSTPROCESS_STAGE_PREFIX,
+    VolumeFilterPanel,
     VolumePostprocessingDialog,
     _initial_center,
     _plane_filter,
@@ -181,6 +182,33 @@ class VolumePostprocessingDialogTests(unittest.TestCase):
             self.assertEqual(dialog.settings()["method"], "median")
             dialog.save_button.click()
             self.assertEqual(dialog.result(), QtWidgets.QDialog.Accepted)
+
+    def test_source_loaded_before_preview_and_kept_on_edit(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as directory:
+            handle = _volume_handle(Path(directory))
+            panel = VolumeFilterPanel(handle)
+            self.addCleanup(panel.deleteLater)
+            self.addCleanup(panel.stop)
+            panel.show()
+            source, output, change = panel.canvases
+            self.assertTrue(self._until(lambda: source.image is not None))
+            np.testing.assert_array_equal(source.image, handle.volume[0])
+            self.assertTrue(output.isHidden() and change.isHidden())
+            panel.preview_button.click()
+            self.assertTrue(self._until(panel.save_button.isEnabled))
+            self.assertTrue(output.isVisible() and change.isVisible())
+            np.testing.assert_array_equal(change.image, output.image - source.image)
+            panel.sigma.setValue(2)
+            self.assertFalse(panel.save_button.isEnabled())
+            np.testing.assert_array_equal(source.image, handle.volume[0])
+            self.assertIsNone(output.image)
+            self.assertIsNone(change.image)
+            panel.z.setValue(1)
+            self.assertTrue(self._until(lambda: source.image is not None))
+            np.testing.assert_array_equal(source.image, handle.volume[1])
 
     @staticmethod
     def _until(predicate):

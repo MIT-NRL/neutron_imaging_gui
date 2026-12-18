@@ -1,5 +1,19 @@
 # Radiography and tomography workflow audit
 
+## December 18, 2026 update
+
+- At 1366 × 800 on Windows, several tomography tab names were truncated.
+  Matching radiography's spacing and shorter labels made all eleven visible.
+  Narrower layouts use scrolling. Optional steps stay accessible when off.
+- The central dose editor now leaves confirmation and cancellation in the
+  right column. Review shows the destination and a single primary action.
+  The label identifies when the action saves data, following
+  [Microsoft's guidance on wizard commit buttons](https://learn.microsoft.com/en-us/windows/win32/uxguide/win-wizards).
+- Checked native cropping, outlier comparisons, dose selection, RAM and disk
+  preparation, the Geometry handoff and reconstructed-slice previews using
+  offscreen Qt and synthetic data. Attenuation compares two different
+  quantities, so it omits the subtraction panel.
+
 ## December 14, 2026 follow-up
 
 - Checked the Qt workspace offscreen on Linux. The 1366 × 768 reconstruction

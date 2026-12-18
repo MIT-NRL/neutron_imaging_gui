@@ -89,6 +89,25 @@ def test_difference_span_slider_stretch_and_raw(display):
     assert np.all(np.isfinite(levels(a))) and levels(a)[0] < levels(a)[1]
 
 
+def test_outlier_switch_preserves_signed_changes_and_block_map(display):
+    comparison, canvases = display
+    before = np.array([[0, 20]], dtype=np.uint16)
+    after = np.array([[10, 10]], dtype=np.uint16)
+    mask = np.array([[2, 1]], dtype=np.uint8)
+    show(comparison, canvases, before, after, None, outlier_map=mask, outlier_stride=2)
+    assert comparison.signed_change.isVisibleTo(comparison)
+    comparison.signed_change.click()
+    np.testing.assert_array_equal(canvases[2].image, [[10, -10]])
+    assert "sampled" in canvases[2].title_label.text()
+    assert comparison.diff_row.isVisibleTo(comparison)
+    assert comparison.outlier_legend.isHidden()
+    comparison.signed_change.click()
+    np.testing.assert_array_equal(canvases[2].image, mask)
+    assert "Replacement blocks" in canvases[2].title_label.text()
+    comparison.clear()
+    assert comparison.signed_change.isHidden()
+
+
 def test_outlier_colors_are_fixed_and_the_legend_follows_the_image(display):
     comparison, canvases = display
     delta = canvases[2]

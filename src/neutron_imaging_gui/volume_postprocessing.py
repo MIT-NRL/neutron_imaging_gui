@@ -323,6 +323,12 @@ class _Preview(QtCore.QRunnable):
 
     def run(self):
         try:
+            if self.settings is None:
+                volume = self.handle.volume
+                step = max(1, (max(volume.shape[1:]) + 1199) // 1200)
+                source = np.asarray(volume[self.index, ::step, ::step], dtype=_processing_dtype(volume.dtype))
+                self.signals.finished.emit((source, None, step), "")
+                return
             result = preview_volume_postprocessing(
                 self.handle, self.index, self.settings, cancel_event=self.cancel,
             )
@@ -362,6 +368,11 @@ class VolumeSliceComparison(QtWidgets.QWidget):
             self._shape = before.shape
         for canvas in self.canvases:
             canvas.pixel_stride = (stride, stride)
+        if after is None:
+            with self.linked_views.updating_images():
+                self.display.set_input(self.canvases, before, "Input volume", units)
+            return
+        self.canvases[1].show()
         with np.errstate(invalid="ignore"):
             difference = after - before
         with self.linked_views.updating_images():
@@ -383,12 +394,24 @@ class VolumeFilterPanel(QtWidgets.QWidget):
         self._auto_preview = auto_preview
         self._busy = False
         shape = handle.volume.shape
-        layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        form = QtWidgets.QGridLayout()
-        form.setColumnStretch(2, 1)
-        layout.addLayout(form)
+        body = QtWidgets.QHBoxLayout(self)
+        body.setContentsMargins(0, 0, 0, 0)
+        layout = QtWidgets.QVBoxLayout()
+        body.addLayout(layout, 1)
+        source = QtWidgets.QLabel(f"Input · {handle.reconstruction_stage}")
+        source.setWordWrap(True)
+        source.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        layout.addWidget(source)
+        controls = QtWidgets.QWidget()
+        sidebar = QtWidgets.QVBoxLayout(controls)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(controls)
+        scroll.setMinimumWidth(250)
+        scroll.setMaximumWidth(310)
+        body.addWidget(scroll)
         self.method = QtWidgets.QComboBox()
+        self.method.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.method.setAccessibleName("Postprocessing method")
         capabilities = postprocessing_capabilities()
         for key, title in POSTPROCESS_METHODS.items():
@@ -404,8 +427,8 @@ class VolumeFilterPanel(QtWidgets.QWidget):
         if self.method.count() > 1:
             method_label = QtWidgets.QLabel("Method")
             method_label.setBuddy(self.method)
-            form.addWidget(method_label, 0, 0)
-            form.addWidget(self.method, 0, 1)
+            sidebar.addWidget(method_label)
+            sidebar.addWidget(self.method)
         else:
             self.method.hide()
         self.sigma = self._decimal(1, 0.1, 20, 0.1)
@@ -433,11 +456,12 @@ class VolumeFilterPanel(QtWidgets.QWidget):
             ("Center column X", self.center_x, ("ring",)),
         )
         self._field_labels = {}
-        for row, (title, control, _) in enumerate(self.fields, start=1):
+        for title, control, _ in self.fields:
             field_label = self._field_labels[control] = QtWidgets.QLabel(title)
+            field_label.setWordWrap(True)
             field_label.setBuddy(control)
-            form.addWidget(field_label, row, 0)
-            form.addWidget(control, row, 1)
+            sidebar.addWidget(field_label)
+            sidebar.addWidget(control)
             signal = control.toggled if control is self.auto_noise else control.valueChanged
             signal.connect(self._method_changed if control is self.auto_noise else self._schedule_preview)
         self.ring_note = QtWidgets.QLabel(
@@ -445,7 +469,7 @@ class VolumeFilterPanel(QtWidgets.QWidget):
             "Inspect the difference around circular sample features."
         )
         self.ring_note.setWordWrap(True)
-        layout.addWidget(self.ring_note)
+        sidebar.addWidget(self.ring_note)
         self.method.currentIndexChanged.connect(self._method_changed)
 
         scrub = QtWidgets.QHBoxLayout()
@@ -459,7 +483,7 @@ class VolumeFilterPanel(QtWidgets.QWidget):
         scrub.addWidget(self.z, 1)
         self.preview_button = QtWidgets.QPushButton("Preview slice")
         self.preview_button.clicked.connect(self._request_preview)
-        scrub.addWidget(self.preview_button)
+        sidebar.addWidget(self.preview_button)
         self.preview_button.setVisible(not auto_preview)
         layout.addLayout(scrub)
         self.comparison = VolumeSliceComparison(handle.volume_spacing_mm, self)
@@ -470,7 +494,7 @@ class VolumeFilterPanel(QtWidgets.QWidget):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
 
-        actions = QtWidgets.QHBoxLayout()
+        actions = QtWidgets.QVBoxLayout()
         self.save_button = QtWidgets.QPushButton("Save derived volume")
         self.save_button.setProperty("primary", True)
         self.save_button.clicked.connect(self.saveRequested)
@@ -482,8 +506,9 @@ class VolumeFilterPanel(QtWidgets.QWidget):
         self.analyze_button.clicked.connect(self.analyzeRequested)
         actions.addWidget(self.analyze_button)
         actions.addStretch()
-        layout.addLayout(actions)
+        sidebar.addLayout(actions, 1)
         self._task = None
+        self._source = None
         self._filtered_preview = None
         self._pending = None
         self._closed = False
@@ -557,13 +582,26 @@ class VolumeFilterPanel(QtWidgets.QWidget):
         self._pending = None
         self._timer.stop()
         self._filtered_preview = None
-        self.comparison.clear()
         source_z = self.handle.volume_index_origin[0] + self.slice_index
         self.slice_label.setText(f"Axial Z {source_z:g}")
         self.status.setText("Preview this axial slice to compare the filter.")
+        if self._source is not None and self._source[0] == self.slice_index:
+            _, before, step = self._source
+            self.comparison.show_slices(before, None, step, self._units())
+        else:
+            self.comparison.clear()
+            if not self._auto_preview:
+                self.status.setText("Loading input slice…")
+                self._pending = (self._generation, self.slice_index, None)
+                self._timer.start(0)
         self._sync_actions()
         if self._auto_preview:
             self._request_preview()
+
+    def _units(self):
+        return {"inverse_mm": "mm⁻¹", "inverse_pixel": "pixel⁻¹"}.get(
+            self.handle.volume_metadata.get("units"), ""
+        )
 
     def _request_preview(self):
         if not self._method_available():
@@ -583,7 +621,9 @@ class VolumeFilterPanel(QtWidgets.QWidget):
 
     def _sync_actions(self):
         self.preview_button.setEnabled(
-            not self._busy and self._method_available() and self._pending is None and self._task is None
+            not self._busy and self._method_available()
+            and (self._pending is None or self._pending[2] is None)
+            and (self._task is None or self._task.settings is None)
         )
         ready = not self._busy and self._filtered_preview is not None
         self.save_button.setEnabled(ready)
@@ -603,20 +643,17 @@ class VolumeFilterPanel(QtWidgets.QWidget):
             return
         if self._active_generation == self._generation:
             if result is None:
-                self.comparison.clear()
                 self.status.setText(error)
             else:
                 before, after_full, step = result
+                self._source = (self.slice_index, before, step)
                 self._filtered_preview = after_full
-                after = np.ascontiguousarray(after_full[::step, ::step])
-                units = {"inverse_mm": "mm⁻¹", "inverse_pixel": "pixel⁻¹"}.get(
-                    self.handle.volume_metadata.get("units"), ""
-                )
-                self.comparison.show_slices(before, after, step, units)
-                self.status.setText(
-                    "The derived volume uses this filter on each axial slice."
-                    + (f" Preview shows every {step} pixels." if step > 1 else "")
-                )
+                after = None if after_full is None else np.ascontiguousarray(after_full[::step, ::step])
+                self.comparison.show_slices(before, after, step, self._units())
+                if self._pending is None:
+                    message = ("Preview this axial slice to compare the filter." if after is None else
+                               "Save derived volume applies this filter to every axial slice.")
+                    self.status.setText(message + (f" Preview shows every {step} pixels." if step > 1 else ""))
         if not self._timer.isActive():
             self._start_preview()
         self._sync_actions()

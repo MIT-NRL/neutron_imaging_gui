@@ -178,6 +178,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.wait_for_widget(lambda: r.dose_editor is not None and r.dose_editor._power_task is None,
                              w.live_status)
         editor = r.dose_editor
+        self.assertTrue(r.dock.isAncestorOf(editor.apply))
         np.testing.assert_allclose(editor.power["ReactorPower"], [1, np.nan, 5])
         np.testing.assert_allclose(editor.power["ReactorPowerThm"], [5,7,9])
         self.assertFalse(editor.apply.isEnabled())
@@ -375,6 +376,29 @@ class LiveWorkspaceTests(unittest.TestCase):
         native = attenuation_stage(w._recipe(), w._real_run_dir)
         np.testing.assert_allclose(native["projections"][0], -np.log(np.float32(.5)))
 
+    def test_native_crop_and_attenuation_preview(self):
+        self.dataset()
+        w = self.window
+        w.set_stage("Prepare", "Tomography")
+        r = w.prepare_review
+        r.tabs.setCurrentIndex(r.tab_index["crop"])
+        self.wait_for_widget(lambda: r.crop_view.image is not None and w._live_task is None, w.live_status)
+        self.assertEqual(r.crop_view.image.shape, (48, 64))
+        r.crop_view.roi.setSize((40, 32))
+        r.crop_view.roi.setPos((6, 4))
+        w.apply_tomo_crop.click()
+        self.assertEqual(w._loading_options()["crop"], [4, 36, 6, 46])
+        r.step_next.click()
+        self.assertEqual(r.tabs.currentIndex(), r.tab_index["merge"])
+        self.assertTrue(w.tomography_crop_group.isHidden())
+        r.tabs.setCurrentIndex(r.tab_index["attenuation"])
+        r.check_button.click()
+        self.wait_for_task()
+        self.assertIsNotNone(r.frames.images[1].image, w.live_status.text())
+        self.assertEqual(r.frames.images[1].image.shape, (16, 20))
+        np.testing.assert_allclose(r.frames.images[1].image, -np.log(np.float32(.5)))
+        self.assertTrue(r.frames.images[2].isHidden())
+
     def test_prepare_tabs_and_optional_steps_follow_the_recipe(self):
         w = self.window
         w.set_stage("Prepare", "Tomography")
@@ -456,10 +480,11 @@ class LiveWorkspaceTests(unittest.TestCase):
         with mock.patch.object(workflow_runner, "_write_striped_rows",
                                side_effect=AssertionError("Repeated stripe correction")):
             r.step_next.click()
+            self.assertEqual(r.tabs.currentIndex(), r.tab_index["attenuation"])
+            r.step_next.click()
+            self.assertTrue(r.next.isEnabled(), r.submission_note.text())
+            r.next.click()
             self.wait_for_task()
-        self.assertTrue(r.next.isEnabled(), r.submission_note.text())
-        self.assertFalse(r.checkpoint_view.isHidden())
-        r.next.click()
         self.assertEqual(w.stage, "Geometry", w.live_status.text())
 
     def test_tomography_refresh_and_cache_controls(self):
@@ -556,6 +581,13 @@ class LiveWorkspaceTests(unittest.TestCase):
         r.select_result()
         self.assertFalse(r.next.isEnabled())
         self.assertFalse(w.prepare_button.isHidden())
+        self.assertTrue(r.next.isHidden())
+        self.assertFalse(w.final_folder_button.isHidden())
+        self.assertEqual(r.output_path.text(), w.output_edit.text())
+        destination = str(self.root / "chosen-cache")
+        with mock.patch.object(QtWidgets.QFileDialog, "getExistingDirectory", return_value=destination):
+            w.final_folder_button.click()
+        self.assertEqual(r.output_path.text(), destination)
         w.prepare_button.click()
         self.wait_for_task()
         self.assertTrue(r.next.isEnabled(), w.live_status.text())
@@ -597,6 +629,7 @@ class LiveWorkspaceTests(unittest.TestCase):
             self.assertIs(r.source._store, r.ram_store)
             np.testing.assert_allclose(r.source.sinogram_rows(0, 1), 1)
         r.method_checks["ring"].click()
+        r.step_next.click()
         r.step_next.click()
         with mock.patch("neutron_imaging_tools.workflow_runner._reference_normalized_frame",
                         side_effect=AssertionError("Repeated normalization")):
@@ -775,6 +808,8 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.wait_for_task()
         self.assertTrue(w._preparation_is_current(), w.live_status.text())
         self.assertTrue(r.step_next.isEnabled())
+        r.step_next.click()
+        self.assertEqual(r.tabs.currentIndex(), r.tab_index["attenuation"])
         r.step_next.click()
         self.assertEqual(r.tabs.currentIndex(), r.tab_index["result"])
         self.assertTrue(r.next.isEnabled())
@@ -983,9 +1018,6 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.prepare_target_combo.setCurrentText("Local")
         self.assertTrue(review.next.isEnabled(), review.submission_note.text())
         run(review.next)
-        self.assertEqual(w.stage, "Prepare")
-        self.assertFalse(review.checkpoint_view.isHidden())
-        review.next.click()
         self.assertEqual(w.stage, "Geometry")
         w.set_stage("Prepare", "Tomography")
         review.select_result()
@@ -1758,11 +1790,10 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.window.prepare_memory_spin.value(), 7)
         self.assertIn("Local effective budget", self.window.prepare_budget_note.text())
         self.assertTrue(
-            self.window.preparation_action_group.isAncestorOf(self.window.prepare_button)
+            self.window.prepare_review.dock.isAncestorOf(self.window.prepare_button)
         )
         self.assertFalse(self.window.data_inspector.isAncestorOf(self.window.prepare_button))
-        form = self.window._prepare_resource_form
-        self.assertEqual(form.getWidgetPosition(self.window.prepare_button)[0], form.rowCount() - 1)
+        self.assertTrue(self.window.prepare_review.dock.isAncestorOf(self.window.final_folder_button))
         self.assertTrue(all(control.isHidden() for control in self.window.prepare_cluster_controls))
 
     def test_cluster_preparation_freezes_stage_and_opens_completed_branch(self):

@@ -24,6 +24,7 @@ from neutron_imaging_tools.workflow import (
     validate_recipe,
 )
 from neutron_imaging_tools.workflow_runner import (
+    ATTENUATION_FLOOR,
     register_white,
     _angles,
     _calibrate_filter,
@@ -488,6 +489,9 @@ class PreparePreviewInputs:
             image = self._normalized_preview_input(index, progress, cancel)
         elif section == "denoise":
             image, note = self._before_denoising(index, progress, cancel)
+        elif section == "attenuation":
+            image, note = self._attenuation_input(index, progress, cancel)
+            label = f"Transmission · projection {index}"
         else:
             raise ValueError(f"Unknown preparation step {section}")
         return image, label, False, note or ""
@@ -1395,6 +1399,15 @@ class PreparePreviewInputs:
 
         yield from _ordered_parallel(filter_band, bands, workers, cancel)
 
+    def _attenuation_input(self, index, progress, cancel):
+        prepared = self._checkpoint("preprocessed", _STRIPED_OPTIONS | {"denoise", "denoise_params"})
+        if prepared is not None:
+            return np.asarray(prepared["projections"][index], np.float32), "Saved prepared transmission"
+        if self.prep["ring_method"] != "none" and self._checkpoint("striped", _STRIPED_OPTIONS) is None:
+            raise ValueError("Process Stripes first to include stripe correction in attenuation.")
+        image, _ = self._before_denoising(index, progress, cancel)
+        return self._denoise_frame(image, self.prep["denoise"], self.prep["denoise_params"], progress, cancel)
+
     def _before_denoising(self, index, progress, cancel):
         if self.prep["ring_method"] != "none":
             stage = self._checkpoint("striped", _STRIPED_OPTIONS)
@@ -1561,6 +1574,15 @@ class PreparePreviewInputs:
                 result = self._pair(
                     before, before, labels, metrics={"Filter enabled": False}, map_outliers=True,
                 )
+        elif section == "attenuation":
+            before, note = self._attenuation_input(index, progress, cancel)
+            after = -np.log(np.maximum(before, ATTENUATION_FLOOR))
+            result = self._pair(
+                before, after, ("Prepared transmission", "Attenuation · −log(T)"),
+                comparable=False, note=note,
+                metrics={"Transmission floor": ATTENUATION_FLOOR,
+                         "Pixels below floor": int(np.count_nonzero(before < ATTENUATION_FLOOR))},
+            )
         elif section == "denoise":
             before, note = self._before_denoising(index, progress, cancel)
             method = self.prep["denoise"]

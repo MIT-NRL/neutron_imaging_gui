@@ -614,8 +614,16 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.live_groups.append(self.white_alignment_group)
         self.white_alignment_group.changed.connect(self._white_alignment_changed)
         self.alignment_projection.valueChanged.connect(self._white_alignment_changed)
-        self.reference_merge_group.layout().addRow(self.edit_crop_button)
-        self.reference_merge_group.layout().addRow(self.crop_summary)
+        self.tomography_crop_group, crop_form = form_group("Detector crop")
+        self.crop_frame = integer(0, 0, 999999)
+        crop_form.addRow("Source projection", self.crop_frame)
+        crop_form.addRow(label("Drag the rectangle on the native detector, then apply it to projections and references before binning.", muted=True))
+        self.apply_tomo_crop = button("Apply rectangle", lambda: self.prepare_review.apply_crop())
+        self.reset_tomo_crop = button("Full detector", lambda: self._set_detector_crop(None))
+        for control in (self.apply_tomo_crop, self.reset_tomo_crop, self.edit_crop_button, self.crop_summary):
+            crop_form.addRow(control)
+        self.edit_crop_button.setText("Edit precise bounds…")
+        self.live_groups.append(self.tomography_crop_group)
         self.normalization_note = label("White-field normalization", muted=True)
         self.live_groups.append(self.normalization_note)
         self.legacy_operations_group = self.outlier_check.parentWidget()
@@ -688,9 +696,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.prepare_button = button(
             "Normalize && preprocess", self.prepare_real_dataset, primary=True
         )
-        self.final_folder_button = button("Change checkpoint folder…", self.choose_output_folder)
-        form.addRow(self.final_folder_button)
-        form.addRow(self.prepare_button)
+        self.final_folder_button = button("Choose cache output folder…", self.choose_output_folder)
         self.preprocess_view.addItems(["Attenuation", "Attenuation sinogram"])
         self.preparation_action_group = group
         self.preprocess_inspector.layout().addWidget(group)
@@ -756,8 +762,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.prepare_cluster_controls.extend(
                 [mirror, self._prepare_resource_form.labelForField(mirror)]
             )
-        self._prepare_resource_form.takeRow(self.prepare_button)
-        self._prepare_resource_form.addRow(self.prepare_button)
         self._update_prepare_budget_note()
         self.run_inspector.layout().insertWidget(2, group)
         self.live_groups.append(group)
@@ -1600,6 +1604,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             if not radiography:
                 ordered += [
                     self.prepare_review.results_group,
+                    self.tomography_crop_group,
                     self.reference_merge_group,
                     self.raw_filter_group,
                     self.white_alignment_group,
@@ -1681,7 +1686,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.scientific_loading_group.setVisible(real and self.mode == "Tomography")
         self.processing_resources.setVisible(real and self.mode == "Tomography")
         self.tomography_storage.setVisible(real and self.mode == "Tomography" and not self.processing_resources.ram)
-        self.final_folder_button.setVisible(self.processing_resources.ram)
         self.final_folder_button.setEnabled(not busy)
         self.processing_resources.setEnabled(not busy)
         if real and self.mode == "Tomography" and self.stage == "Dataset":
@@ -2941,6 +2945,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.output_edit.setText(folder)
             self.session["workspace_dir"] = folder
             self.mark_dirty()
+            self._apply_live_state()
 
     def choose_checkpoint(self):
         folder = QtWidgets.QFileDialog.getExistingDirectory(
@@ -6834,6 +6839,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
     def closeEvent(self, event):
         super().closeEvent(event)
         if event.isAccepted():
+            # Native preview pairs can keep source TIFFs mapped on Windows.
+            self.radiography_process.clear_stage_results()
+            self._radiography_step_state = None
             self.volume_panel.set_volume(None)
             self._release_volume()
             self._dataset = None

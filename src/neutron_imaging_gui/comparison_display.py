@@ -167,6 +167,7 @@ class ComparisonDisplay(QtWidgets.QWidget):
         self.diff_full = 1.0
         self.comparable = True
         self.outlier_view = False
+        self._outlier_map = None
         self.units = ""
         self.percentiles = list(self._DEFAULT_PERCENTILES)
         self.raw_levels = None
@@ -183,7 +184,7 @@ class ComparisonDisplay(QtWidgets.QWidget):
             box.setContentsMargins(0, 0, 0, 0)
             box.setSpacing(4)
             caption = QtWidgets.QLabel(title)
-            caption.setFixedWidth(62)
+            caption.setFixedWidth(max(62, caption.fontMetrics().horizontalAdvance("Difference") + 4))
             box.addWidget(caption)
             layout.addWidget(widget)
             return widget, box
@@ -230,6 +231,14 @@ class ComparisonDisplay(QtWidgets.QWidget):
         self.reset_button.setToolTip("Restore 1–99 percentile levels, gamma 1, default difference span, and fit view")
         self.reset_button.clicked.connect(self.reset)
         images.addWidget(self.reset_button)
+        self.signed_change = QtWidgets.QCheckBox("Signed difference")
+        self.signed_change.setToolTip(
+            "Show output minus input at sampled pixels. Clear to see all replacements, "
+            "including those between sampled pixels."
+        )
+        self.signed_change.hide()
+        self.signed_change.toggled.connect(self._show_difference)
+        images.addWidget(self.signed_change)
         images.addStretch()
 
         self.diff_row, diff = line("Difference")
@@ -411,14 +420,16 @@ class ComparisonDisplay(QtWidgets.QWidget):
         self._apply()
 
     def set_images(self, canvases, left, right, diff, *, titles, comparable=True, units="",
-                   outlier_map=None, shared_scale=False):
+                   outlier_map=None, shared_scale=False, outlier_stride=1):
         self.canvases = tuple(canvases)
         self.comparable = comparable
         self.shared_scale = shared_scale
         self.units = units
-        self.outlier_view = outlier_map is not None
-        self.outlier_legend.setVisible(self.outlier_view)
-        if self.outlier_view:
+        self._outlier_map = outlier_map
+        self._outlier_stride = outlier_stride
+        self._difference_title = titles[2]
+        self.signed_change.setVisible(comparable and outlier_map is not None)
+        if outlier_map is not None:
             self.mixed_outliers.setVisible(bool(np.any(outlier_map == 3)))
         stats = [_statistics(array) for array in (left, right)]
         groups = [stats, stats] if comparable or shared_scale else [[s] for s in stats]
@@ -435,22 +446,37 @@ class ComparisonDisplay(QtWidgets.QWidget):
             # Raw limits outside the new images' range fall back to percentiles.
             if not (lo <= self.raw_levels[0] < self.raw_levels[1] <= hi):
                 self.raw_levels = self._percentile_levels(0)
+        for i, (canvas, array, title) in enumerate(zip(self.canvases, (left, right), titles)):
+            canvas.set_image(array, title=title, levels=self.ranges[i][0])
+        self._show_difference(diff=diff)
+
+    def _show_difference(self, *_args, diff=None):
+        if _args and self._outlier_map is None:
+            return
+        self.outlier_view = self._outlier_map is not None and not self.signed_change.isChecked()
+        self.outlier_legend.setVisible(self.outlier_view)
         self.diff_values, self.diff_full = np.empty(0), 1.0
-        if comparable and not self.outlier_view:
+        if self.comparable and not self.outlier_view:
+            if self._outlier_map is not None:
+                left, right, _ = self.canvases
+                with np.errstate(invalid="ignore", over="ignore"):
+                    diff = np.subtract(right.image, left.image, dtype=np.float64)
             low, high, values = _statistics(diff, difference=True)
             self.diff_values = values
             self.diff_full = max(abs(low), abs(high)) or 1.0
             if self.raw_span is not None and not 0 < self.raw_span <= self.diff_full:
                 self.raw_span = self._span_limit()
-        for i, (canvas, array, title) in enumerate(zip(self.canvases, (left, right), titles)):
-            canvas.set_image(array, title=title, levels=self.ranges[i][0])
         delta = self.canvases[2]
+        stride = self._outlier_stride
         if self.outlier_view:
-            delta.set_image(outlier_map, title="Replaced pixels", levels=(0, 3),
+            title = (f"Replacement blocks · {stride} × {stride} · click to inspect"
+                     if stride > 1 else "Replaced pixels")
+            delta.set_image(self._outlier_map, title=title, levels=(0, 3),
                             lookup_table=_OUTLIER_LOOKUP)
         else:
-            delta.set_image(diff if comparable else None, title=titles[2], levels=(-1, 1))
-        delta.setVisible(comparable)
+            title = f"{self._difference_title} · sampled" if stride > 1 else self._difference_title
+            delta.set_image(diff if self.comparable else None, title=title, levels=(-1, 1))
+        delta.setVisible(self.comparable)
         self._sync_sliders()
         self._apply()
 
@@ -481,4 +507,6 @@ class ComparisonDisplay(QtWidgets.QWidget):
         self._samples = []
         self.diff_values = np.empty(0)
         self.outlier_view = False
+        self._outlier_map = None
+        self.signed_change.hide()
         self.outlier_legend.hide()

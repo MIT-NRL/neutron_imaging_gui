@@ -21,14 +21,16 @@ def pg_pen(color):
     return pg.mkPen(color, style=QtCore.Qt.DashLine)
 
 SECTIONS = (
+    ("Crop", "crop", "Select a rectangle on the native detector before binning"),
     ("Merge", "merge", "Merge white fields and any dark fields across exposures"),
-    ("Raw outliers", "raw", "Optional outlier removal on merged references and individual projections"),
+    ("Raw outliers", "raw", "Inspect replaced pixels or signed differences on merged references and projections before normalization"),
     ("Align", "alignment", "Optional white-field alignment before normalization"),
     ("Normalize", "normalization", "Flat/dark correction of projection counts to transmission"),
     ("Dose", "dose", "Optional open-beam dose correction across projection angles"),
     ("Transmission outliers", "normalized_outliers", "Optional outlier replacement in normalized transmission"),
     ("Stripes", "stripe", "Optional detector-row stripe removal"),
     ("Denoise", "denoise", "Optional projection denoising"),
+    ("Attenuation", "attenuation", "Inspect −log(transmission) before saving the full scan"),
     ("Review", "result", "Inspect prepared projections and sinograms"),
 )
 
@@ -421,6 +423,7 @@ class FrameComparison(QtWidgets.QWidget):
                 after - before if comparable and outlier_map is None else None,
                 titles=(result["before_label"], result["after_label"], result.get("difference_label", "After − before")),
                 comparable=comparable, units=units, outlier_map=outlier_map,
+                outlier_stride=stride[0] if outlier_map is not None else 1,
             )
         self.analysis.set_pair(result.get("native_pair"), stride=stride,
                                origin=result.get("origin", (0,0)), binning=result.get("binning", (1,1)),
@@ -430,8 +433,6 @@ class FrameComparison(QtWidgets.QWidget):
         if outlier_map is not None and result.get("native_pair"):
             blocks = PixelBlocks(result["native_pair"], stride[0], result.get("origin", (0, 0)),
                                  result.get("binning", (1, 1)))
-            if stride[0] > 1:
-                self.images[2].title_label.setText(f"Replacement blocks · {stride[0]} × {stride[0]} · click to inspect")
         for canvas in self.images:
             canvas.pixel_blocks = blocks
         metrics = {k: v for k, v in result["metrics"].items()}
@@ -795,8 +796,8 @@ class PrepareReview:
         self.tabs.setAccessibleName("Preparation stages")
         self.tabs.setExpanding(False)
         self.tabs.setUsesScrollButtons(True)
-        self.tabs.setElideMode(QtCore.Qt.ElideRight)
-        self.tabs.setStyleSheet("QTabBar::tab { padding: 5px 7px; }")
+        self.tabs.setElideMode(QtCore.Qt.ElideNone)
+        self.tabs.setStyleSheet("QTabBar::tab { padding: 5px 5px; }")
         self.tabs.setDrawBase(False)
         self.tab_index = {}
         for title, key, description in SECTIONS:
@@ -853,7 +854,7 @@ class PrepareReview:
         row = QtWidgets.QHBoxLayout()
         self.measure = button("Measure disk use", self.measure_storage)
         self.keep = button("Keep final & clear intermediates…", self.keep_final)
-        self.next = button("Continue · Geometry ▸", self._continue_geometry)
+        self.next = button("Continue to Geometry", self._continue_geometry)
         # Exporting the recipe belongs with the full-dataset review, not every step.
         self.next.setToolTip("Inspect prepared projections and adjust geometry.")
         self.export_recipe = button("Export recipe JSON…", w.save_scientific_recipe,
@@ -956,6 +957,9 @@ class PrepareReview:
         self.browser.analysis.window_owner = window
         self.ram_result = self.ram_store = self.ram_recipe = None
         self.stack = QtWidgets.QStackedWidget()
+        self.crop_view = ImageCanvas("Full detector · native pixels")
+        self.crop_view.roi.addScaleHandle((0, 0), (1, 1))
+        self.stack.addWidget(self.crop_view)
         for widget in (self.frames, self.alignment, self.stripe_page, self.result_page, self.browser):
             self.stack.addWidget(widget)
         self.results_group = QtWidgets.QGroupBox("Results")
@@ -1003,6 +1007,7 @@ class PrepareReview:
         self.input_timer.setSingleShot(True)
         self.input_timer.setInterval(120)
         self.input_timer.timeout.connect(self._load_input)
+        w.crop_frame.valueChanged.connect(self._schedule_input)
         for control in (self.frames.index, self.frames.dose_row, self.stripes.row):
             control.valueChanged.connect(self._schedule_input)
         self.frames.role.currentIndexChanged.connect(self._schedule_input)
@@ -1015,7 +1020,13 @@ class PrepareReview:
         page.addWidget(self.stack, 1)
         self.footer = QtWidgets.QWidget()  # Retained for layout compatibility; empty.
         self.next.setProperty("primary", True)
-        dock.addWidget(self.next, alignment=QtCore.Qt.AlignRight)
+        self.output_path = QtWidgets.QLineEdit()
+        self.output_path.setReadOnly(True)
+        self.output_path.setAccessibleName("Cache output folder")
+        dock.addWidget(self.output_path)
+        dock.addWidget(w.final_folder_button)
+        dock.addWidget(w.prepare_button)
+        dock.addWidget(self.next)
         w.inspector_dock_layout.addWidget(self.dock)
 
         self.denoise = MethodFields(
@@ -1177,7 +1188,8 @@ class PrepareReview:
         with QtCore.QSignalBlocker(self.tabs):
             for index, (title, key, description) in enumerate(SECTIONS):
                 skipped = not included.get(key, True)
-                self.tabs.setTabText(index, f"{title} · off" if skipped else title)
+                self.tabs.setTabText(index, "Outliers" if key == "normalized_outliers" else title)
+                self.tabs.setTabTextColor(index, QtCore.Qt.gray if skipped else self.tabs.palette().windowText().color())
                 self.tabs.setTabToolTip(
                     index, description + (" (skipped in full preparation)" if skipped else "")
                 )
@@ -1251,7 +1263,7 @@ class PrepareReview:
         finally:
             self.summary.setUpdatesEnabled(True)
         if busy:
-            for action in (self.measure, self.keep, self.next):
+            for action in (self.measure, self.keep, self.next, w.final_folder_button, w.prepare_button):
                 action.setEnabled(False)
             self.submission_note.setText(w.live_status.text())
             return
@@ -1270,19 +1282,27 @@ class PrepareReview:
         finish = self._can_finish(state)
         self.next.setEnabled(current or finish)
         w.preparation_action_group.setVisible(not current and state["state"] != "saved")
-        w.final_folder_button.setVisible(w.processing_resources.ram and not current and not finish)
-        self.next.setText("Continue · Geometry ▸" if current else
-                          "Open prepared images" if state["state"] == "saved" else
-                          "Finish · Calculate attenuation")
+        self.output_path.setText(str(path))
+        self.output_path.setToolTip(str(path))
+        self.output_path.show()
+        w.final_folder_button.setEnabled(True)
+        w.final_folder_button.setVisible(state["state"] in ("ready", "saved", "blocked", "prepared"))
+        w.final_folder_button.setToolTip(
+            "Changing the folder selects another preparation location. Existing checkpoints stay in place."
+        )
+        self.next.setVisible(current or finish)
+        self.next.setText("Continue to Geometry" if current else
+                          "Open and continue to Geometry" if state["state"] == "saved" else
+                          "Save and continue to Geometry")
         self.next.setToolTip("Continue to Geometry" if current else
-                             "Open prepared images, reusing completed steps.")
+                             "Reuse completed steps and open Geometry after verification.")
         if current:
             self.summary_heading.setText("Prepared projections and sinograms")
             self.submission_note.setText(str(path))
             self.dock_status.setText("Preparation complete · Inspect images or continue to Geometry.")
         if finish:
             note = ("Verify and open the saved preparation." if state["state"] == "saved" else
-                    "Full scan ready. Finish saves transmission and calculates attenuation from completed steps.")
+                    "Full scan ready. Choose where to save transmission and attenuation for Geometry.")
             self.submission_note.setText(f"{note}\n{path}")
             self.dock_status.setText(note)
         elif w.processing_resources.ram and not current and state["state"] == "ready":
@@ -1309,7 +1329,8 @@ class PrepareReview:
         if state["state"] != "ready" or w.prepare_target_combo.currentText() != "Local":
             return False
         included = self._included_steps()
-        last = next(key for _, key, _ in reversed(SECTIONS[:-1]) if included.get(key, True))
+        last = next(key for _, key, _ in reversed(SECTIONS)
+                    if key in _STEP_BOUNDARIES and included.get(key, True))
         boundary = self._boundary(last)[0]
         if w.processing_resources.ram:
             if w.processing_resources.scope.currentText() != "Full scan":
@@ -1330,7 +1351,7 @@ class PrepareReview:
         if state["state"] == "prepared":
             w.set_stage("Geometry", "Tomography")
         elif self._can_finish(state):
-            w.prepare_real_dataset()
+            w.prepare_real_dataset(continue_geometry=True)
 
     def select_result(self):
         self.project_stage = None
@@ -1372,6 +1393,7 @@ class PrepareReview:
         self.project_stage = None
         self._browser_restore = None
         self.browser.clear()
+        self.crop_view.set_image(None)
         self.frames.history.clear()
         self.alignment.clear()
         self.mode_buttons["check"].setChecked(True)
@@ -1463,14 +1485,16 @@ class PrepareReview:
         testing = not skipped_here
         self.skip_space.setVisible(real and skipped_here)
         self.step_next.setVisible(real and section != "result")
-        self.next.setVisible(real and section == "result")
+        if not in_prepare or section != "result":
+            for control in (self.next, self.output_path, w.final_folder_button, w.prepare_button):
+                control.hide()
         # A step that is off shows only how to switch it on.
         self.frames.test_controls.setVisible(
-            real and section not in ("alignment", "stripe", "result") and testing)
+            real and section not in ("crop", "alignment", "stripe", "result") and testing)
         self.stripes.test_controls.setVisible(real and section == "stripe" and not skipped_here)
         self.step_group.setVisible(real and section in _STEP_BOUNDARIES and not skipped_here)
         self.step_group.setTitle("Processing details")
-        self.check_button.setVisible(real and section in _STEP_BOUNDARIES and testing)
+        self.check_button.setVisible(real and (section in _STEP_BOUNDARIES or section == "attenuation") and testing)
         self.step_button.setVisible(real and section in _STEP_BOUNDARIES and not skipped_here)
         self.frames.run.setVisible(False)  # The docked Preview button triggers these.
         self.stripes.run_button.setVisible(False)
@@ -1508,7 +1532,9 @@ class PrepareReview:
                 w.denoise_combo.parentWidget().show()
             return
         self.stack.setCurrentWidget(
-            self.alignment
+            self.crop_view
+            if section == "crop"
+            else self.alignment
             if section == "alignment"
             else self.stripe_page
             if section == "stripe"
@@ -1519,6 +1545,7 @@ class PrepareReview:
         self.frames.set_section(section, bool(w.session["sources"]["dark"]))
         for widget, owner in (
             (w.raw_filter_group, "raw"),
+            (w.tomography_crop_group, "crop"),
             (w.reference_merge_group, "merge"),
             (w.white_alignment_group, "alignment"),
             (w.normalization_note, "normalization"),
@@ -1563,6 +1590,10 @@ class PrepareReview:
             options = {}
         loading = {k: v for k, v in options.items() if k != "output_dir"}
         sources = w.session["sources"]
+        w.crop_frame.setMaximum(max(0, len(sources["projections"]) - 1))
+        w.crop_frame.setEnabled(not busy and bool(sources["projections"]))
+        w.apply_tomo_crop.setEnabled(not busy and self.crop_view.image is not None)
+        w.reset_tomo_crop.setEnabled(not busy and bool(loading.get("crop")))
         dark_index = self.frames.role.findData("dark")
         if dark_index >= 0:
             self.frames.role.model().item(dark_index).setEnabled(bool(sources["dark"]))
@@ -1585,6 +1616,8 @@ class PrepareReview:
         )
         if self.layout_key != layout_key:
             self.layout_key = layout_key
+            self.crop_view.set_image(None, title="Full detector · native pixels")
+            w.apply_tomo_crop.setEnabled(False)
             self._processed_steps.clear()
             self.frames.set_detector_height()
             for control in (self.frames.pixel_col, self.frames.pixel_row):
@@ -1735,6 +1768,17 @@ class PrepareReview:
             self.dock_status.setText(
                 "Review the full recipe, then prepare locally or submit to the cluster."
                 if not preparation_current else "Preparation is current. Continue to geometry."
+            )
+        if section in ("crop", "attenuation"):
+            destination = SECTIONS[self._next_tab()][0]
+            self.step_next.setText("Continue")
+            self.step_next.setMaximumWidth(16777215)
+            self.step_next.setEnabled(not busy and bool(selected))
+            self.step_next.setToolTip(f"Continue to {destination}")
+            self.dock_status.setText(
+                "Apply the rectangle or keep the current detector area, then continue to Merge."
+                if section == "crop" else
+                "Preview −log(transmission) on one projection. Continue to choose the output and finish the scan."
             )
         if section == "alignment" and not skipped:
             controls = w.white_alignment_group
@@ -2119,7 +2163,9 @@ class PrepareReview:
         included = self._included_steps()
         previous = next((name for _, name, _ in reversed(SECTIONS[:self.tab_index[section]])
                          if included.get(name, True)), None)
-        if previous and self._ram_matches(previous):
+        if previous not in _STEP_BOUNDARIES:
+            return None
+        if self._ram_matches(previous):
             from .processing_resources import ram_view
             stage = self._boundary(previous)[0]
             if key[0] == previous and key[2][0] == "Full scan" and "projections" in group:
@@ -2132,6 +2178,8 @@ class PrepareReview:
 
     def _input_selection(self):
         section = self.tabs.tabData(self.tabs.currentIndex())
+        if section == "crop":
+            return section, self.window.crop_frame.value(), "projection", -1
         role = self.frames.role.currentData() if section in ("merge", "raw", "normalization", "dose") else "projection"
         if section == "alignment":
             return section, self.window.alignment_projection.value(), "white", -1
@@ -2143,7 +2191,8 @@ class PrepareReview:
         w = self.window
         section = self.tabs.tabData(self.tabs.currentIndex())
         if (w.stage != "Prepare" or w.mode != "Tomography" or w.session["demo"]
-                or section not in _STEP_BOUNDARIES or not w.session["sources"]["projections"]
+                or (section not in _STEP_BOUNDARIES and section not in ("crop", "attenuation"))
+                or not w.session["sources"]["projections"]
                 or self.mode_buttons["saved"].isChecked() or self.stack.currentWidget() is self.browser
                 or not self._included_steps().get(section, True)):
             self.input_timer.stop()
@@ -2152,6 +2201,8 @@ class PrepareReview:
         key = self.signature, self._input_selection(), self.partial_path, w.processing_resources.ram
         if key != self._input_key and w._live_task is None:
             self._input_key = key
+            if section == "crop":
+                w.apply_tomo_crop.setEnabled(False)
             self.input_timer.start()
 
     def _load_input(self):
@@ -2161,6 +2212,9 @@ class PrepareReview:
             return
         section, index, role, row = self._input_selection()
         key = self._input_key
+        if section == "crop":
+            self._load_crop(index, key)
+            return
         if section == "dose" and self._needs_roi:
             self.edit_dose()
             return
@@ -2220,6 +2274,43 @@ class PrepareReview:
             section == "dose" and self._needs_roi) else section
         self._preview("Loading preparation input…", read, show, section=preview, input_only=True)
 
+    def apply_crop(self):
+        x, y, width, height = self.crop_view.roi_bounds()
+        if width and height:
+            self.window._set_detector_crop([y, y + height, x, x + width])
+
+    def _load_crop(self, index, key):
+        w = self.window
+        try:
+            options = w._loading_options()
+            crop = options["crop"]
+            options.update(crop=None, binning=[1, 1], projection_stride=1,
+                           max_projections=None, angle_source="manual")
+            session = deepcopy(w.session)
+            session["pipeline"].update(dose=False, white_alignment_enabled=False)
+            recipe = w._backend().make_recipe(session, options)
+        except (ValueError, TypeError, KeyError) as exc:
+            w.live_status.setText(str(exc))
+            return
+
+        def show(preview):
+            if key != self._input_key or self._input_selection() != key[1]:
+                return
+            canvas = self.crop_view
+            restore = canvas.image is None or canvas.image.shape != preview["image"].shape
+            canvas.set_image(preview["image"], title=f"Full detector · source projection {index} · native pixels")
+            canvas.set_roi_visible(True)
+            if crop and restore:
+                y0, y1, x0, x1 = crop
+                canvas.roi.setSize((x1 - x0, y1 - y0))
+                canvas.roi.setPos((x0, y0))
+            w.apply_tomo_crop.setEnabled(True)
+            w.live_status.setText("Native detector ready")
+
+        w._start_operation("Loading native detector…",
+                           lambda _p, _c: w._backend().preview_for_roi(recipe, index=index),
+                           show, show_activity=False)
+
     def _show_dose_boxes(self, recipe):
         if self.frames.role.currentData() != "projection":
             return
@@ -2243,6 +2334,8 @@ class PrepareReview:
         if self.dose_editor is not None:
             editor, self.dose_editor = self.dose_editor, None
             editor.stop()
+            editor.buttons.hide()
+            editor.buttons.setParent(editor)
             self.stack.removeWidget(editor)
             editor.deleteLater()
 
@@ -2268,6 +2361,8 @@ class PrepareReview:
             editor = self.dose_editor = DoseRoiEditor(preview, current)
             self._editor_key = self.signature
             self.stack.addWidget(editor)
+            self._dock_layout.addWidget(editor.buttons)
+            editor.buttons.show()
             editor.read_channels(w, source.files, w.session["pipeline"].get("dose_channel", "auto"))
 
             def request(i):
@@ -2342,12 +2437,7 @@ class PrepareReview:
 
     def advance_step(self):
         if self.step_next.isEnabled():
-            destination = self._next_tab()
-            self.tabs.setCurrentIndex(destination)
-            if destination == self.tab_index["result"]:
-                state = self.window.preparation_action_state()
-                if self._can_finish(state):
-                    self.window.prepare_real_dataset()
+            self.tabs.setCurrentIndex(self._next_tab())
 
     def _step_recipe(self, section):
         w = self.window
@@ -2541,6 +2631,8 @@ class PrepareReview:
             priorities = parents
         elif section == "denoise":
             priorities = ("striped", "filtered", "normalized", *parents)
+        elif section == "attenuation":
+            priorities = ("preprocessed", "striped", "filtered", "normalized", *parents)
         elif section == "stripe":
             priorities = ("filtered", "normalized", *parents)
         else:

@@ -1151,6 +1151,7 @@ class RadiographyProcess:
         with self.links.updating_images():
             self.display.set_images(self.canvases, left, right, difference,
                                     titles=titles, comparable=comparable, outlier_map=flags,
+                                    outlier_stride=current.before_grid[2] if flags is not None else 1,
                                     shared_scale=not viewed and key[0] in {"crop", "dose"})
         pair = self.native[1] if self.native and self.native[0] == key and not viewed else None
         if pair and aligned and key[0] != "crop":
@@ -1172,8 +1173,6 @@ class RadiographyProcess:
             blocks = PixelBlocks(pair, stride, origin)
             for canvas in self.canvases:
                 canvas.pixel_blocks = blocks
-            if stride > 1:
-                self.canvases[2].title_label.setText(f"Replacement blocks · {stride} × {stride} · click to inspect")
         self.display.show()
         if not viewed and (current.input_only or (left is right and key[0] not in {"crop", "merge"})):
             self.canvases[1].hide()
