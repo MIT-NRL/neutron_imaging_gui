@@ -130,6 +130,11 @@ Local run data defaults to `runs/`; both `runs/` and optional generated
 In **Tomography → Dataset**, use **Estimate checkpoint storage…** to see the sizes
 of projection stages, restart slabs, and the assembled volume before running.
 Returning to earlier preparation settings reuses their run directory.
+To reuse settings on another scan or computer, choose **File → Export processing
+settings…**. In the same mode on the destination, load your dataset and choose
+**File → Import processing settings…**. The JSON contains no images or source
+paths. [See what transfers](docs/processing-trials.md#moving-processing-settings-between-computers).
+
 Use **File → Open workspace** or `--project workspace.json` to restore your
 workflow and its saved results. The workspace file points to checkpoints on disk,
 including saved Prepare stages, geometry previews, trials and reconstructed
@@ -139,6 +144,13 @@ reduction can update the latest cache while earlier workspaces retain their
 results. Keep the referenced run folders available when reopening.
 Geometry optionally offers a [tested learned center picker](docs/research/tested-tomography-methods.md).
 TomoCuPy volume execution still needs an adapter.
+
+In **Geometry → Fit 3D motion**, optionally reconstruct the three selected
+rows with local LEAP FBP after fitting. **Accept geometry** records the center,
+roll, correction mode and motion selection. Changes to these settings leave
+the previous selection inactive. **Continue · Reconstruction Tuning** opens
+**Setup** with the detector rows and geometry beside the variant settings.
+Tuning and Run use the displayed working values even before acceptance.
 
 In **Tomography → Run**, choose **Local** or **Cluster**. The cluster form
 lists Slurm partitions and allowed GPU types. With multiple allowed types,
@@ -151,7 +163,16 @@ The status bar tracks the selected active job without opening the Jobs drawer.
 The percentage estimates overall work across stages and slices. LEAP reports
 the current iteration within each slab. The GUI reads progress twice a second,
 so short iterations can pass between updates. Open **Jobs / Activity** to
-inspect saved slices as slabs finish.
+inspect saved slices as slabs finish. **Chunking and memory** shows available
+RAM within the local budget or requested cluster RAM, GPU memory when known,
+and a suggested chunk size. **Use one chunk** selects the whole depth. Check
+the peak estimates before launching.
+
+After cancellation, select the attempt in **Jobs / Activity**. Its completed
+chunks are listed by slice range and stored under the displayed
+`checkpoints/chunk-<id>-<first slice>` directories. Choose **View saved slices**
+to inspect them. **Resume selected job** uses the original settings and
+reuses valid completed chunks. The interrupted chunk restarts.
 Completed reconstructions, crops, and filtered volumes each save as a single
 `.zarr.zip` with independently readable compressed chunks. Preparation caches
 and resumable reconstruction slabs use sharded Zarr directories. Workspaces

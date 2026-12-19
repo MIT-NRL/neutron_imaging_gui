@@ -30,7 +30,7 @@ SECTIONS = (
     ("Transmission outliers", "normalized_outliers", "Optional outlier replacement in normalized transmission"),
     ("Stripes", "stripe", "Optional detector-row stripe removal"),
     ("Denoise", "denoise", "Optional projection denoising"),
-    ("Attenuation", "attenuation", "Inspect −log(transmission) before saving the full scan"),
+    ("Attenuation", "attenuation", "Preview or calculate −log(transmission) for the full scan"),
     ("Review", "result", "Inspect prepared projections and sinograms"),
 )
 
@@ -70,7 +70,7 @@ _STEP_BOUNDARIES = {
     ),
     "denoise": (
         "preprocessed",
-        "Process through final preparation",
+        "Denoise transmission",
         "Save final transmission using the applied denoiser and all preceding settings.",
     ),
 }
@@ -855,11 +855,8 @@ class PrepareReview:
         self.measure = button("Measure disk use", self.measure_storage)
         self.keep = button("Keep final & clear intermediates…", self.keep_final)
         self.next = button("Continue to Geometry", self._continue_geometry)
-        # Exporting the recipe belongs with the full-dataset review, not every step.
         self.next.setToolTip("Inspect prepared projections and adjust geometry.")
-        self.export_recipe = button("Export recipe JSON…", w.save_scientific_recipe,
-                                    tip="Save the processing settings and source paths.")
-        for item in (self.measure, self.keep, self.export_recipe):
+        for item in (self.measure, self.keep):
             row.addWidget(item)
         storage.addLayout(row)
         result_layout.addWidget(self.summary_heading)
@@ -959,6 +956,9 @@ class PrepareReview:
         self.stack = QtWidgets.QStackedWidget()
         self.crop_view = ImageCanvas("Full detector · native pixels")
         self.crop_view.roi.addScaleHandle((0, 0), (1, 1))
+        self.crop_view.roi.addScaleHandle((1, 0), (0, 1))
+        self.crop_view.roi.addScaleHandle((0, 1), (1, 0))
+        w.crop_bounds.bind(self.crop_view)
         self.stack.addWidget(self.crop_view)
         for widget in (self.frames, self.alignment, self.stripe_page, self.result_page, self.browser):
             self.stack.addWidget(widget)
@@ -1062,7 +1062,7 @@ class PrepareReview:
             and not w.session["demo"]
             and w.mode == "Tomography"
             and w.stage == "Prepare"
-            and self.tabs.currentIndex() == self.tab_index["result"]
+            and self.tabs.currentIndex() in (self.tab_index["attenuation"], self.tab_index["result"])
         ):
             w._apply_live_state()
 
@@ -1130,7 +1130,7 @@ class PrepareReview:
         finally:
             self._applying = False
         w.live_status.setText(
-            f"Preparation recipe now uses {method}. Export it from Review or File → Export scientific recipe…"
+            f"Now using {method}. Save with File → Export processing settings…"
         )
 
     def apply_denoise(self, method, params):
@@ -1188,14 +1188,14 @@ class PrepareReview:
         with QtCore.QSignalBlocker(self.tabs):
             for index, (title, key, description) in enumerate(SECTIONS):
                 skipped = not included.get(key, True)
-                self.tabs.setTabText(index, "Outliers" if key == "normalized_outliers" else title)
+                self.tabs.setTabText(index, title)
                 self.tabs.setTabTextColor(index, QtCore.Qt.gray if skipped else self.tabs.palette().windowText().color())
                 self.tabs.setTabToolTip(
                     index, description + (" (skipped in full preparation)" if skipped else "")
                 )
         return self.tabs.tabData(self.tabs.currentIndex())
 
-    def _sync_summary(self, selected, loading, busy, params):
+    def _sync_summary(self, selected, loading, busy, params, current):
         w = self.window
         sources = w.session["sources"]
         ny, nx = loading.get("binning", (w.binning_y.value(), w.binning_x.value()))
@@ -1251,7 +1251,6 @@ class PrepareReview:
                 "Projection denoising",
                 method_text(w.denoise_combo.currentText(), params.get("denoise_params", {})),
             ),
-            ("Attenuation", "Save −log(transmission) for geometry previews and reconstruction"),
         ]
         self.summary.setUpdatesEnabled(False)
         try:
@@ -1262,96 +1261,62 @@ class PrepareReview:
                 self.summary.addTopLevelItem(item)
         finally:
             self.summary.setUpdatesEnabled(True)
-        if busy:
-            for action in (self.measure, self.keep, self.next, w.final_folder_button, w.prepare_button):
-                action.setEnabled(False)
-            self.submission_note.setText(w.live_status.text())
-            return
-        state = w.preparation_action_state()
-        path = state.get("run_dir") or w.output_edit.text()
-        note = state["message"]
-        if path and str(path) in note:
-            self.submission_note.setText(f"{w.prepare_target_combo.currentText()} · {note}")
-        else:
-            self.submission_note.setText(f"{note}\n{w.prepare_target_combo.currentText()} · {path}")
-        current = state["state"] == "prepared"
-        has_checkpoints = bool(state.get("run_dir") and (Path(path) / "checkpoints").is_dir())
-        self.actions.setVisible(has_checkpoints)
+        path = w._real_run_dir if current else self.partial_path
+        self.actions.setVisible(bool(path))
         self.keep.setVisible(current)
-        self._sync_storage(False, current, str(path) if has_checkpoints else None)
-        finish = self._can_finish(state)
-        self.next.setEnabled(current or finish)
-        w.preparation_action_group.setVisible(not current and state["state"] != "saved")
-        self.output_path.setText(str(path))
-        self.output_path.setToolTip(str(path))
-        self.output_path.show()
-        w.final_folder_button.setEnabled(True)
-        w.final_folder_button.setVisible(state["state"] in ("ready", "saved", "blocked", "prepared"))
-        w.final_folder_button.setToolTip(
-            "Changing the folder selects another preparation location. Existing checkpoints stay in place."
-        )
-        self.next.setVisible(current or finish)
-        self.next.setText("Continue to Geometry" if current else
-                          "Open and continue to Geometry" if state["state"] == "saved" else
-                          "Save and continue to Geometry")
-        self.next.setToolTip("Continue to Geometry" if current else
-                             "Reuse completed steps and open Geometry after verification.")
-        if current:
-            self.summary_heading.setText("Prepared projections and sinograms")
-            self.submission_note.setText(str(path))
-            self.dock_status.setText("Preparation complete · Inspect images or continue to Geometry.")
-        if finish:
-            note = ("Verify and open the saved preparation." if state["state"] == "saved" else
-                    "Full scan ready. Choose where to save transmission and attenuation for Geometry.")
-            self.submission_note.setText(f"{note}\n{path}")
-            self.dock_status.setText(note)
-        elif w.processing_resources.ram and not current and state["state"] == "ready":
-            subset = w.processing_resources.scope.currentText() != "Full scan"
-            self.dock_status.setText("Select Full scan in Dataset to prepare for Geometry." if subset else
-                                     "Process all to run the selected steps and save attenuation for Geometry.")
-            if subset:
-                state["enabled"] = False
+        self._sync_storage(busy, current, str(path) if path else None)
+        self.next.show()
+        self.next.setEnabled(not busy and current)
         self.show_images.setVisible(current)
         self.checkpoint_view.setVisible(current and self.show_images.isChecked())
-        self.summary.setVisible(not (current and self.show_images.isChecked()))
-        w.prepare_button.setVisible(not finish and not current)
-        w.prepare_button.setText(state["label"])
-        w.prepare_button.setEnabled(state["enabled"])
-        w.prepare_button.setToolTip(state["message"])
+        self.summary.setVisible(current and not self.show_images.isChecked())
+        self.summary_heading.setText("Prepared projections and sinograms" if current else "No prepared scan for these settings")
+        self.submission_note.setText(str(path) if current else "Complete Attenuation to review the full scan.")
+        self.dock_status.setText("Inspect images or continue to Geometry." if current else "Return to Attenuation to finish processing.")
+        if not current:
+            self.next.hide()
+            self.step_next.setText("Go to Attenuation")
+            self.step_next.setMaximumWidth(16777215)
+            self.step_next.setToolTip("Return to the final processing step.")
+            self.step_next.setEnabled(not busy)
+            self.step_next.show()
 
-    def _can_finish(self, state):
-        """Only offer a shortcut for a matching full stack, never a trial subset."""
-        from .preparation_runs import compatible_preparation_branch
-
-        w = self.window
-        if state["state"] == "saved":
-            return state["enabled"]
-        if state["state"] != "ready" or w.prepare_target_combo.currentText() != "Local":
-            return False
-        included = self._included_steps()
-        last = next(key for _, key, _ in reversed(SECTIONS)
-                    if key in _STEP_BOUNDARIES and included.get(key, True))
-        boundary = self._boundary(last)[0]
-        if w.processing_resources.ram:
-            if w.processing_resources.scope.currentText() != "Full scan":
-                return False
-            if self.ram_store is not None and boundary in self.ram_store.stages:
-                from .preparation_runs import matches_stage
-                if matches_stage(self.ram_recipe, state["recipe"], boundary):
-                    return True
-        try:
-            _, saved = compatible_preparation_branch(state["recipe"], [boundary])
-            return boundary in saved
-        except (OSError, ValueError, KeyError):
-            return False
-
-    def _continue_geometry(self):
+    def _sync_attenuation(self, busy):
         w = self.window
         state = w.preparation_action_state()
-        if state["state"] == "prepared":
-            w.set_stage("Geometry", "Tomography")
-        elif self._can_finish(state):
-            w.prepare_real_dataset(continue_geometry=True)
+        current = state["state"] == "prepared"
+        path = str(state.get("run_dir") or w.output_edit.text())
+        self.output_path.setText(path)
+        self.output_path.setToolTip(path)
+        self.output_path.show()
+        w.final_folder_button.setVisible(state["state"] in ("ready","saved","blocked","prepared"))
+        w.final_folder_button.setEnabled(not busy)
+        w.preparation_action_group.setVisible(not current and state["state"] != "saved")
+        self.step_next.setVisible(current)
+        self.step_next.setText("Review prepared scan")
+        self.step_next.setMaximumWidth(16777215)
+        self.step_next.setToolTip("Open prepared projections and sinograms.")
+        self.step_next.setEnabled(current and not busy)
+        subset = (w.processing_resources.ram and w.processing_resources.scope.currentText() != "Full scan"
+                  and state["state"] == "ready")
+        local = w.prepare_target_combo.currentText() == "Local"
+        w.prepare_button.setVisible(not current)
+        w.prepare_button.setEnabled(not busy and state["enabled"] and not subset)
+        w.prepare_button.setText("Calculate attenuation and save" if local and state["state"] == "ready"
+                                 else state["label"])
+        w.prepare_button.setToolTip("Reuse completed steps and save transmission and −log(transmission)."
+                                   if state["state"] == "ready" else state["message"])
+        self.dock_status.setText(
+            w.live_status.text() if busy else
+            "Attenuation is ready. Continue to Review." if current else
+            "Select Full scan in Dataset to save attenuation." if subset else
+            "Preview one projection or finish all selected views. Completed steps are reused."
+            if state["state"] == "ready" else state["message"]
+        )
+
+    def _continue_geometry(self):
+        if self.window._preparation_is_current():
+            self.window.set_stage("Geometry", "Tomography")
 
     def select_result(self):
         self.project_stage = None
@@ -1454,6 +1419,8 @@ class PrepareReview:
         self.tabs.setVisible(real)
         self.footer.setVisible(False)
         in_prepare = real and w.mode == "Tomography" and w.stage == "Prepare"
+        if not in_prepare:
+            w.tomography_crop_group.hide()
         w.inspector_dock.setVisible(in_prepare)
         for key, box in (("ring", w.ring_combo), ("denoise_params", w.denoise_combo)):
             check = self.method_checks[key]
@@ -1466,6 +1433,8 @@ class PrepareReview:
         self.results_group.hide()
         self.actions.setVisible(real)
         section = self._sync_tabs() if real else "result"
+        if (not in_prepare or section != "crop") and self.crop_view.image is not None:
+            self.crop_view.set_image(None)
         if not in_prepare:
             self.input_timer.stop()
             self._input_key = None
@@ -1485,8 +1454,9 @@ class PrepareReview:
         testing = not skipped_here
         self.skip_space.setVisible(real and skipped_here)
         self.step_next.setVisible(real and section != "result")
-        if not in_prepare or section != "result":
-            for control in (self.next, self.output_path, w.final_folder_button, w.prepare_button):
+        self.next.hide()
+        if not in_prepare or section != "attenuation":
+            for control in (self.output_path, w.final_folder_button, w.prepare_button):
                 control.hide()
         # A step that is off shows only how to switch it on.
         self.frames.test_controls.setVisible(
@@ -1553,9 +1523,9 @@ class PrepareReview:
             (w.normalized_filter_group, "normalized_outliers"),
             (w.ring_combo.parentWidget(), "stripe"),
             (w.denoise_combo.parentWidget(), "denoise"),
-            (w.preparation_action_group, "result"),
+            (w.preparation_action_group, "attenuation"),
         ):
-            widget.setVisible(section == owner)
+            widget.setVisible(section == owner and (owner != "crop" or in_prepare))
         w.processing_flow_note.hide()
         # Candidate controls expose the real science parameters; the demo strength
         # slider and multiscale checkbox do not govern these operations.
@@ -1591,9 +1561,14 @@ class PrepareReview:
         loading = {k: v for k, v in options.items() if k != "output_dir"}
         sources = w.session["sources"]
         w.crop_frame.setMaximum(max(0, len(sources["projections"]) - 1))
-        w.crop_frame.setEnabled(not busy and bool(sources["projections"]))
-        w.apply_tomo_crop.setEnabled(not busy and self.crop_view.image is not None)
-        w.reset_tomo_crop.setEnabled(not busy and bool(loading.get("crop")))
+        w.crop_slider.setMaximum(w.crop_frame.maximum())
+        browsing_crop = in_prepare and section == "crop" and bool(sources["projections"])
+        for control in (w.crop_frame, w.crop_slider):
+            control.setEnabled(browsing_crop and (not busy or self.crop_view.image is not None))
+        editable = browsing_crop and not busy and self.crop_view.image is not None
+        w.crop_bounds.setEnabled(editable)
+        w.apply_tomo_crop.setEnabled(editable)
+        w.reset_tomo_crop.setEnabled(editable or (not busy and bool(loading.get("crop"))))
         dark_index = self.frames.role.findData("dark")
         if dark_index >= 0:
             self.frames.role.model().item(dark_index).setEnabled(bool(sources["dark"]))
@@ -1603,6 +1578,8 @@ class PrepareReview:
         selected = (len(sources["projections"]) + stride - 1) // stride
         if loading.get("max_projections"):
             selected = min(selected, loading["max_projections"])
+        if browsing_crop:
+            w.crop_bounds.set_sampling(w.binning_x.value(), w.binning_y.value(), selected)
         handle = w._dataset
         self.frames.index.setMaximum(max(0, selected - 1))
         self.frames.slider.setMaximum(self.frames.index.maximum())
@@ -1617,6 +1594,8 @@ class PrepareReview:
         if self.layout_key != layout_key:
             self.layout_key = layout_key
             self.crop_view.set_image(None, title="Full detector · native pixels")
+            w.crop_bounds.setEnabled(False)
+            w.crop_bounds.size_note.clear()
             w.apply_tomo_crop.setEnabled(False)
             self._processed_steps.clear()
             self.frames.set_detector_height()
@@ -1758,27 +1737,19 @@ class PrepareReview:
                 )
             elif needs_local_cuda:
                 self.dock_status.setText(
-                    "This method needs local CUDA. To run on a cluster GPU, use Review → Cluster."
+                    "This method needs local CUDA. To run on a cluster GPU, choose Cluster in Attenuation."
                 )
             else:
                 self.dock_status.setText(
                     "Preview tests one selection. Process all saves a checkpoint and enables Continue."
                 )
-        else:
-            self.dock_status.setText(
-                "Review the full recipe, then prepare locally or submit to the cluster."
-                if not preparation_current else "Preparation is current. Continue to geometry."
-            )
-        if section in ("crop", "attenuation"):
-            destination = SECTIONS[self._next_tab()][0]
+        elif section == "crop":
             self.step_next.setText("Continue")
             self.step_next.setMaximumWidth(16777215)
             self.step_next.setEnabled(not busy and bool(selected))
-            self.step_next.setToolTip(f"Continue to {destination}")
+            self.step_next.setToolTip("Continue to Merge")
             self.dock_status.setText(
-                "Apply the rectangle or keep the current detector area, then continue to Merge."
-                if section == "crop" else
-                "Preview −log(transmission) on one projection. Continue to choose the output and finish the scan."
+                "Apply crop to projections and references before binning, merging and filtering. Continue uses the applied area."
             )
         if section == "alignment" and not skipped:
             controls = w.white_alignment_group
@@ -1825,8 +1796,10 @@ class PrepareReview:
             self.check_button.setEnabled(False)
         if section == "denoise" and self.frames.images[0].image is None:
             self.denoise_comparison.render()
-        if section == "result" and w.stage == "Prepare":
-            self._sync_summary(selected, loading, busy, settings)
+        if section == "attenuation" and in_prepare:
+            self._sync_attenuation(busy)
+        if section == "result" and in_prepare:
+            self._sync_summary(selected, loading, busy, settings, preparation_current)
         resources = w.processing_resources
         if resources.ram and section in _STEP_BOUNDARIES:
             key = self._ram_key(section)
@@ -2277,7 +2250,19 @@ class PrepareReview:
     def apply_crop(self):
         x, y, width, height = self.crop_view.roi_bounds()
         if width and height:
-            self.window._set_detector_crop([y, y + height, x, x + width])
+            if width < 2 * self.window.binning_x.value() or height < 2 * self.window.binning_y.value():
+                self.dock_status.setText("Enlarge the crop to keep at least 2 × 2 pixels after binning.")
+                return
+            full = (height, width) == self.crop_view.image.shape
+            self.window._set_detector_crop(None if full else [y, y + height, x, x + width])
+            self.window.processing_resources.update_estimate()
+
+    def reset_crop(self):
+        if self.crop_view.image is not None:
+            height, width = self.crop_view.image.shape
+            self.window.crop_bounds.set_rectangle(0, width, 0, height)
+        self.window._set_detector_crop(None)
+        self.window.processing_resources.update_estimate()
 
     def _load_crop(self, index, key):
         w = self.window
@@ -2300,10 +2285,11 @@ class PrepareReview:
             restore = canvas.image is None or canvas.image.shape != preview["image"].shape
             canvas.set_image(preview["image"], title=f"Full detector · source projection {index} · native pixels")
             canvas.set_roi_visible(True)
-            if crop and restore:
-                y0, y1, x0, x1 = crop
-                canvas.roi.setSize((x1 - x0, y1 - y0))
-                canvas.roi.setPos((x0, y0))
+            if restore:
+                height, width = canvas.image.shape
+                y0, y1, x0, x1 = crop or (0, height, 0, width)
+                w.crop_bounds.set_rectangle(x0, x1, y0, y1)
+            w.crop_bounds.setEnabled(True)
             w.apply_tomo_crop.setEnabled(True)
             w.live_status.setText("Native detector ready")
 
@@ -2437,7 +2423,8 @@ class PrepareReview:
 
     def advance_step(self):
         if self.step_next.isEnabled():
-            self.tabs.setCurrentIndex(self._next_tab())
+            review = self.tabs.currentIndex() == self.tab_index["result"]
+            self.tabs.setCurrentIndex(self.tab_index["attenuation"] if review else self._next_tab())
 
     def _step_recipe(self, section):
         w = self.window
@@ -2489,7 +2476,7 @@ class PrepareReview:
             return
         if w.processing_resources.ram:
             self.step_note.setText(
-                "Full-scan results stay in memory until you finish from Review. "
+                "Full-scan results stay in memory until you save from Attenuation. "
                 "Use Disk cache to resume unfinished steps after reopening the project."
                 if w.processing_resources.scope.currentText() == "Full scan" else
                 "Subset trials stay in memory. Choose Full scan to continue to Geometry."
@@ -2558,49 +2545,32 @@ class PrepareReview:
         except (ValueError, OSError, KeyError, TypeError) as exc:
             w.live_status.setText(str(exc))
             return
-        loading_options = w._loading_options()
         jobs = deepcopy(w.jobs)
         self.source = self.source_key = None
 
         def work(progress, cancel):
-            result = process_prepare_stage(
+            return process_prepare_stage(
                 recipe,
-                through,
+                "transmission" if through == "preprocessed" else through,
                 progress=progress,
                 cancel_event=cancel,
                 jobs=jobs,
                 is_terminal=w._job_terminal,
             )
 
-            if through == "preprocessed":
-                from .preparation_storage import preparation_storage
-
-                path = result["run_dir"]
-                return (
-                    result,
-                    w._backend().open_dataset(path),
-                    preparation_storage(path, cancel_event=cancel),
-                )
-            return result, None, None
-
-        def done(value):
-            result, handle, report = value
+        def done(result):
             self.partial_path = str(result["run_dir"])
             self.project_stage = None
             self.step_state_key = None
             self.storage_dir = self.storage_report = None
-            if handle is not None:
-                w._attach_preparation(recipe, loading_options, self.partial_path, handle, report)
-                w.mark_dirty()
             w.live_status.setText(
                 f"Saved {result['completed_stage']} checkpoint · {self.partial_path} · "
                 "browse the saved projections, then Continue."
             )
-            if through != "preprocessed":
-                self.mode_buttons["saved"].setChecked(True)
-                w._apply_live_state()
-                w._rebuild_tree()
-                w.mark_dirty()
+            self.mode_buttons["saved"].setChecked(True)
+            w._apply_live_state()
+            w._rebuild_tree()
+            w.mark_dirty()
 
         w._start_operation(title + "…", work, done, show_activity=False)
 

@@ -10,7 +10,7 @@
    added, the current result stays available. Folder pickers remember the
    last import location for this project.
 2. **Process.** Start in **Overview**. Check the exposure and group counts.
-   **Load settings…** and **Save settings…** transfer the processing recipe and
+   **Import settings…** and **Export settings…** transfer the processing recipe and
    dose ROI as JSON. Sources, output locations and machine limits stay local.
    Loading a file leaves existing results unchanged until **Process dataset**
    runs the recipe for every sample group and opens Review.

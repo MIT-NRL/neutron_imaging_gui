@@ -792,7 +792,7 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         form.addRow(self.uncorrected_check)
         form.addRow(
             label(
-                "Out-of-plane pitch is separate; this preview models detector roll only.",
+                "Set center and roll before fitting motion. Changing either clears a 3D fit.",
                 muted=True,
             )
         )
@@ -836,7 +836,8 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         layout.addWidget(self.promote_button)
 
         self.run_inspector, layout = self._inspector_page("Run configuration")
-        group, form = form_group("Execution")
+        group, form = form_group("Execution target")
+        self.execution_form = form
         self.target_combo = combo(["Local", "Cluster"], "Cluster")
         self.profile_combo = combo(["Current allocation", "Custom profile"])
         self.backend_combo = combo(["LEAP", "TomoCuPy"])
@@ -845,6 +846,13 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         for key, title, widget in (
             ("target", "Target", self.target_combo),
             ("profile", "Profile", self.profile_combo),
+        ):
+            self._bind(widget, "reconstruction", key)
+            form.addRow(title, widget)
+        layout.addWidget(group)
+        group, form = form_group("Reconstruction method")
+        self.solver_form = form
+        for key, title, widget in (
             ("backend", "Backend", self.backend_combo),
             ("method", "Method", self.method_combo),
         ):
@@ -853,7 +861,8 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         layout.addWidget(group)
         self.run_geometry_label = label("", muted=True)
         layout.addWidget(self.run_geometry_label)
-        group, form = form_group("Volume")
+        group, form = form_group("Output volume")
+        self.output_volume_form = form
         self.voxel_spin = decimal(0.05, 0.00001, 100, decimals=5, step=0.001, suffix=" mm")
         self._bind(self.voxel_spin, "reconstruction", "voxel_size_mm")
         form.addRow("Voxel size", self.voxel_spin)
@@ -1207,7 +1216,7 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         geometry = QtWidgets.QTreeWidgetItem(root, ["Geometry"])
         g = self.session["geometry"]
         item = QtWidgets.QTreeWidgetItem(
-            geometry, ["Adopted geometry" if g["adopted"] else "Working geometry"]
+            geometry, ["Accepted geometry" if g["adopted"] else "Working geometry"]
         )
         item.setIcon(0, icon("check" if g["adopted"] else "settings", COLORS["teal"]))
         item.setData(0, QtCore.Qt.UserRole, ("geometry", None))

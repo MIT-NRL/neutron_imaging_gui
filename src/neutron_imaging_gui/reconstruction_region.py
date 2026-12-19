@@ -16,13 +16,13 @@ class DetectorSlabPreview(QtWidgets.QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self.canvas = ImageCanvas("Prepared projection 1")
         self.canvas.setAccessibleName("Detector rows and padding on projection")
-        self.canvas.setFixedHeight(158)
+        self.canvas.setMinimumHeight(130)
         self.canvas.readout_label.hide()
         self.canvas.setToolTip(
             "Prepared detector grid. Teal marks the returned rows. Each padding band "
             "matches a variant, from left to right. Padding is clipped at the valid bounds."
         )
-        layout.addWidget(self.canvas)
+        layout.addWidget(self.canvas, 1)
         self.caption = QtWidgets.QLabel()
         self.caption.setProperty("muted", True)
         self.caption.setWordWrap(True)

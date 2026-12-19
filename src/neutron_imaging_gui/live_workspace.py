@@ -138,19 +138,25 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             for action in self.menuBar().actions()
             if action.text().replace("&", "") == "File"
         )
-        export = QtGui.QAction("Export scientific recipe…", self)
-        export.triggered.connect(self.save_scientific_recipe)
-        file_menu.insertAction(self.demo_workspace_action, export)
-        from .portable_trial import import_trial, export_trial
-        for text, action in (("Export portable trial…",export_trial), ("Import portable trial…",import_trial)):
-            item = QtGui.QAction(text, self)
-            item.triggered.connect(lambda _, fn=action: fn(self))
-            file_menu.insertAction(self.demo_workspace_action, item)
+        file_menu.insertSeparator(self.demo_workspace_action)
+        self.settings_actions = []
+        for title, callback, tip in (
+            ("Import processing settings…", self.import_processing_settings,
+             "Apply settings to the current dataset. Keep its files, calibration and computing resources."),
+            ("Export processing settings…", self.export_processing_settings,
+             "Save this mode's processing choices as JSON without images, file paths or measured motion."),
+        ):
+            action = QtGui.QAction(title, self)
+            action.setStatusTip(tip)
+            action.triggered.connect(callback)
+            file_menu.insertAction(self.demo_workspace_action, action)
+            self.settings_actions.append(action)
+        file_menu.insertSeparator(self.demo_workspace_action)
         self.resource_budget_action = view_menu.addAction(
             "Resource budget…", self.show_resource_budget
         )
         self.run_extent_note = label("", muted=True)
-        self.run_inspector.layout().insertWidget(2, self.run_extent_note)
+        self.output_volume_form.addRow(self.run_extent_note)
         self._apply_detected_resources()
         self._live_ready = True
         self.volume_panel.viewChanged.connect(self.mark_dirty)
@@ -576,7 +582,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.tomography_dose_check.toggled.connect(self.dose_check.setChecked)
         self.dose_check.toggled.connect(self.tomography_dose_check.setChecked)
         form.addRow(self.tomography_dose_check)
-        self.edit_crop_button = button("Detector crop…", self._edit_detector_crop)
         self.crop_summary = label("Full detector · crop disabled", muted=True)
         self.crop_edit.textChanged.connect(
             lambda text: self.crop_summary.setText(
@@ -614,15 +619,27 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.live_groups.append(self.white_alignment_group)
         self.white_alignment_group.changed.connect(self._white_alignment_changed)
         self.alignment_projection.valueChanged.connect(self._white_alignment_changed)
+        from .detector_crop import DetectorBounds
+
         self.tomography_crop_group, crop_form = form_group("Detector crop")
         self.crop_frame = integer(0, 0, 999999)
+        self.crop_frame.setToolTip("Browse all source projections, ignoring stride and projection limits.")
+        self.crop_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.crop_slider.setAccessibleName("Browse native detector projections")
+        self.crop_frame.valueChanged.connect(self.crop_slider.setValue)
+        self.crop_slider.valueChanged.connect(self.crop_frame.setValue)
         crop_form.addRow("Source projection", self.crop_frame)
-        crop_form.addRow(label("Drag the rectangle on the native detector, then apply it to projections and references before binning.", muted=True))
-        self.apply_tomo_crop = button("Apply rectangle", lambda: self.prepare_review.apply_crop())
-        self.reset_tomo_crop = button("Full detector", lambda: self._set_detector_crop(None))
-        for control in (self.apply_tomo_crop, self.reset_tomo_crop, self.edit_crop_button, self.crop_summary):
+        crop_form.addRow(self.crop_slider)
+        crop_form.addRow(label(
+            "Drag the rectangle or enter native pixel bounds. Start is included, stop is excluded.",
+            muted=True,
+        ))
+        self.crop_bounds = DetectorBounds()
+        crop_form.addRow(self.crop_bounds)
+        self.apply_tomo_crop = button("Apply crop", lambda: self.prepare_review.apply_crop(), primary=True)
+        self.reset_tomo_crop = button("Full detector", lambda: self.prepare_review.reset_crop())
+        for control in (self.apply_tomo_crop, self.reset_tomo_crop, self.crop_summary):
             crop_form.addRow(control)
-        self.edit_crop_button.setText("Edit precise bounds…")
         self.live_groups.append(self.tomography_crop_group)
         self.normalization_note = label("White-field normalization", muted=True)
         self.live_groups.append(self.normalization_note)
@@ -655,11 +672,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.data_inspector.layout().insertWidget(6, group)
         self.live_groups.append(group)
 
-        group, form = form_group("Run preparation")
+        group, form = form_group("Save full scan")
         form.addRow(
             label(
-                "Runs loading/binning, reference merging and filtering, white/dark "
-                "normalization, and the preprocessing selected above. Saves reusable checkpoints.",
+                "Reuse completed steps, process any missing views and save transmission "
+                "and attenuation (−log transmission) for Review and Geometry.",
                 muted=True,
             )
         )
@@ -713,20 +730,35 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.preview_geometry,
             primary=True,
         )
-        self.motion_button = button("Track cylinder motion…", self._track_motion)
+        self.motion_button = button("Track cylinder…", self._track_motion)
         self.motion_button.setToolTip(
             "Experimental lateral translation only. Requires a rigid cylinder, "
             "visible edges and an ordered scan spanning at least 180°."
         )
-        self.rigid_button = button("Fit 3D rigid motion…", self._fit_rigid_motion)
+        self.rigid_button = button("Fit 3D motion…", self._fit_rigid_motion,
+                                   tip="Fit shifts, angle, pitch and roll for any rigid object.")
         self.rigid_note = label("", muted=True)
         self.rigid_note.setWordWrap(True)
         self.rigid_clear = button("Disable rigid alignment", self._clear_rigid_motion)
         self.rigid_export = button("Export TomoCuPy HDF5…", self._export_registered)
-        for control in (self.rigid_button, self.rigid_note, self.rigid_export, self.rigid_clear, self.motion_button):
-            self.geometry_inspector.layout().addWidget(control)
-        self.geometry_inspector.layout().addWidget(self.reconstruct_rows_button)
-        self.running_slices_button = button("View slices…", self._show_running_slices)
+        self.geometry_inspector.layout().removeWidget(self.geometry_state)
+        self.geometry_inspector.layout().insertWidget(1, self.geometry_state)
+        self.geometry_inspector.layout().insertWidget(2, self.rigid_note)
+        self.geometry_inspector.layout().insertWidget(3, self.rigid_export)
+        self._cylinder_selection = None
+        self.running_slices_button = button("View saved slices…", self._show_running_slices)
+        self.checkpoint_info = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(self.checkpoint_info)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.checkpoint_count = label("")
+        self.checkpoint_path = QtWidgets.QLineEdit()
+        self.checkpoint_path.setReadOnly(True)
+        self.checkpoint_path.setAccessibleName("Reconstruction checkpoint folder")
+        self.checkpoint_path.setToolTip("Copy this folder path to locate the saved Zarr chunks.")
+        row.addWidget(self.checkpoint_count)
+        row.addWidget(self.checkpoint_path, 1)
+        self.job_body.layout().insertWidget(2, self.checkpoint_info)
+        self.checkpoint_info.hide()
         self.job_body.layout().itemAt(1).layout().insertWidget(2, self.running_slices_button)
 
         group, form = form_group("Scheduler / executable")
@@ -765,9 +797,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._update_prepare_budget_note()
         self.run_inspector.layout().insertWidget(2, group)
         self.live_groups.append(group)
-        group, form = form_group("Reconstruction parameters")
+        form = self.output_volume_form
         self.iteration_spin = integer(20, 1, 100000)
-        self.chunk_spin = integer(16, 1, 10000)
+        self.chunk_spin = integer(16, 1, 10000000)
         self.padding_spin = integer(4, 0, 10000)
         self.full_height_check = QtWidgets.QCheckBox("Full detector height")
         self.full_height_check.setChecked(True)
@@ -781,7 +813,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         form.addRow("Stop z slice (exclusive)", self.z_stop_spin)
         self.recon_output_crop_button = button("Select output crop…", self._edit_reconstruction_crop)
         form.addRow(self.recon_output_crop_button)
-        self.tv_enabled = QtWidgets.QCheckBox("TV regularization")
+        form = self.solver_form
+        self.backend_hint = label("Full volumes use LEAP. TomoPy is available for slice tuning. "
+                                  "TomoCuPy requires external reconstruction.", muted=True)
+        form.addRow(self.backend_hint)
+        self.tv_enabled = QtWidgets.QCheckBox("Total variation (TV)")
         self.tv_beta_spin = decimal(100, 0.0000001, 1000000, decimals=7, step=0.001)
         self.tv_delta_spin = decimal(0.01, 0.0000001, 1000, decimals=7, step=0.001)
         self.preconditioner_combo = combo(PRECONDITIONERS)
@@ -794,17 +830,20 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.preconditioner_combo.currentTextChanged.connect(
             lambda value: self._run_preconditioner_changed(value)
         )
-        for key, title, widget in (
-            ("num_iter", "Iterations", self.iteration_spin),
-            ("chunk_size", "Slices per block", self.chunk_spin),
-            ("pad_each", "Block padding", self.padding_spin),
-        ):
-            self._bind(widget, "reconstruction", key)
-            form.addRow(title, widget)
+        self._bind(self.iteration_spin, "reconstruction", "num_iter")
+        form.addRow("Iterations after FBP", self.iteration_spin)
+        form.addRow("Preconditioner", self.preconditioner_combo)
         form.addRow(self.tv_enabled)
-        form.addRow("RWLS preconditioner", self.preconditioner_combo)
         form.addRow("TV beta", self.tv_beta_spin)
         form.addRow("TV delta", self.tv_delta_spin)
+        group, form = form_group("Chunking and memory")
+        self._bind(self.chunk_spin, "reconstruction", "chunk_size")
+        self._bind(self.padding_spin, "reconstruction", "pad_each")
+        self.chunk_spin.setToolTip("Each completed chunk is saved. Resume repeats only unfinished or invalid chunks.")
+        self.chunk_summary = label("")
+        form.addRow(self.chunk_summary)
+        form.addRow("Slices per chunk", self.chunk_spin)
+        form.addRow("Padding per side", self.padding_spin)
         self.cluster_vram_spin = decimal(0, 0, 1024, decimals=1, suffix=" GiB")
         self.cluster_vram_spin.setSpecialValueText("Unknown")
         form.addRow("Available per cluster GPU", self.cluster_vram_spin)
@@ -815,14 +854,16 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             "Optional. Divide a representative block's elapsed seconds by its saved slice count, "
             "using this method, geometry, padding and target GPU."
         )
-        form.addRow("Measured seconds per slice", self.slab_rate_spin)
+        form.addRow("Seconds per slice (optional)", self.slab_rate_spin)
         self.slab_plan_note = label("", muted=True)
-        form.addRow(self.slab_plan_note)
-        self.apply_slab_suggestion = button("Use suggested block size", self._use_suggested_slab)
+        self.apply_slab_suggestion = button("Use suggested chunk size", self._use_suggested_slab)
+        self.use_full_depth = button("Use one chunk", self._use_full_depth,
+                                     tip="Set the entire selected depth as one chunk. Check the peak RAM and GPU estimates before running.")
         self.apply_ram_suggestion = button("Use recommended RAM", self._use_recommended_ram)
         self.refresh_gpu_memory = button("Refresh local GPU memory", self._refresh_gpu_memory)
         self.refresh_gpu_memory.setToolTip("Recheck free GPU memory for the block size estimate.")
         form.addRow(self.apply_slab_suggestion)
+        form.addRow(self.use_full_depth)
         form.addRow(self.apply_ram_suggestion)
         form.addRow(self.refresh_gpu_memory)
         self._local_vram_bytes = None
@@ -833,10 +874,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                         self.iteration_spin, self.slab_rate_spin):
             control.valueChanged.connect(self._refresh_slab_plan)
         self.cluster_vram_spin.valueChanged.connect(self._cluster_vram_changed)
-        self.run_inspector.layout().insertWidget(3, group)
-        self.live_groups.append(group)
+        self._build_run_plan(group)
         self.capability_note = label("Checking installed backends…", muted=True)
-        self.run_inspector.layout().insertWidget(1, self.capability_note)
+        self.solver_form.addRow(self.capability_note)
 
         self.live_status = label("Select TIFF data to begin", muted=True)
         # File names and iteration notices must never change the window geometry.
@@ -869,7 +909,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             (self.projection_stride, "Use every Nth projection."),
             (self.max_projections, "Limit the number of selected projections."),
             (self.inspect_angles_button, "Check angle coverage and select the rotation field."),
-            (self.edit_crop_button, "Crop the native detector before binning."),
+            (self.apply_tomo_crop, "Apply before binning, reference merging and outlier filtering."),
             (self.storage_button, "Estimate disk space for checkpoints and the volume."),
             (self.reopen_checkpoints_button, "Open an existing tomography run directory."),
             (self.draw_dose_roi_button, "Choose an open-beam region on transmission."),
@@ -1174,13 +1214,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
     def _roi_loading_signature(loading):
         return {key: deepcopy(loading.get(key)) for key in ("binning", "crop")}
 
-    def _load_live_options(self):
-        previous_updating = self._updating
-        self._updating = True
-        display = self.session["display"]
-        self.radiography_viewer.restore(display)
-        self.link_zoom_check.setChecked(display.get("radiography_link_zoom", True) is True)
-        options = self.session.get("loading_options", {})
+    def _load_sampling_controls(self, options):
         by, bx = options.get("binning", (8, 8))
         self.binning_y.setValue(by)
         self.binning_x.setValue(bx)
@@ -1188,6 +1222,36 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.max_projections.setValue(options.get("max_projections") or 0)
         crop = options.get("crop")
         self.crop_edit.setText(f"{crop[0]}:{crop[1]},{crop[2]}:{crop[3]}" if crop else "")
+
+    def _load_solver_controls(self, reconstruction):
+        self.iteration_spin.setValue(reconstruction.get("num_iter", 20))
+        preconditioner = reconstruction.get("preconditioner", "SQS") or "NONE"
+        self.preconditioner_combo.setCurrentText(
+            "None" if preconditioner == "NONE" else preconditioner
+        )
+        self.chunk_spin.setValue(reconstruction.get("chunk_size", 16))
+        self.padding_spin.setValue(reconstruction.get("pad_each", 4))
+        depth = reconstruction.get("z_range")
+        self.full_height_check.setChecked(depth is None)
+        self.z_start_spin.setValue(depth[0] if depth else 0)
+        self.z_stop_spin.setValue(
+            depth[1] if depth else self._dataset.shape[1] if self._dataset is not None else 1
+        )
+        regularization = reconstruction.get("regularization", {})
+        self.tv_enabled.setChecked(
+            bool(regularization) or reconstruction.get("method") == "RWLS + TV"
+        )
+        self.tv_beta_spin.setValue(regularization.get("beta", 100))
+        self.tv_delta_spin.setValue(regularization.get("delta", 0.01))
+
+    def _load_live_options(self):
+        previous_updating = self._updating
+        self._updating = True
+        display = self.session["display"]
+        self.radiography_viewer.restore(display)
+        self.link_zoom_check.setChecked(display.get("radiography_link_zoom", True) is True)
+        options = self.session.get("loading_options", {})
+        self._load_sampling_controls(options)
         source = options.get("angle_source", "saved" if self.session.get("saved_angles_deg") else "metadata")
         if source == "saved" and not self.session.get("saved_angles_deg"):
             source = "metadata"
@@ -1225,25 +1289,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._load_radiography_controls()
         reconstruction = self.session["reconstruction"]
         self.cluster_vram_spin.setValue(reconstruction.get("cluster_vram_gib", 0))
-        self.iteration_spin.setValue(reconstruction.get("num_iter", 20))
-        preconditioner = reconstruction.get("preconditioner", "SQS") or "NONE"
-        self.preconditioner_combo.setCurrentText(
-            "None" if preconditioner == "NONE" else preconditioner
-        )
-        self.chunk_spin.setValue(reconstruction.get("chunk_size", 16))
-        self.padding_spin.setValue(reconstruction.get("pad_each", 4))
-        depth = reconstruction.get("z_range")
-        self.full_height_check.setChecked(depth is None)
-        self.z_start_spin.setValue(depth[0] if depth else 0)
-        self.z_stop_spin.setValue(
-            depth[1] if depth else self._dataset.shape[1] if self._dataset is not None else 1
-        )
-        regularization = reconstruction.get("regularization", {})
-        self.tv_enabled.setChecked(
-            bool(regularization) or reconstruction.get("method") == "RWLS + TV"
-        )
-        self.tv_beta_spin.setValue(regularization.get("beta", 100))
-        self.tv_delta_spin.setValue(regularization.get("delta", 0.01))
+        self._load_solver_controls(reconstruction)
         self._updating = previous_updating
 
     def _load_radiography_controls(self):
@@ -1539,6 +1585,45 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self._apply_capabilities()
             self._apply_live_state()
 
+    def _build_run_plan(self, chunks):
+        """Keep output bounds and checkpoint planning beside the solver controls."""
+        self.run_plan = QtWidgets.QScrollArea()
+        self.run_plan.setWidgetResizable(True)
+        self.run_plan.setFrameShape(QtWidgets.QFrame.NoFrame)
+        body = QtWidgets.QWidget()
+        self.run_plan.setWidget(body)
+        layout = QtWidgets.QGridLayout(body)
+        layout.setContentsMargins(4, 4, 10, 4)
+        layout.setSpacing(14)
+        layout.setColumnStretch(0, 1)
+        layout.setColumnStretch(1, 1)
+        left = QtWidgets.QVBoxLayout()
+        left.setSpacing(12)
+        left.addWidget(self.run_geometry_label)
+        left.addWidget(self.output_volume_form.parentWidget())
+        dimensions, form = form_group("Memory estimate and output")
+        form.addRow(self.slab_plan_note)
+        left.addWidget(dimensions)
+        left.addStretch()
+        layout.addLayout(left, 0, 0)
+        layout.addWidget(chunks, 0, 1, QtCore.Qt.AlignTop)
+        self.run_progress_note = label("")
+        self.run_progress_note.setTextFormat(QtCore.Qt.PlainText)
+        self.run_progress_note.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        layout.addWidget(self.run_progress_note, 1, 0, 1, 2)
+        layout.setRowStretch(2, 1)
+        self.views.addWidget(self.run_plan)
+
+    def _stage_changed(self, index):
+        if (self._live_ready and not self._updating and not self.session["demo"]
+                and self.mode == "Tomography" and index == STAGES["Tomography"].index("Trials")):
+            self._select_tuning_setup()
+        super()._stage_changed(index)
+
+    def _select_tuning_setup(self):
+        panel = self.reconstruction_comparison
+        panel.tabs.setCurrentWidget(panel.setup)
+
     def _show_stage(self):
         if self._live_ready and not self._placing_dose_roi:
             self._dose_roi_preview = None
@@ -1548,6 +1633,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self._roi_pending_index = None
         super()._show_stage()
         if self._live_ready and not self.session["demo"]:
+            page = self.mode, self.stage
+            if page != getattr(self, "_last_inspector_page", None):
+                self.inspector.verticalScrollBar().setValue(0)
+                self._last_inspector_page = page
             if self.mode == "Tomography":
                 trial_index = STAGES["Tomography"].index("Trials")
                 self.stage_bar.setTabText(trial_index, "Reconstruction Tuning")
@@ -1560,6 +1649,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 self._rebuild_tree()
             self._refresh_gallery()
             if self.mode == "Tomography" and self.stage == "Run":
+                self.views.setCurrentWidget(self.run_plan)
+                self.page_heading.setText("Reconstruction plan")
                 self._maybe_discover_cluster()
                 self._show_job_progress()
         elif self._live_ready:
@@ -1595,7 +1686,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.processing_flow_note.setText(
                 "Crop → merge samples / references → filter samples / white / dark → normalization / dose → normalized outliers → denoising → attenuation"
                 if radiography
-                else "Bin → merge references → filter projections / white / dark → optional white alignment → normalization / dose → normalized outliers → rings / denoising → attenuation"
+                else "Crop → bin → merge references → filter projections / white / dark → optional white alignment → normalization / dose → normalized outliers → rings / denoising → attenuation"
             )
             ordered = []
             if radiography:
@@ -1642,6 +1733,13 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         prepared = self._dataset is not None
         preparation_current = prepared and self._preparation_is_current()
         self._sync_reconstruction_comparison(real, preparation_current, busy)
+        if real and not preparation_current:
+            self.run_geometry_label.setText("Finish preprocessing to confirm geometry.")
+            self.reconstruction_comparison.geometry_summary.setText(self.run_geometry_label.text())
+        self.profile_combo.setVisible(not real)
+        self.execution_form.labelForField(self.profile_combo).setVisible(not real)
+        self.backend_hint.setVisible(real)
+        self.uncorrected_check.setVisible(not real)
         height = self._run_shape()[1] if prepared else None
         depth = self.session["reconstruction"].get("z_range")
         depth_valid = bool(height) and (depth is None or 0 <= depth[0] < depth[1] <= height)
@@ -1664,6 +1762,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                     if height else "No valid detector area after deskewing. Revise the geometry or crop."
                 )
         self._refresh_slab_plan()
+        if not self._run_in_progress(self._real_run_dir):
+            self.run_progress_note.clear()
         for widget in [
             *self.live_groups,
             self.reduce_button,
@@ -1684,6 +1784,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.preparation_action_group.setVisible(real and self.mode == "Tomography")
         self.method_preview_button.setVisible(not real)
         self.scientific_loading_group.setVisible(real and self.mode == "Tomography")
+        for action in self.settings_actions:
+            action.setEnabled(real and not busy)
         self.processing_resources.setVisible(real and self.mode == "Tomography")
         self.tomography_storage.setVisible(real and self.mode == "Tomography" and not self.processing_resources.ram)
         self.final_folder_button.setEnabled(not busy)
@@ -1785,6 +1887,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.estimate_button.setEnabled(
             preparation_current and not busy and self._selected_backend_available(self.estimator_combo)
         )
+        self.adopt_button.setText("Accept geometry")
         self.adopt_button.setEnabled(preparation_current and not busy)
         self.sweep_button.setEnabled(False)
         self.sweep_button.setToolTip("Create individual measured trials with the trial controls.")
@@ -1798,8 +1901,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.reconstruct_rows_button.setEnabled(self.create_trial_button.isEnabled())
         fit = self.session["geometry"].get("rigid_alignment")
         self.rigid_button.setEnabled(preparation_current and not busy)
-        self.rigid_button.setText("Inspect or refine rigid motion…" if fit else "Fit 3D rigid motion…")
-        self.rigid_clear.setVisible(bool(fit))
+        self.rigid_button.setText("Refine 3D fit…" if fit else "Fit 3D motion…")
+        tracked = self.session["geometry"].get("motion_shift_px")
+        self.rigid_clear.setText("Disable 3D fit" if fit else "Disable cylinder tracking")
+        self.rigid_clear.setVisible(bool(fit or tracked))
         self.rigid_export.setVisible(bool(fit))
         self.rigid_export.setEnabled(preparation_current and not busy and not has_pitch(fit))
         self.rigid_export.setToolTip(
@@ -1807,13 +1912,20 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             "Write registered transmission, corrected angles and unit flat/zero dark for external reconstruction."
         )
         self.rigid_clear.setEnabled(not busy)
-        self.rigid_note.setVisible(bool(fit))
+        self.rigid_note.setVisible(bool(fit or tracked))
         if fit:
             self.rigid_note.setText(rigid_summary(fit) + ("\nPitch requires LEAP." if has_pitch(fit) else ""))
+        elif tracked:
+            self.rigid_note.setText(
+                f"Cylinder tracking · X shifts {min(tracked):+.2f} to {max(tracked):+.2f} px\n"
+                "Fit 3D motion to refine this track."
+            )
         self.motion_button.setEnabled(preparation_current and not busy and not fit)
-        self.motion_button.setText("Disable cylinder motion correction"
-                                   if self.session["geometry"].get("motion_shift_px")
-                                   else "Track cylinder motion…")
+        self.motion_button.setText("Retrack cylinder…" if tracked else "Track cylinder…")
+        self.motion_button.setToolTip(
+            "Disable the current 3D fit before tracking a cylinder." if fit else
+            "Track horizontal motion using both walls of a cylinder. Requires at least 180°."
+        )
         for widget, tip in (
             (self.estimate_button, "Estimate rotation center and detector roll."),
             (self.adopt_button, "Use this geometry for tuning and reconstruction."),
@@ -1853,6 +1965,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.tv_beta_spin.setEnabled(tv_supported and self.tv_enabled.isChecked())
         self.tv_delta_spin.setEnabled(tv_supported and self.tv_enabled.isChecked())
         self.preconditioner_combo.setEnabled(self.backend_combo.currentText() == "LEAP" and method.startswith("RWLS"))
+        for field in (self.iteration_spin, self.preconditioner_combo, self.tv_beta_spin, self.tv_delta_spin):
+            field.setVisible(field.isEnabled())
+            self.solver_form.labelForField(field).setVisible(field.isEnabled())
+        self.tv_enabled.setToolTip(TV_TIP if tv_supported else "TV is available with LEAP RWLS, MLTR and ASDPOCS.")
         self.product_combo.setEnabled(self._live_result is not None or prepared)
         self.compare_check.setEnabled(self._live_result is not None or prepared)
         self.cancel_live_button.setEnabled(busy and self._live_task.cancellable)
@@ -1881,9 +1997,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.tomography_dose_check.setToolTip(
             "Use Set open-beam ROI… to select the correction region before the first preparation."
         )
-        self.edit_crop_button.setEnabled(
-            self.mode == "Tomography" and not busy and has_samples
-        )
         self.draw_dose_roi_button.setEnabled(not busy and has_samples)
         self.power_channel_button.setEnabled(not busy and has_samples)
         self._sync_power_channel()
@@ -1903,6 +2016,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.jobs_toggle.setText(f"Jobs / Activity · {len(self.jobs)} job(s)")
         self.job_table.setHorizontalHeaderLabels(["Job", "Target", "State", "Progress", "Elapsed"])
         self.resume_button.setText("Resume selected job")
+        self.resume_button.setToolTip("Resume with the original settings. Completed checkpoints are reused. "
+                                      "An interrupted chunk starts again.")
         self.stop_button.setText("Cancel selected job")
         self.refresh_jobs_button.setEnabled(bool(self.jobs) and self._poll_task is None)
         self._job_selected(self.job_table.currentRow(), 0)
@@ -2171,6 +2286,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         """Hide tomography/cluster concepts that have no meaning for radiography."""
         radio = self.mode == "Radiography" and not self.session["demo"]
         self.running_slices_button.setVisible(not radio and not self.session["demo"])
+        if radio or self.session["demo"]:
+            self.checkpoint_info.hide()
         for widget in (self.job_table, self.view_job_log_button, self.stop_button, self.resume_button,
                        self.refresh_jobs_button, self.reopen_checkpoints_button):
             widget.setVisible(not radio)
@@ -3116,39 +3233,42 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if self._live_task is not None:
             return
         try:
-            data = encode_settings(self._radiography_settings_snapshot()).encode("utf-8")
-            name, _ = QtWidgets.QFileDialog.getSaveFileName(
-                self, "Save radiography settings",
-                str(self._radiography_directory() / "radiography-settings.json"), "JSON (*.json)",
-            )
-            if not name:
-                return
-            path = Path(name).expanduser()
-            if not path.suffix:
-                path = path.with_suffix(".json")
-                if path.exists():
-                    raise ValueError("Select the existing JSON file to confirm replacement.")
-            if path.suffix.lower() != ".json":
-                raise ValueError("Use a .json filename for radiography settings.")
-            if self.session_path and path.resolve() == Path(self.session_path).resolve():
-                raise ValueError("Choose a different name from the workspace.")
-            from .exporting import protect_input_files
-
-            protect_input_files([path], self.session["sources"].values())
-            output = QtCore.QSaveFile(str(path))
-            if not output.open(QtCore.QIODevice.WriteOnly):
-                raise OSError(output.errorString())
-            if output.write(data) != len(data) or not output.commit():
-                raise OSError(output.errorString())
-            self.live_status.setText(f"Saved radiography settings · {path.name}")
+            data = encode_settings(self._radiography_settings_snapshot())
+            self._save_processing_json(data, self._radiography_directory() / "radiography-settings.json")
         except (ValueError, OSError, TypeError, OverflowError) as exc:
             self.live_status.setText(f"Could not save settings: {exc}")
+
+    def _save_processing_json(self, data, default_path):
+        name, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, f"Export {self.mode.lower()} processing settings",
+            str(default_path), "JSON (*.json)",
+        )
+        if not name:
+            return
+        path = Path(name).expanduser()
+        if not path.suffix:
+            path = path.with_suffix(".json")
+            if path.exists():
+                raise ValueError("Select the existing JSON file to confirm replacement.")
+        if path.suffix.lower() != ".json":
+            raise ValueError("Use a .json filename for processing settings.")
+        if self.session_path and path.resolve() == Path(self.session_path).resolve():
+            raise ValueError("Choose a different name from the workspace.")
+        from .exporting import protect_input_files
+        protect_input_files([path], self.session["sources"].values())
+        output = QtCore.QSaveFile(str(path))
+        if not output.open(QtCore.QIODevice.WriteOnly):
+            raise OSError(output.errorString())
+        data = data.encode("utf-8")
+        if output.write(data) != len(data) or not output.commit():
+            raise OSError(output.errorString())
+        self.live_status.setText(f"Exported processing settings · {path.name}")
 
     def load_radiography_settings(self):
         if self._live_task is not None:
             return
         name, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Load radiography settings", str(self._radiography_directory()), "JSON (*.json)"
+            self, "Import radiography processing settings", str(self._radiography_directory()), "JSON (*.json)"
         )
         if not name:
             return
@@ -3796,74 +3916,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if pending is not None:
             self._request_roi_preview(pending)
 
-    def _edit_detector_crop(self):
-        """Inspect all native projections, independent of stride and preparation limits."""
-        from .detector_crop import DetectorCropDialog
-        try:
-            options = self._loading_options() if self.mode == "Tomography" else {}
-            old_crop = (options["crop"] if self.mode == "Tomography"
-                        else self.session["pipeline"].get("radiography_crop"))
-            options.update(crop=None, binning=[1, 1], projection_stride=1, max_projections=None,
-                           angle_source="manual")
-            session = deepcopy(self.session)
-            session["pipeline"]["dose"] = False
-            if self.mode == "Radiography":
-                from neutron_imaging_tools.workflow import default_recipe
-                recipe = default_recipe()
-                recipe["input"] = {
-                    "projection_files": list(session["sources"]["projections"]),
-                    "white_files": list(session["sources"]["white"]),
-                    "dark_files": list(session["sources"]["dark"]),
-                }
-            else:
-                recipe = self._backend().make_recipe(session, options)
-        except Exception as exc:
-            self.live_status.setText(str(exc))
-            return
-
-        def open_editor(preview):
-            dialog = DetectorCropDialog(preview, old_crop, self)
-            # Keep a single read in flight and coalesce fast slider movement.
-            state = {"task": None, "pending": None, "closed": False}
-
-            def request(index):
-                if state["closed"]:
-                    return
-                if state["task"] is not None:
-                    state["pending"] = index
-                    return
-                task = _Task(lambda _p, _c: self._backend().preview_for_roi(recipe, index=index))
-                state["task"] = task
-                dialog.status.setText(f"Loading source projection {index + 1}…")
-                task.signals.finished.connect(finished)
-                self._load_pool.start(task)
-
-            def finished(result, error):
-                state["task"] = None
-                if state["closed"]:
-                    return
-                if error is not None:
-                    dialog.status.setText(str(error))
-                elif result["index"] == dialog.frames.value():
-                    dialog.show_projection(result)
-                pending = state["pending"]
-                state["pending"] = None
-                if pending is not None:
-                    request(pending)
-
-            dialog.projectionRequested.connect(request)
-            accepted = dialog.exec() == QtWidgets.QDialog.Accepted
-            state["closed"] = True
-            if accepted:
-                self._set_detector_crop(dialog.crop())
-            dialog.deleteLater()
-
-        self._start_operation(
-            "Loading full detector for crop inspection…",
-            lambda _p, _c: self._backend().preview_for_roi(recipe),
-            open_editor,
-        )
-
     def _set_detector_crop(self, crop, *, editing=False):
         """Preserve the native footprint of a dose ROI within the retained crop."""
         if self.mode == "Radiography":
@@ -4052,7 +4104,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             initial_directory=self._radiography_export_directory(), parent=self,
             result=result,
         )
-        if dialog.exec() != QtWidgets.QDialog.Accepted:
+        accepted = dialog.exec() == QtWidgets.QDialog.Accepted
+        dialog.deleteLater()
+        if not accepted:
             return
         options = dialog.options()
         self._start_operation(
@@ -4378,6 +4432,26 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.session["saved_angles_deg"] = list(recipe["input"]["angles_deg"])
         else:
             self.session.pop("saved_angles_deg", None)
+        self._restore_processing_methods(recipe)
+        geometry = recipe["geometry"]
+        self.session["display"]["pixel_size_mm"] = geometry["pixel_size_mm"] / loading["binning"][1]
+        self.session["display"]["pixel_height_mm"] = (
+            geometry.get("pixel_height_mm", geometry["pixel_size_mm"]) / loading["binning"][0]
+        )
+        if "xy_crop" not in recipe["reconstruction"]:
+            self.session["reconstruction"].pop("xy_crop", None)
+        self.session["reconstruction"].update(recipe["execution"])
+        if recipe["execution"].get("gpu_type"):
+            self.session["reconstruction"]["gpu_types"] = [recipe["execution"]["gpu_type"]]
+        self.session["name"] = Path(self._real_run_dir or recipe["output"]["directory"]).name
+        self._load_live_options()
+        self.partition_edit.setText(recipe["execution"].get("partition") or "")
+        self.account_edit.setText(recipe["execution"].get("account") or "")
+        self.python_edit.setText(recipe["execution"].get("python") or sys.executable)
+        self._apply_session()
+
+    def _restore_processing_methods(self, recipe):
+        loading = recipe["loading"]
         preparation = recipe["preparation"]
         reference = {
             "mad_adaptive": "MAD adaptive",
@@ -4433,10 +4507,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._dose_roi_active_loading = None
         self._dose_roi_preview = None
         geometry = recipe["geometry"]
-        self.session["display"]["pixel_size_mm"] = geometry["pixel_size_mm"] / loading["binning"][1]
-        self.session["display"]["pixel_height_mm"] = (
-            geometry.get("pixel_height_mm", geometry["pixel_size_mm"]) / loading["binning"][0]
-        )
         self.session["geometry"]["correction"] = (
             "Resample projections" if geometry["correction"] == "resample" else "Model in LEAP"
         )
@@ -4450,17 +4520,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             reconstruction["backend"].lower()
         ]
         self.session["reconstruction"].update(reconstruction)
-        if "xy_crop" not in reconstruction:
-            self.session["reconstruction"].pop("xy_crop", None)
-        self.session["reconstruction"].update(recipe["execution"])
-        if recipe["execution"].get("gpu_type"):
-            self.session["reconstruction"]["gpu_types"] = [recipe["execution"]["gpu_type"]]
-        self.session["name"] = Path(self._real_run_dir or recipe["output"]["directory"]).name
-        self._load_live_options()
-        self.partition_edit.setText(recipe["execution"].get("partition") or "")
-        self.account_edit.setText(recipe["execution"].get("account") or "")
-        self.python_edit.setText(recipe["execution"].get("python") or sys.executable)
-        self._apply_session()
 
     def _open_dataset_handle(self, handle, *, geometry=None, preserve_geometry=False):
         self._dataset = handle
@@ -4481,6 +4540,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 "center_col", (geometry or {}).get("center", (width - 1) / 2)
             )
             roll = (geometry or {}).get("roll_deg", (geometry or {}).get("roll", 0))
+            self.session["geometry"].pop("adopted_values", None)
             self.session["geometry"].update(
                 center=center if center is not None else (width - 1) / 2,
                 roll=roll or 0,
@@ -4628,14 +4688,16 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     def _clear_rigid_motion(self):
         self.session["geometry"].pop("rigid_alignment", None)
+        self.session["geometry"].pop("motion_shift_px", None)
         self._motion_changed()
-        self.live_status.setText("Rigid alignment disabled · reconstruct rows to compare")
+        self.live_status.setText("Motion correction disabled · reconstruct rows to compare")
 
     def _motion_changed(self):
         self.session["geometry"]["adopted"] = False
         self.session.pop("geometry_preview", None)
         self._geometry_changed()
         self._apply_live_state()
+        self._rebuild_tree()
         self.mark_dirty()
 
     def _fit_rigid_motion(self):
@@ -4644,9 +4706,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return
         geometry = self.session["geometry"]
         dialog = RigidAlignmentDialog(self, handle.shape, geometry)
-        if dialog.exec() != QtWidgets.QDialog.Accepted:
+        accepted = dialog.exec() == QtWidgets.QDialog.Accepted
+        dialog.deleteLater()
+        if not accepted:
             return
         options = dialog.options()
+        auto_preview = dialog.preview_after_fit.isChecked()
         center, roll = self.center_spin.value(), self.roll_spin.value()
         initial = None
         if dialog.seed.isChecked():
@@ -4678,7 +4743,13 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             geometry.pop("motion_shift_px", None)
             geometry["rigid_alignment"] = fit
             self._motion_changed()
-            self.live_status.setText("Rigid alignment active · reconstruct rows to verify before adopting")
+            self.live_status.setText("Rigid alignment active · reconstruct rows to verify before accepting")
+            if auto_preview:
+                leap = self._comparison_backend_item("LEAP")
+                if leap is not None and leap.isEnabled():
+                    self._reconstruct_trial(save=False, use_fbp=True)
+                else:
+                    self.log("Rigid fit retained. Automatic slice preview requires local LEAP and a GPU.")
 
         self._start_operation("Fitting rigid motion across all views…", estimate, estimated)
 
@@ -4689,42 +4760,40 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if handle is None or self._live_task is not None:
             return
 
-        def apply(shifts=None):
-            geometry = self.session["geometry"]
-            geometry.pop("motion_shift_px", None)
-            if shifts is not None:
-                geometry["motion_shift_px"] = shifts.tolist()
-            self._motion_changed()
+        from .cylinder_motion_dialog import CylinderMotionDialog
 
-        if self.session["geometry"].get("motion_shift_px"):
-            apply()
-            self.live_status.setText("Motion correction off · reconstruct rows to compare")
+        if self.session["geometry"].get("rigid_alignment"):
             return
-        _, h, w = handle.shape
-        text, ok = QtWidgets.QInputDialog.getText(
-            self, "Track cylinder · horizontal motion only",
-            "Enter left and stop columns around the cylinder in projection 0, then three "
-            "rows with clear edges. Use zero-based prepared pixels.\n"
-            "The correction applies to all rows. Check other features before adopting.",
-            text=f"{round(.39*w)}, {round(.57*w)}, {round(.4*h)}, {h//2}, {round(.55*h)}",
-        )
-        if not ok:
+        if min(handle.shape[1:]) < 9 or handle.shape[2] < 18:
+            self.live_status.setText("Cylinder tracking requires at least 9 rows and 18 columns.")
             return
+        previous = self._cylinder_selection
         try:
-            left, stop, y1, y2, y3 = map(int, text.split(","))
-        except ValueError:
-            self.live_status.setText("Enter five comma-separated integer coordinates.")
+            image = handle.stage(self._backend().PREPARED_ATTENUATION)["projections"][0]
+        except (ValueError, KeyError, OSError, RuntimeError) as exc:
+            self.live_status.setText(str(exc))
             return
+        dialog = CylinderMotionDialog(
+            self, image, previous[1] if previous and previous[0] == self._real_run_dir else None
+        )
+        accepted = dialog.exec() == QtWidgets.QDialog.Accepted
+        selection = dialog.selection()
+        dialog.deleteLater()
+        if not accepted or handle is not self._dataset:
+            return
+        left, stop, *rows = selection
+        self._cylinder_selection = self._real_run_dir, selection
 
         def estimate(progress, cancel):
             data = handle.stage(self._backend().PREPARED_ATTENUATION)["projections"]
-            return cylinder_shifts(data, handle.angles_deg, left, stop, [y1, y2, y3],
+            return cylinder_shifts(data, handle.angles_deg, left, stop, rows,
                                    progress, cancel)
 
         def estimated(result):
             shifts, score = result
             if handle is self._dataset:
-                apply(shifts)
+                self.session["geometry"]["motion_shift_px"] = shifts.tolist()
+                self._motion_changed()
                 self.live_status.setText(
                     f"Motion on · {shifts.min():+.2f} to {shifts.max():+.2f} px · "
                     f"minimum correlation {score:.2f} · reconstruct rows to verify"
@@ -4739,6 +4808,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 self.session["geometry"].get("rigid_alignment"))
 
     def _geometry_changed(self, *_args):
+        was_accepted = self.session["geometry"].get("adopted")
         super()._geometry_changed(*_args)
         if self._live_ready and not self.session["demo"] and self._dataset is not None:
             fit = self.session["geometry"].get("rigid_alignment")
@@ -4751,20 +4821,61 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 self.rigid_note.hide()
                 self.rigid_clear.hide()
                 self.rigid_export.hide()
-                self.rigid_button.setText("Fit 3D rigid motion…")
+                self.rigid_button.setText("Fit 3D motion…")
+                self.motion_button.setEnabled(self._live_task is None and self._preparation_is_current())
             signature = self._working_axis_signature()
             if signature != self._geometry_signature:
                 self._geometry_signature = signature
                 self._geometry_payload = None
                 self._present_geometry()
-                self.geometry_state.setText("Working geometry · reconstruct rows to verify changes")
-            if self.session["geometry"].get("adopted"):
-                self.geometry_state.setText("Geometry adopted · processed detector pixels")
+            geometry = self.session["geometry"]
+            accepted = geometry.get("adopted_values", {})
+            if accepted.get("correction", self.correction_combo.currentText()) != self.correction_combo.currentText():
+                geometry["adopted"] = False
+            self._update_geometry_summary()
+            if was_accepted and not geometry.get("adopted"):
+                self._rebuild_tree()
+                if self.live_status.text().startswith("Geometry accepted"):
+                    self.live_status.setText("Geometry changed. Verify the preview and accept the new settings.")
             warnings = (self._geometry_measurement or {}).get("warnings", [])
             if warnings:
                 self.geometry_state.setText(
                     self.geometry_state.text() + "\n" + "\n".join(str(value) for value in warnings)
                 )
+
+    @staticmethod
+    def _geometry_values(geometry):
+        fit = geometry.get("rigid_alignment")
+        if fit:
+            motion = "3D rigid fit"
+            if fit.get("levels"):
+                level = fit["levels"][-1]
+                motion += f" · {max(level['grid'])} px · cycle {level['selected']}"
+        elif geometry.get("motion_shift_px"):
+            motion = "Cylinder tracking"
+        else:
+            motion = "No motion correction"
+        return dict(center=geometry["center"], roll=geometry["roll"],
+                    correction=geometry.get("correction", "Model in LEAP"), motion=motion)
+
+    def _update_geometry_summary(self):
+        geometry = self.session["geometry"]
+        values = self._geometry_values(geometry)
+        accepted = geometry.get("adopted_values") or {}
+        active = geometry.get("adopted")
+        title = "Accepted geometry" if active else "Working geometry"
+        def describe(v):
+            return (f"Center {v['center']:.3f} px · roll {v['roll']:+.4f}°"
+                    + (f"\n{v['correction']} · {v['motion']}" if "motion" in v else ""))
+        summary = f"{title}\n{describe(values)}"
+        self.run_geometry_label.setText(summary)
+        self.reconstruction_comparison.geometry_summary.setText(summary)
+        if not active and accepted:
+            summary = f"Previously accepted (inactive)\n{describe(accepted)}"
+        self.geometry_state.setText(summary)
+        dock = self.stage_docks
+        if self.mode == "Tomography" and self.stage == "Geometry" and self.adopt_button.isEnabled():
+            dock.show_geometry_state()
 
     def _geometry_rows_changed(self, rows):
         super()._geometry_rows_changed(rows)
@@ -5125,7 +5236,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return super().create_trial(center=center, name=name)
         self._reconstruct_trial(save=True, name=name, center=center)
 
-    def _reconstruct_trial(self, *, save, name=None, center=None):
+    def _reconstruct_trial(self, *, save, name=None, center=None, use_fbp=False):
         if self._dataset is None:
             return
         if not self._preparation_is_current():
@@ -5140,7 +5251,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 backend=self.trial_backend.currentText().lower(),
                 method=self.trial_method.currentText(),
             )
-            if not save and has_pitch(recipe["geometry"].get("rigid_alignment")):
+            if not save and (use_fbp or has_pitch(recipe["geometry"].get("rigid_alignment"))):
                 recipe["reconstruction"].update(backend="leap", method="FBP", regularization={})
             trial_method = self.trial_method.currentText().upper()
             if self.trial_backend.currentText() != "LEAP" or trial_method in {"FBP", "SIRT"}:
@@ -5229,11 +5340,13 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return
         self.session["geometry"].update(
             adopted=True,
-            adopted_values={"center": self.center_spin.value(), "roll": self.roll_spin.value()},
+            adopted_values=self._geometry_values(self.session["geometry"]),
         )
         self._geometry_changed()
+        self._apply_live_state()
         self.mark_dirty()
         self._rebuild_tree()
+        self.log("Geometry accepted. Continue to Reconstruction Tuning to test reconstruction settings.")
 
     def _refresh_trials(self):
         next_number = number_reconstruction_variants(self.session)
@@ -5408,10 +5521,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.session["geometry"] = deepcopy(trial["geometry"])
             self.session["geometry"].update(
                 adopted=True,
-                adopted_values={
-                    "center": trial["geometry"]["center"],
-                    "roll": trial["geometry"]["roll"],
-                },
+                adopted_values=self._geometry_values(self.session["geometry"]),
             )
             frozen_reconstruction = (trial.get("recipe") or {}).get("reconstruction", {})
             if transfer_settings:
@@ -5443,27 +5553,53 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         else:
             promote()
 
-    def save_scientific_recipe(self):
-        try:
-            recipe = self._recipe()
-        except Exception as exc:
-            self.live_status.setText(str(exc))
-            return
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self,
-            "Save scientific recipe",
-            str(Path(self.output_edit.text()) / "recipe.json"),
-            "JSON (*.json)",
-        )
-        if path:
-            from neutron_imaging_tools.workflow import save_recipe
+    def export_processing_settings(self):
+        if self.mode == "Radiography":
+            return self.save_radiography_settings()
+        from .tomography_settings import encode_tomography_settings
 
-            try:
-                save_recipe(recipe, path)
-            except Exception as exc:
-                self.live_status.setText(f"Could not save recipe: {exc}")
-            else:
-                self.live_status.setText(f"Scientific recipe saved: {path}")
+        try:
+            data = encode_tomography_settings(self._recipe(snapshot_only=True))
+            self._save_processing_json(data, Path(self.output_edit.text()) / "tomography-settings.json")
+        except (ValueError, TypeError, OSError, OverflowError) as exc:
+            self.log(f"Could not export tomography settings: {exc}")
+
+    def import_processing_settings(self):
+        if self.mode == "Radiography":
+            return self.load_radiography_settings()
+        from .tomography_settings import load_tomography_settings
+
+        name, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Import tomography processing settings", self.output_edit.text(), "JSON (*.json)"
+        )
+        if not name:
+            return
+        try:
+            settings = load_tomography_settings(name)
+            self._apply_tomography_settings(settings)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, IndexError) as exc:
+            self.log(f"Could not import tomography settings: {exc}")
+            return
+        self.log(f"Imported {Path(name).name} · Check crop, binning, projection limits and dose ROI before processing.")
+
+    def _apply_tomography_settings(self, settings):
+        loading = settings["loading"]
+        options = self._loading_options()
+        options.update(binning=loading["binning"], crop=loading["crop"],
+                       projection_stride=loading["stride"], max_projections=loading["max_projections"])
+        self.session["loading_options"] = options
+        self.prepare_review.reset()
+        previous = self._updating
+        self._updating = True
+        try:
+            self._load_sampling_controls(options)
+            self._restore_processing_methods(settings)
+            self._load_solver_controls(self.session["reconstruction"])
+            self.method_parameters.setPlainText(json.dumps(self.session["pipeline"]["advanced_settings"], indent=2))
+        finally:
+            self._updating = previous
+        self._apply_session()
+        self.mark_dirty()
 
     def log(self, message):
         super().log(message)
@@ -5476,7 +5612,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
     def save_ui_recipe(self):
         if self.session["demo"]:
             return super().save_ui_recipe()
-        self.save_scientific_recipe()
+        self.export_processing_settings()
 
     def _capture_workspace_state(self):
         if self._live_ready and not self.session["demo"]:
@@ -5597,6 +5733,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return
         self._slab_suggestion = None
         self._ram_suggestion = None
+        self.chunk_summary.clear()
+        self.apply_slab_suggestion.setText("Use suggested chunk size")
+        self.use_full_depth.hide()
+        self.use_full_depth.setEnabled(False)
+        self.apply_ram_suggestion.setVisible(self.target_combo.currentText() == "Cluster")
         self.apply_slab_suggestion.setEnabled(False)
         self.apply_ram_suggestion.setEnabled(False)
         local = self.target_combo.currentText() == "Local"
@@ -5656,29 +5797,46 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         gpu_budget = f"{gpu/GIB:.1f} GiB {'free locally' if local else 'cluster budget'}" if gpu else "unknown"
         lines = [
             f"Save {depth} × {saved_y} × {saved_x} voxels · {depth * saved_y * saved_x * 4/GIB:.2f} GiB uncompressed",
-            f"{plan.blocks} checkpoint block(s) · recommended RAM {self._ram_suggestion} GiB",
+            f"Recommended RAM · {self._ram_suggestion} GiB",
             f"Estimated peak RAM {plan.ram_bytes/GIB:.2f} GiB / {ram_gib:.2f} GiB · "
             f"VRAM {plan.vram_bytes/GIB:.2f} GiB on one GPU / {gpu_budget}",
-            f"Interruption repeats up to {redo} core slice(s)"
+            f"Resuming repeats up to {redo} unfinished slices"
             + (f" (~{redo * rate:.0f} s at the entered rate)." if rate else "."),
         ]
-        self._slab_suggestion = plan.suggested_slices
-        if plan.suggested_slices:
-            tip = f"Suggested block: {plan.suggested_slices} core slices"
+        limit = "Available RAM within budget" if local else "Requested RAM"
+        self.chunk_summary.setText(
+            f"{limit} · {ram_gib:.2f} GiB\n"
+            f"GPU memory · {gpu_budget}\n"
+            f"{plan.blocks} {'chunk' if plan.blocks == 1 else 'chunks'} · up to {redo} × {saved_y} × {saved_x} voxels each"
+        )
+        self._slab_suggestion = n = plan.suggested_slices
+        if n:
+            tip = f"Suggested chunk · {n} slices ({n * saved_y * saved_x * 4 / GIB:.2f} GiB output)"
             if gpu is None:
                 tip += " (RAM only; GPU capacity unknown)"
             if plan.suggested_slices == depth:
-                tip += " · entire volume in one block"
-            lines.append(tip + ".")
+                tip += " · entire volume"
+            self.chunk_summary.setText(self.chunk_summary.text() + "\n" + tip)
+            if gpu is None:
+                lines.append("Suggestion based on RAM only. Check GPU capacity before launching.")
             self.apply_slab_suggestion.setEnabled(chunk != plan.suggested_slices and self._live_task is None)
         else:
             lines.append("Even one slice lacks planning headroom. Reduce padding or detector size, "
                          "or increase the limiting memory budget.")
         if plan.ram_bytes > ram_gib * GIB or (gpu is not None and plan.vram_bytes > gpu):
-            lines.append("The selected block exceeds the estimated memory budget.")
+            lines.insert(0, "Warning · This chunk exceeds the estimated memory budget.")
         if not crop_valid:
             lines.append("Choose an output crop inside the current reconstruction grid.")
-        self.slab_plan_note.setText("\n".join(lines))
+        self.slab_plan_note.setText("\n\n".join(lines))
+        self.use_full_depth.setVisible(plan.suggested_slices != depth)
+        self.use_full_depth.setEnabled(chunk < depth and self._live_task is None)
+        self.apply_slab_suggestion.setText("Use one chunk (suggested)" if plan.suggested_slices == depth
+                                           else "Use suggested chunk size")
+
+    def _use_full_depth(self):
+        if self._dataset is not None:
+            start, stop = self.session["reconstruction"].get("z_range") or (0, self._run_shape()[1])
+            self.chunk_spin.setValue(stop - start)
 
     def _use_suggested_slab(self):
         if self._slab_suggestion is not None:
@@ -5866,6 +6024,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                         self.live_progress.setValue(100)
                     record = previous["record"]
                     message = f"{previous['name']} · {previous['status']}"
+                    if previous["status"].lower().startswith("cancel") and previous.get("stage") != "prepare":
+                        message += " · " + self._checkpoint_summary(previous)
+                        message += "\nJobs / Activity → View saved slices or Resume selected job"
+                        if self._dataset is not None and self._dataset.volume is None:
+                            self.volume_panel.empty_label.setText(message)
                     if record.get("result_error") or previous["status"].lower() == "failed":
                         message += " · " + (record.get("result_error") or "See Jobs / Activity")
                         if self._dataset is not None and self._dataset.volume is None:
@@ -5884,6 +6047,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.live_progress.setFormat(f"{value / 10:.1f}%")
         message = (telemetry or {}).get("message") or job["status"]
         self.live_status.setText(f"{job['name']} · {message}")
+        if (self.stage == "Run" and job.get("stage") != "prepare"
+                and job["record"].get("run_dir") == self._real_run_dir):
+            self.run_progress_note.setText(f"{job['target']} · {message}\n{self._checkpoint_summary(job)}")
         if (self.stage == "Run" and job.get("stage") != "prepare"
                 and job["record"].get("run_dir") == self._real_run_dir
                 and self._dataset is not None and self._dataset.volume is None):
@@ -6136,6 +6302,14 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         selected = self.jobs[row] if 0 <= row < len(self.jobs) else None
         self.running_slices_button.setEnabled(bool(selected and selected.get("stage") != "prepare"
                                                    and selected["record"].get("progress_path")))
+        show_checkpoints = bool(selected and self.mode == "Tomography" and selected.get("stage") != "prepare"
+                                and selected["record"].get("run_dir"))
+        self.checkpoint_info.setVisible(show_checkpoints)
+        if show_checkpoints:
+            folder = str(Path(selected["record"]["run_dir"]) / "checkpoints")
+            self.checkpoint_path.setText(folder)
+            self.checkpoint_path.setCursorPosition(len(folder))
+            self.checkpoint_count.setText(self._checkpoint_summary(selected))
         terminal = self._job_terminal(selected["status"]) if selected else False
         self.stop_button.setEnabled(
             selected is not None and not terminal and self._live_task is None
@@ -6149,6 +6323,18 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         )
         self.refresh_jobs_button.setEnabled(bool(self.jobs) and self._poll_task is None)
         self._show_job_progress()
+
+    @staticmethod
+    def _checkpoint_summary(job):
+        blocks = (job["record"].get("telemetry") or {}).get("blocks", [])
+        if not blocks:
+            return "No saved chunks reported"
+        ranges = sorted((start, stop) for _, start, stop in blocks)
+        count = sum(stop - start for start, stop in ranges)
+        text = f"{len(ranges)} saved chunks · {count} slices"
+        if all(a[1] == b[0] for a, b in zip(ranges, ranges[1:])):
+            text += f" (z {ranges[0][0]}–{ranges[-1][1] - 1})"
+        return text
 
     @staticmethod
     def _job_terminal(status):
@@ -6410,12 +6596,18 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             if record.get("kind") == "slurm":
                 return execution.cancel_slurm(record["job_id"])
             if hasattr(execution, "cancel_local"):
-                return execution.cancel_local(record["status_path"])
+                state = execution.cancel_local(record["status_path"])
+                # A chunk may have finished since the last progress poll.
+                telemetry = self._read_job_progress(record)
+                if telemetry:
+                    state["telemetry"] = telemetry
+                return state
             raise RuntimeError(
                 "This backend does not provide local cancellation; inspect the job log for its process ID."
             )
 
         def stopped(state):
+            self._accept_progress(job, state.pop("telemetry", None))
             job["record"].update(state)
             job["status"] = state.get("state", state.get("status", "cancel_requested"))
             self.session["execution_jobs"] = deepcopy(self.jobs)

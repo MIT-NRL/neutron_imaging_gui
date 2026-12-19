@@ -23,7 +23,7 @@ class StageDocks:
                 widget.setParent(None)
         actions = {
             "Dataset": [],
-            "Geometry": [w.reconstruct_rows_button, w.estimate_button, w.adopt_button],
+            "Geometry": [w.estimate_button, w.reconstruct_rows_button, w.adopt_button],
             "Trials": [w.create_trial_button, w.promote_button,
                        w.reconstruction_comparison.run_button, w.reconstruction_comparison.use_row],
             "Run": [w.simulate_button],
@@ -67,14 +67,21 @@ class StageDocks:
             self.radiography_status[stage] = note
         for stage, widgets in actions.items():
             page, note = self._page(widgets)
+            if stage == "Geometry":
+                motion = QtWidgets.QHBoxLayout()
+                motion.setSpacing(5)
+                motion.addWidget(w.rigid_button, 1)
+                motion.addWidget(w.motion_button, 1)
+                page.layout().insertLayout(2, motion)
+                page.layout().insertWidget(3, w.rigid_clear)
             # One primary action per dock: the step that commits the stage.
             for widget in widgets[:-1] if stage == "Geometry" else ():
                 widget.setProperty("primary", False)
             if stage in NEXT:
                 target = NEXT[stage]
-                destination = "Tuning" if target == "Trials" else stage_tab_title(target)
+                destination = "Reconstruction Tuning" if target == "Trials" else stage_tab_title(target)
                 step = button(f"Continue · {destination} ▸",
-                              lambda _=False, s=target: w.set_stage(s, "Tomography"))
+                              lambda _=False, s=target: self._continue_tomography(s))
                 step.setToolTip({
                     "Dataset": "Review references and preprocessing settings.",
                     "Geometry": "Compare reconstruction settings on selected rows.",
@@ -108,6 +115,25 @@ class StageDocks:
         widget.setProperty("primary", bool(value))
         widget.style().unpolish(widget)
         widget.style().polish(widget)
+
+    def _continue_tomography(self, target):
+        if target == "Trials":
+            self.window._select_tuning_setup()
+        self.window.set_stage(target, "Tomography")
+
+    def show_geometry_state(self):
+        w = self.window
+        geometry = w.session["geometry"]
+        accepted = geometry.get("adopted")
+        title = ("✓ Accepted" if accepted else
+                 "Changed · accept again" if geometry.get("adopted_values") else "Working geometry")
+        motion = w._geometry_values(geometry)["motion"]
+        self.status["Geometry"].setText(
+            f"{title} · {motion}\nCenter {geometry['center']:.3f} px · roll {geometry['roll']:+.4f}°"
+            f" · {w.correction_combo.currentText()}"
+        )
+        self._primary(w.adopt_button, not accepted)
+        self._primary(self.continue_buttons["Geometry"], accepted)
 
     def _continue_radiography(self, target):
         if target == "Process":
@@ -239,7 +265,10 @@ class StageDocks:
                          and job.get("record", {}).get("run_dir") == w._real_run_dir), None)
             if last and not w._run_in_progress(w._real_run_dir):
                 error = last["record"].get("result_error")
-                if error or last["status"].lower() in {"failed", "launch_failed", "out_of_memory"}:
+                if last["status"].lower().startswith("cancel"):
+                    text = ("Canceled · " + w._checkpoint_summary(last)
+                            + "\nJobs / Activity → View saved slices or Resume selected job.")
+                elif error or last["status"].lower() in {"failed", "launch_failed", "out_of_memory"}:
                     text = "Last reconstruction failed. " if not error else f"{error}\n"
                     text += ("Showing a previously saved volume. " if volume else "No volume opened. ")
                     text += "See Jobs / Activity for details."
@@ -255,5 +284,5 @@ class StageDocks:
         if step is not None:
             step.setEnabled(ready and not busy)
             self._primary(step, ready and active != "Trials" and (active != "Geometry" or adopted))
-        if active == "Geometry":
-            self._primary(w.adopt_button, not adopted)
+        if active == "Geometry" and current:
+            self.show_geometry_state()

@@ -14,4 +14,20 @@ Replacement maps aggregate changes over each display block. Hover for block exte
 
 In Dataset, choose **Processing resources**. Disk cache retains the existing resumable workflow. Choose local RAM for temporary trials. Select a projection in the comparison controls, five evenly spaced loaded views, a half-open range of prepared detector rows across all angles, or the full loaded scan. Loading stride and limits still apply. Run **Process scope** on a preprocessing tab. Browse the latest RAM result with the projection or sinogram slider. Subsequent trials can recompute prerequisites. RAM results do not reopen as checkpoints. Select Disk cache and Full scan for production or cluster submission. GPU execution requires a supported GPU method and device. The compute selector checks compatibility with the chosen algorithms.
 
-Use **File → Export portable trial** for a JSON recipe with ordered SHA-256 source fingerprints, analysis regions and trial scope. Import it on the target and select the new common source root. Verification reads all TIFFs. The imported trial starts locally in RAM and uses the target machine's execution settings. Inspect paths, loading stride, limits, angles, compute settings and writable output before submitting through the existing cluster controls. The scientific recipe export remains available independently.
+## Moving processing settings between computers
+
+Choose **File → Export processing settings…** in the active mode. Copy the JSON
+to the other computer. Select the same mode there, load the destination dataset
+and choose **File → Import processing settings…**. No image files are read by the
+settings transfer. Importing changes the controls without starting a job.
+
+Tomography includes detector crop, binning, projection stride and limit, reference
+merging, filters, white alignment, dose ROI, stripe removal, denoising, geometry
+method and reconstruction algorithm settings. Check the crop, ROI, alignment
+points and projection limits against the new scan. Angles, pixel calibration,
+measured geometry and motion, volume bounds, chunk size, output and computing
+resources stay with the destination. For production choose **Disk cache** and
+**Full scan** and check the target before running **Prepare → Attenuation**.
+
+Use **File → Save workspace** and **Open workspace…** to resume a project with
+its own files, processing settings and available checkpoints.

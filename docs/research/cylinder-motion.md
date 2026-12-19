@@ -1,7 +1,7 @@
 # Lateral motion of cylindrical samples
 
-In Geometry, choose **Track cylinder motion**. Enter the first and exclusive last column
-surrounding a high-contrast cylindrical wall in prepared projection zero, then three rows
+In Geometry, choose **Track cylinder**. Drag the blue guides to the first and exclusive last column
+surrounding a high-contrast cylindrical wall in prepared projection zero, then place the three yellow guides on rows
 where both edges stay visible. Coordinates are zero-based and include crop and binning.
 Use a band away from the detector borders and avoid parts that rotate in front of the wall.
 The tracker needs ordered angles covering at least 180 degrees. Reconstruct rows outside
@@ -43,6 +43,6 @@ adapter. Reuse the same geometry for previews and volumes to reuse the shifted c
 
 ## Full rigid alignment
 
-For a general rigid sample, use [Fit 3D rigid motion](rigid-alignment.md).
+For a general rigid sample, use [Fit 3D motion](rigid-alignment.md).
 You can initialize the five-parameter solver from this tracker or start directly
 from the prepared attenuation. A cylinder is only required for the tracker.

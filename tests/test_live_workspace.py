@@ -71,6 +71,83 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(len(w.session["sources"]["projections"]),12)
         self.assertEqual(w.prepare_target_combo.currentText(),"Local")
 
+    def test_processing_settings_transfer(self):
+        self.dataset()
+        w = self.window
+        w.set_stage("Prepare", "Tomography")
+        path = self.root / "settings.json"
+        w.crop_edit.setText("0:40,0:48")
+        w.iteration_spin.setValue(37)
+        w.ring_combo.setCurrentText("Sorting")
+        w.method_parameters.setPlainText('{"ring":{"size":7}}')
+        expected = w._recipe(snapshot_only=True)
+        with mock.patch.object(QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(path), "")):
+            w.settings_actions[1].trigger()
+        self.assertTrue(path.exists(), w.live_status.text())
+        saved = json.loads(path.read_text())
+        self.assertEqual(set(saved), {"schema","loading","preparation","geometry","reconstruction"})
+        self.assertNotIn("projection_", path.read_text())
+        self.assertNotIn("center", saved["geometry"])
+        self.assertNotIn("rigid_alignment", saved["geometry"])
+        w.binning_x.setValue(3)
+        w.crop_edit.clear()
+        w.ring_combo.setCurrentText("None")
+        w.iteration_spin.setValue(9)
+        w.output_edit.setText(str(self.root / "destination"))
+        w.session["sources"]["projections"].reverse()
+        before = list(w.session["sources"]["projections"])
+        w.angle_offset_spin.setValue(12)
+        w.python_edit.setText("/cluster/bin/python")
+        with mock.patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+            w.settings_actions[0].trigger()
+        actual = w._recipe(snapshot_only=True)
+        self.assertEqual(actual["loading"], expected["loading"], w.live_status.text())
+        self.assertEqual(actual["preparation"], expected["preparation"])
+        self.assertEqual(actual["reconstruction"]["num_iter"], 37)
+        self.assertEqual(actual["input"]["projection_files"], before)
+        self.assertEqual(w.angle_offset_spin.value(), 12)
+        self.assertEqual(w.output_edit.text(), str(self.root / "destination"))
+        self.assertEqual(w.python_edit.text(), "/cluster/bin/python")
+        self.assertFalse(w._preparation_is_current())
+        saved["loading"]["binning"] = [-1, 0]
+        path.write_text(json.dumps(saved))
+        with mock.patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+            w.import_processing_settings()
+        self.assertIn("Could not import", w.live_status.text())
+        self.assertEqual(w._recipe(snapshot_only=True), actual)
+
+    def test_import_processing_settings_prepares_another_scan(self):
+        self.dataset()
+        w = self.window
+        w.set_stage("Prepare", "Tomography")
+        w.crop_edit.setText("0:40,0:48")
+        w.projection_stride.setValue(2)
+        path = self.root / "transfer-settings.json"
+        with mock.patch.object(QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(path), "")):
+            w.export_processing_settings()
+        w.dirty = False
+        w.new_workspace()
+        w.set_stage("Dataset", "Tomography")
+        (self.root / "second").mkdir()
+        self.write("second/WhiteField_0000.tif", 100)
+        self.write("second/DarkField_0000.tif", 0)
+        for index in range(8):
+            self.write(f"second/projection_{index:04d}.tif", 75,
+                       description=f"RotationAngle: {index * 45}; DetectorPixelSize: 50")
+        w.import_dataset_folder(self.root / "second")
+        self.wait_for_task()
+        w.output_edit.setText(str(self.root / "new-output"))
+        with mock.patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+            w.import_processing_settings()
+        self.assertIsNone(w._dataset)
+        self.assertEqual(len(w.session["sources"]["projections"]), 8)
+        w.prepare_real_dataset()
+        self.wait_for_task()
+        self.assertIsNotNone(w._dataset, w.live_status.text())
+        self.assertEqual(w._dataset.shape, (4, 20, 24))
+        np.testing.assert_allclose(w._dataset.projection(), .75)
+        np.testing.assert_allclose(w._dataset.stage("attenuation")["projections"][0], -np.log(np.float32(.75)))
+
     def test_ram_trial_and_native_analysis(self):
         self.dataset()
         w = self.window
@@ -325,6 +402,38 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.wait_for_volume_slices()
         np.testing.assert_array_equal(w.volume_panel.canvases[0].image, volume[1])
 
+    def test_motion_actions_pinned_and_cylinder_guides(self):
+        from neutron_imaging_gui.cylinder_motion_dialog import CylinderMotionDialog
+
+        self.dataset()
+        w = self.window
+        w.resize(1080, 680)
+        w.set_stage("Geometry", "Tomography")
+        w.show()
+        self.app.processEvents()
+        for control in (w.motion_button, w.rigid_button, w.reconstruct_rows_button):
+            self.assertTrue(w.inspector_dock.isAncestorOf(control))
+            self.assertTrue(control.isVisible())
+            self.assertTrue(w.rect().contains(control.mapTo(w, control.rect().center())))
+        dialog = CylinderMotionDialog(w, np.ones((24, 32), dtype="f"))
+        dialog.lines[0].setValue(5)
+        self.assertEqual(dialog.fields[0].value(), 5)
+        dialog.fields[1].setValue(10)
+        self.assertFalse(dialog.run.isEnabled())
+        dialog.fields[1].setValue(25)
+        self.assertTrue(dialog.run.isEnabled())
+        self.assertEqual(dialog.lines[1].value(), 25)
+        dialog.close()
+        with mock.patch.object(CylinderMotionDialog, "exec",return_value=QtWidgets.QDialog.Accepted), \
+             mock.patch("neutron_imaging_gui.cylinder_motion.cylinder_shifts",
+                        return_value=(np.ones(12),.95)):
+            w.motion_button.click()
+            self.wait_for_task()
+        self.assertEqual(w._recipe()["geometry"]["motion_shift_px"], [1.] * 12)
+        self.assertTrue(w.rigid_clear.isVisible())
+        w.rigid_clear.click()
+        self.assertNotIn("motion_shift_px", w._recipe()["geometry"])
+
     def test_rigid_geometry_fit_review_and_disable(self):
         from neutron_imaging_gui.rigid_alignment_dialog import RigidAlignmentDialog
 
@@ -347,6 +456,57 @@ class LiveWorkspaceTests(unittest.TestCase):
         dialog.close()
         w.rigid_clear.click()
         self.assertNotIn("rigid_alignment", w._recipe()["geometry"])
+
+    def test_automatic_preview_and_acceptance_handoff(self):
+        from neutron_imaging_gui.rigid_alignment_dialog import RigidAlignmentDialog
+
+        self.dataset()
+        w = self.window
+        w.set_stage("Geometry", "Tomography")
+        w._comparison_backend_item("LEAP").setEnabled(True)
+        def accept(dialog):
+            dialog.preview_after_fit.setChecked(True)
+            return QtWidgets.QDialog.Accepted
+        def fit(data, angles, center, **options):
+            return dict(version=1, shape=list(data.shape), angles_deg=np.asarray(angles).tolist(),
+                        poses=[[0., 0., 0., 0., 0.]] * len(angles), center=float(center),
+                        roll_deg=float(options["roll_deg"]), aspect=float(options["aspect"]))
+        def preview(folder, recipe, rows, **kwargs):
+            return dict(images=[np.zeros((32, 32)) for row in rows], rows=rows, backend="leap", method="FBP")
+        with mock.patch.object(RigidAlignmentDialog, "exec", accept), \
+                mock.patch("neutron_imaging_tools.rigid_alignment.fit_rigid_alignment", side_effect=fit), \
+                mock.patch.object(w._backend(), "reconstruct_preview", side_effect=preview) as run:
+            w.rigid_button.click()
+            self.wait_for_task()
+        self.assertEqual(run.call_count, 1, w.live_status.text())
+        recipe, rows = run.call_args.args[1:3]
+        self.assertEqual(rows, w.session["geometry"]["rows"])
+        self.assertEqual(recipe["reconstruction"]["method"], "FBP")
+        self.assertEqual(recipe["reconstruction"]["backend"], "leap")
+        self.assertIn("rigid_alignment", recipe["geometry"])
+        self.assertIsNotNone(w._geometry_payload)
+        w.adopt_button.click()
+        self.assertIn("Accepted", w.stage_docks.status["Geometry"].text())
+        self.assertIn("3D rigid fit", w.run_geometry_label.text())
+        w.correction_combo.setCurrentText("Resample projections")
+        self.assertFalse(w.session["geometry"]["adopted"])
+        self.assertIn("Previously accepted", w.geometry_state.text())
+        w.adopt_button.click()
+        panel = w.reconstruction_comparison
+        panel.tabs.setCurrentWidget(panel.gallery)
+        w.stage_docks.continue_buttons["Geometry"].click()
+        self.assertIs(panel.tabs.currentWidget(), panel.setup)
+        w.stage_docks.continue_buttons["Trials"].click()
+        self.assertIs(w.views.currentWidget(), w.run_plan)
+        self.assertIn("Accepted geometry", w.run_geometry_label.text())
+        self.assertIn("Resample projections", w.run_geometry_label.text())
+        w.method_combo.setCurrentText("FBP")
+        self.assertTrue(w.iteration_spin.isHidden())
+        w.method_combo.setCurrentText("RWLS")
+        w.tv_enabled.setChecked(True)
+        self.assertFalse(w.tv_delta_spin.isHidden())
+        self.assertIn("RAM", w.chunk_summary.text())
+        self.assertIn("Suggested chunk", w.chunk_summary.text())
 
     def test_rigid_cylinder_constraint_is_optional(self):
         from neutron_imaging_gui.rigid_alignment_dialog import RigidAlignmentDialog
@@ -374,7 +534,8 @@ class LiveWorkspaceTests(unittest.TestCase):
         dialog.fields["shell_strength"].setValue(.1)
         with self.assertRaises(ValueError):
             dialog.options()
-        dialog.wall.setText("0, 0, 5, 20, 40")
+        dialog.wall_fields[2].setValue(5)
+        dialog.wall.setText("20, 40")
         self.assertEqual(dialog.options()["cylinder_shell"], [0, 0, 5, 20, 40])
         dialog.close()
 
@@ -388,7 +549,8 @@ class LiveWorkspaceTests(unittest.TestCase):
         image = corrected["projections"][0]
         np.testing.assert_allclose(image[:, :2], 0)
         np.testing.assert_allclose(image[:, 2:], -np.log(np.float32(.5)))
-        w._track_motion()
+        w._apply_live_state()
+        w.rigid_clear.click()
         self.assertNotIn("motion_shift_px", w._recipe()["geometry"])
         native = attenuation_stage(w._recipe(), w._real_run_dir)
         np.testing.assert_allclose(native["projections"][0], -np.log(np.float32(.5)))
@@ -399,15 +561,26 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.set_stage("Prepare", "Tomography")
         r = w.prepare_review
         r.tabs.setCurrentIndex(r.tab_index["crop"])
+        self.assertEqual([r.tabs.tabData(i) for i in range(3)], ["crop", "merge", "raw"])
+        self.assertFalse(w.tomography_crop_group.isHidden())
+        self.assertTrue(w.reference_merge_group.isHidden())
+        self.assertTrue(w.raw_filter_group.isHidden())
         self.wait_for_widget(lambda: r.crop_view.image is not None and w._live_task is None, w.live_status)
         self.assertEqual(r.crop_view.image.shape, (48, 64))
         r.crop_view.roi.setSize((40, 32))
         r.crop_view.roi.setPos((6, 4))
+        self.assertIn("20 × 16", w.crop_bounds.size_note.text())
         w.apply_tomo_crop.click()
         self.assertEqual(w._loading_options()["crop"], [4, 36, 6, 46])
+        self.assertEqual(w.processing_resources._shape, (12, 16, 20))
         r.step_next.click()
         self.assertEqual(r.tabs.currentIndex(), r.tab_index["merge"])
         self.assertTrue(w.tomography_crop_group.isHidden())
+        self.assertIsNone(r.crop_view.image)
+        self.assertFalse(w.reference_merge_group.isHidden())
+        r.tabs.setCurrentIndex(r.tab_index["raw"])
+        self.assertTrue(w.tomography_crop_group.isHidden())
+        self.assertTrue(w.reference_merge_group.isHidden())
         r.tabs.setCurrentIndex(r.tab_index["attenuation"])
         r.check_button.click()
         self.wait_for_task()
@@ -498,10 +671,11 @@ class LiveWorkspaceTests(unittest.TestCase):
                                side_effect=AssertionError("Repeated stripe correction")):
             r.step_next.click()
             self.assertEqual(r.tabs.currentIndex(), r.tab_index["attenuation"])
-            r.step_next.click()
+            w.prepare_button.click()
+            self.wait_for_task()
+            self.assertEqual(r.tabs.currentIndex(), r.tab_index["result"])
             self.assertTrue(r.next.isEnabled(), r.submission_note.text())
             r.next.click()
-            self.wait_for_task()
         self.assertEqual(w.stage, "Geometry", w.live_status.text())
 
     def test_tomography_refresh_and_cache_controls(self):
@@ -596,7 +770,12 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.ring_combo.setCurrentText("Sorting")
         r = w.prepare_review
         r.select_result()
-        self.assertFalse(r.next.isEnabled())
+        self.assertTrue(w.prepare_button.isHidden())
+        self.assertTrue(w.final_folder_button.isHidden())
+        self.assertEqual(r.step_next.text(), "Go to Attenuation")
+        r.step_next.click()
+        self.assertEqual(r.tabs.currentIndex(), r.tab_index["attenuation"])
+        self.assertEqual(w.prepare_button.text(), "Calculate attenuation and save")
         self.assertFalse(w.prepare_button.isHidden())
         self.assertTrue(r.next.isHidden())
         self.assertFalse(w.final_folder_button.isHidden())
@@ -650,7 +829,8 @@ class LiveWorkspaceTests(unittest.TestCase):
         r.step_next.click()
         with mock.patch("neutron_imaging_tools.workflow_runner._reference_normalized_frame",
                         side_effect=AssertionError("Repeated normalization")):
-            r.step_next.click()
+            self.assertEqual(r.tabs.currentIndex(), r.tab_index["attenuation"])
+            w.prepare_button.click()
             self.wait_for_task()
         self.assertEqual(r.tabs.currentIndex(), r.tab_index["result"])
         self.assertTrue(r.next.isEnabled(), r.submission_note.text())
@@ -823,11 +1003,15 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertFalse(r.step_next.isEnabled())
         r.step_button.click()
         self.wait_for_task()
-        self.assertTrue(w._preparation_is_current(), w.live_status.text())
+        self.assertFalse(w._preparation_is_current(), w.live_status.text())
         self.assertTrue(r.step_next.isEnabled())
+        self.assertFalse((Path(r.partial_path) / "checkpoints/attenuation-prepared").exists())
         r.step_next.click()
         self.assertEqual(r.tabs.currentIndex(), r.tab_index["attenuation"])
-        r.step_next.click()
+        w.prepare_button.click()
+        self.wait_for_task()
+        self.assertTrue(w._preparation_is_current(), w.live_status.text())
+        self.assertTrue(w.prepare_button.isHidden())
         self.assertEqual(r.tabs.currentIndex(), r.tab_index["result"])
         self.assertTrue(r.next.isEnabled())
         r.next.click()
@@ -960,7 +1144,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.denoise_combo.setCurrentText("None")
         config = self.root / "chosen.json"
         with mock.patch.object(QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(config), "")):
-            w.save_scientific_recipe()
+            w.export_processing_settings()
         self.assertEqual(json.loads(config.read_text())["preparation"]["ring"]["size"], 3)
         go("raw")
         self.assertFalse(review.step_next.isEnabled())
@@ -1030,11 +1214,13 @@ class LiveWorkspaceTests(unittest.TestCase):
         run(review.measure)
         self.assertIn("checkpoints", review.storage_note.text())
         self.assertFalse(review.keep.isEnabled())
+        go("attenuation")
         w.prepare_target_combo.setCurrentText("Cluster")
         self.assertEqual(w.prepare_button.text(), "Submit preparation to cluster")
         w.prepare_target_combo.setCurrentText("Local")
-        self.assertTrue(review.next.isEnabled(), review.submission_note.text())
-        run(review.next)
+        run(w.prepare_button)
+        self.assertEqual(review.tabs.currentIndex(), review.tab_index["result"])
+        review.next.click()
         self.assertEqual(w.stage, "Geometry")
         w.set_stage("Prepare", "Tomography")
         review.select_result()
@@ -3464,6 +3650,10 @@ class LiveWorkspaceTests(unittest.TestCase):
         ) as start:
             self.window.simulate_reconstruction()
             self.wait_for_task()
+            progress = self.root / "progress.json"
+            progress.write_text(json.dumps({"fraction": .4, "blocks": [["chunk-a-0000000", 0, 8],
+                                                                        ["chunk-a-0000008", 8, 16]]}))
+            self.window.jobs[0]["record"]["progress_path"] = str(progress)
             self.window.job_table.selectRow(0)
             self.assertTrue(self.window.stop_button.isEnabled())
             with mock.patch(
@@ -3473,6 +3663,8 @@ class LiveWorkspaceTests(unittest.TestCase):
                 self.wait_for_task()
             self.assertEqual(cancel.call_args.args[0], attempts[0]["status_path"])
             self.assertEqual(self.window.jobs[0]["status"], "canceled")
+            self.assertIn("2 saved chunks · 16 slices (z 0–15)", self.window.checkpoint_count.text())
+            self.assertEqual(Path(self.window.checkpoint_path.text()), Path(attempts[0]["run_dir"]) / "checkpoints")
             self.assertTrue(self.window.resume_button.isEnabled())
             self.assertFalse(self.window.stop_button.isEnabled())
             self.window.center_spin.setValue(old_center + 1)

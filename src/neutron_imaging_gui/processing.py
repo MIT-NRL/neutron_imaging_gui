@@ -270,9 +270,12 @@ def load_image(path: str | Path, crop=None) -> np.ndarray:
 
     if crop is not None:
         _validate_crop(crop)
-    return read_tiff_image(path, allow_rgb=True, dtype=np.float32, ncore=1,
-                           **({"crop_region": np.s_[crop[0]:crop[1], crop[2]:crop[3]],
-                               "minimum_shape": (crop[1], crop[3])} if crop is not None else {}))
+    image = read_tiff_image(path, allow_rgb=True, dtype=np.float32, ncore=1,
+                            **({"crop_region": np.s_[crop[0]:crop[1], crop[2]:crop[3]],
+                                "minimum_shape": (crop[1], crop[3])} if crop is not None else {}))
+    # Unbinned float32 data can still reference a TIFF mapping. A retained
+    # radiography preview or result would then lock the input on Windows.
+    return np.require(image, requirements=["O"])
 
 
 def run_reduction(

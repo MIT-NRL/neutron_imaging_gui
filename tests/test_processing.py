@@ -704,12 +704,14 @@ class ProcessingTests(unittest.TestCase):
                     f"{base}/memory.stat": f"{'total_inactive_file' if version == 1 else 'inactive_file'} {inactive}\n",
                 }
                 def read_text(path, *args, **kwargs):
-                    if str(path) in contents:
-                        return contents[str(path)]
+                    # The simulated Slurm filesystem uses POSIX paths on every test host.
+                    if path.as_posix() in contents:
+                        return contents[path.as_posix()]
                     raise FileNotFoundError(str(path))
                 with self.subTest(version=version, inactive=inactive), \
                      patch("pathlib.Path.read_text", read_text), \
-                     patch.dict("os.environ", {}, clear=True):
+                     patch.dict("os.environ", {"SLURM_JOB_ID": "", "SLURM_CPUS_PER_TASK": "",
+                                               "SLURM_MEM_PER_NODE": "", "SLURM_MEM_PER_CPU": ""}):
                     if inactive:
                         result = run_reduction(config)
                         np.testing.assert_allclose(result.products["sample"].transmission, .5)

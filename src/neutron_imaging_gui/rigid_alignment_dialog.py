@@ -46,15 +46,14 @@ class RigidAlignmentDialog(QtWidgets.QDialog):
     def __init__(self, parent, shape, geometry):
         super().__init__(parent)
         self.setWindowTitle("Rigid alignment · parallel beam")
-        self.resize(720, 760)
+        self.resize(720, 580)
         layout = QtWidgets.QVBoxLayout(self)
         self.fit = geometry.get("rigid_alignment")
         settings = (self.fit or {}).get("settings", {})
         n, h, w = shape
         info = QtWidgets.QLabel(
-            f"Use all {n} views ({w} × {h}) to fit a single rigid object. "
-            "Set the center and roll first. The fit uses a reduced 3D volume. "
-            "Reconstruct selected rows at full resolution to verify it."
+            f"Fit shifts and rotations across {n} prepared views ({w} × {h}). "
+            "Set center and roll first, then verify the fit on your selected rows."
         )
         info.setWordWrap(True)
         layout.addWidget(info)
@@ -69,8 +68,9 @@ class RigidAlignmentDialog(QtWidgets.QDialog):
             pages.addTab(scroll, title)
             return QtWidgets.QFormLayout(body)
 
-        form = page("Refinement")
-        priors = page("Constraints and artifacts")
+        form = page("Fit settings")
+        priors = page("Cylinder")
+        advanced = page("Advanced")
 
         def check(text, tip, key):
             box = QtWidgets.QCheckBox(text)
@@ -127,7 +127,13 @@ class RigidAlignmentDialog(QtWidgets.QDialog):
             field.setRange(low, high)
             field.setValue(settings.get(key, default))
             self.fields[key] = field
-            group = priors if key in ("smoothness", "bias_strength", "shell_strength") else form
+            group = (
+                priors
+                if key == "shell_strength"
+                else advanced
+                if key in ("inner", "pose_steps", "tv", "smoothness", "bias_strength")
+                else form
+            )
             group.addRow(title, field)
             field.setToolTip(tips[key])
             group.labelForField(field).setToolTip(tips[key])
@@ -159,25 +165,47 @@ class RigidAlignmentDialog(QtWidgets.QDialog):
         self.multi.toggled.connect(refresh)
         refresh()
         form.addRow(self.plan)
+        shell = settings.get("cylinder_shell") or [0, 0, 15]
+        self.wall_fields = []
+        for value, title, tip in zip(
+            shell[:3],
+            ("Center X offset", "Center Y offset", "Wall band half-width"),
+            (
+                "From the uncropped slice center. Positive points right.",
+                "From the uncropped slice center. Positive points down.",
+                "Search this far on each side of the estimated wall radius.",
+            ),
+        ):
+            spin = QtWidgets.QDoubleSpinBox()
+            spin.setRange(-w if len(self.wall_fields) < 2 else 0.01, w)
+            spin.setSuffix(" px")
+            spin.setToolTip(tip)
+            spin.setValue(value)
+            priors.addRow(title, spin)
+            self.wall_fields.append(spin)
         self.wall = QtWidgets.QLineEdit()
-        self.wall.setPlaceholderText("X, Y, half-width, radius [, radius …]")
-        self.wall.setText(", ".join(map(str, settings.get("cylinder_shell") or [])))
-        self.wall.setToolTip(
-            "Offsets from the uncropped slice center, positive right and down. All values in prepared pixels."
-        )
-        priors.addRow("Wall geometry (px)", self.wall)
-        self.fields["shell_strength"].valueChanged.connect(lambda v: self.wall.setEnabled(v > 0))
-        self.wall.setEnabled(self.fields["shell_strength"].value() > 0)
+        self.wall.setPlaceholderText("One or more radii, e.g. 60, 115")
+        self.wall.setText(", ".join(map(str, shell[3:])))
+        self.wall.setToolTip("Distance from the common center to each wall, in prepared pixels.")
+        priors.addRow("Wall radii (px)", self.wall)
+
+        def enable_wall(value):
+            for field in [*self.wall_fields, self.wall]:
+                field.setEnabled(value > 0)
+
+        self.fields["shell_strength"].valueChanged.connect(enable_wall)
+        enable_wall(self.fields["shell_strength"].value())
         hint = QtWidgets.QLabel(
-            "Optional wall fit · Enter X and Y offsets, band half-width and one or more wall radii. Example  0, 0, 15, 110. Use only for continuous round walls. This can hide deformation."
+            "Set a positive weight to favor round, concentric walls. Leave at zero when measuring deformation."
         )
         hint.setWordWrap(True)
         priors.addRow(hint)
         caution = QtWidgets.QLabel(
-            "Detector correction is experimental. For dark copies of bright edges, first compare Sorting at 7 px in Stripe preview. Avoid combining strong filters."
+            "Detector bias correction is experimental. Compare with stripe removal off. "
+            "Leave motion smoothing at zero for abrupt vibration."
         )
         caution.setWordWrap(True)
-        priors.addRow(caution)
+        advanced.addRow(caution)
         self.pitch = QtWidgets.QCheckBox("Fit out-of-plane pitch (LEAP only)")
         self.pitch.setChecked(settings.get("pitch", True))
         self.pitch.setToolTip("Disable for TomoPy trials or TomoCuPy export.")
@@ -194,7 +222,7 @@ class RigidAlignmentDialog(QtWidgets.QDialog):
         self.constrain.setEnabled(self.track is not None)
         self.constrain.setChecked(bool(self.fit and "cylinder_shift_px" in self.fit))
         self.constrain.setToolTip(
-            "Use Track cylinder motion first. The bound applies throughout every pose update."
+            "Use Track cylinder first. The bound applies throughout every pose update."
         )
         self.tolerance = QtWidgets.QDoubleSpinBox()
         self.tolerance.setRange(0, 100)
@@ -206,7 +234,14 @@ class RigidAlignmentDialog(QtWidgets.QDialog):
         self.tolerance.setToolTip(
             "Allowed deviation from tracked X in prepared pixels. Zero locks X."
         )
-        priors.addRow(self.constrain, self.tolerance)
+        priors.insertRow(0, self.constrain, self.tolerance)
+        track_hint = QtWidgets.QLabel(
+            "Zero tolerance locks horizontal displacement to the tracked wall."
+            if self.track is not None
+            else "To constrain X, first use Track cylinder in Geometry. The wall fit below works independently."
+        )
+        track_hint.setWordWrap(True)
+        priors.insertRow(1, track_hint)
         self.centroid = QtWidgets.QCheckBox("Initialize from attenuation centroid")
         self.centroid.setToolTip(
             "Disable for laterally truncated samples or strong stationary background."
@@ -226,8 +261,19 @@ class RigidAlignmentDialog(QtWidgets.QDialog):
         note.setWordWrap(True)
         layout.addWidget(note)
         if self.fit:
-            layout.addWidget(QtWidgets.QLabel(summary(self.fit)))
-            tabs = pages
+            results = QtWidgets.QWidget()
+            results_layout = QtWidgets.QVBoxLayout(results)
+            results_layout.setContentsMargins(0, 0, 0, 0)
+            tabs = QtWidgets.QTabWidget()
+            results_layout.addWidget(tabs)
+            pages.addTab(results, "Fit results")
+            overview = QtWidgets.QLabel(summary(self.fit))
+            overview.setWordWrap(True)
+            results_layout.addWidget(overview)
+            if self.fit.get("boundary_views"):
+                note.setText(
+                    f"{self.fit['boundary_views']} views reached a limit. See Fit results before refining."
+                )
             levels = self.fit.get("levels") or [
                 {"history": self.fit.get("history", []), "grid": self.fit.get("grid", [0])}
             ]
@@ -284,11 +330,18 @@ class RigidAlignmentDialog(QtWidgets.QDialog):
                         pen=pg.mkPen(("#28bba5", "#e89739", "#948bff")[i], width=2),
                     )
                 tabs.addTab(plot, name)
+        self.preview_after_fit = QtWidgets.QCheckBox("Reconstruct top, middle and bottom after fitting")
+        self.preview_after_fit.setToolTip(
+            "Preview the three selected rows with local LEAP FBP. Review the slices before accepting geometry."
+        )
+        layout.addWidget(self.preview_after_fit)
         actions = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Cancel)
         actions.rejected.connect(self.reject)
-        actions.addButton("Fit motion", QtWidgets.QDialogButtonBox.AcceptRole).clicked.connect(
-            self.accept
+        run = actions.addButton(
+            "Refine 3D fit" if self.fit else "Fit 3D motion", QtWidgets.QDialogButtonBox.AcceptRole
         )
+        run.setDefault(True)
+        run.clicked.connect(self.accept)
         if self.fit:
             actions.addButton(
                 "Export poses…", QtWidgets.QDialogButtonBox.ActionRole
@@ -307,7 +360,9 @@ class RigidAlignmentDialog(QtWidgets.QDialog):
         shell = None
         if self.fields["shell_strength"].value():
             try:
-                shell = [float(v) for v in self.wall.text().split(",")]
+                shell = [field.value() for field in self.wall_fields] + [
+                    float(v) for v in self.wall.text().split(",")
+                ]
             except ValueError:
                 shell = []
             if (
@@ -318,7 +373,7 @@ class RigidAlignmentDialog(QtWidgets.QDialog):
                 or np.any(np.diff(sorted(shell[3:])) < 2 * shell[2])
             ):
                 raise ValueError(
-                    "Enter X, Y, positive half-width and separated wall radii larger than the half-width."
+                    "Enter radii larger than the band half-width. Leave at least two half-widths between walls."
                 )
         return dict(
             multiscale=self.multi.isChecked(),

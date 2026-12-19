@@ -223,11 +223,12 @@ def test_row_slider_keeps_spin_locator_and_preview_in_sync(qapp):
     panel.close()
 
 
-def test_gentle_candidate_keeps_baseline(qapp):
+def test_manual_sorting_candidate_keeps_baseline(qapp):
     panel = StripePreviewPanel()
     panel.set_source((100, 24, 32))
     baseline = panel.baseline.selection()
-    panel.gentle.click()
+    panel.candidate.method.setCurrentText("Sorting")
+    panel.candidate._controls["size"].setValue(7)
     assert panel.candidate.selection() == ("Sorting", {"size": 7})
     assert panel.baseline.selection() == baseline
     assert not panel.use_buttons[1].isEnabled()

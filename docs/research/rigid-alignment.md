@@ -9,7 +9,7 @@ NIT code to interpret these recipes.
 ## Workflow
 
 1. Prepare the scan and check the rotation center and detector roll in Geometry.
-2. Choose **Fit 3D rigid motion**. All views and the full detector extent are
+2. Choose **Fit 3D motion**. All views and the full detector extent are
    downsampled to fit the requested grid. The three preview rows do not restrict
    the fit. Disable centroid initialization for truncated objects or a dominant
    stationary background. It estimates horizontal deviations from the expected
@@ -19,7 +19,7 @@ NIT code to interpret these recipes.
    overly tight bound, artifacts or a poor starting geometry. The default
    rotation limit is conservative. Check the acquisition before increasing it.
 4. Reconstruct rows through distinct features and compare against an unaligned
-   trial. Use **Inspect or refine rigid motion** to start another pass at a
+   trial. Use **Refine 3D fit** to start another pass at a
    larger grid if needed. Increasing the grid increases CPU and memory use.
    For weakly textured objects, several poses may produce similar projections.
 5. Adopt the geometry after reviewing it. Check the method and slab plan
@@ -62,16 +62,16 @@ These options start at zero. Compare one change at a time.
   This assumes continuous coaxial walls of similar thickness along their
   height. Leave off when measuring deformation or varying wall thickness.
 
-For dark displaced outlines, use **Set B to Sorting · 7 px** in Stripe
-preview, then **Run preview**. This only changes candidate B. Inspect
+For dark displaced outlines, select **Sorting** in Stripe preview for B,
+choose a narrower window and click **Run preview**. Inspect
 several rows before applying B and preparing the new branch. The stripe
 preview uses center and roll. Verify the final result in Geometry with
 the full pose fit.
 
 ## Constrain motion with a cylinder
 
-Choose **Track cylinder motion** before fitting. Select the same cylindrical
-wall in three rows with clear edges. Then open **Fit 3D rigid motion** and
+Choose **Track cylinder** before fitting. Select the same cylindrical
+wall in three rows with clear edges. Then open **Fit 3D motion** and
 enable **Keep X close to the tracked cylinder**. The default tolerance of
 0.5 prepared pixel bounds horizontal displacement around the measured track
 at every iteration. Zero locks X. The general translation limit also applies.

@@ -131,6 +131,6 @@ def encode_settings(snapshot):
 def load_settings(path):
     settings = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(settings, dict) or settings.pop("schema", None) != SCHEMA:
-        raise ValueError("Choose a radiography settings JSON file saved in Overview.")
+        raise ValueError("Choose radiography settings saved with File → Export processing settings.")
     _validate(settings)
     return settings
