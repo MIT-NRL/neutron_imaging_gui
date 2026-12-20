@@ -15,6 +15,7 @@ import tifffile
 from qtpy import QtCore, QtGui, QtWidgets
 
 from . import __version__, package_version
+from .stage_progress import StageProgressBar
 from .processing import discover_tiffs
 from .workspace_model import (
     DENOISE_METHODS, RADIOGRAPHY_STAGES, STRIPE_METHODS, DemoData, canonical_radiography_stage,
@@ -2092,7 +2093,7 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
                 self.job_table.setItem(i, col, item)
             bar = self.job_table.cellWidget(i, 3)
             if bar is None:
-                bar = QtWidgets.QProgressBar()
+                bar = StageProgressBar()
                 self.job_table.setCellWidget(i, 3, bar)
             if self.session["demo"]:
                 bar.setRange(0, 64)

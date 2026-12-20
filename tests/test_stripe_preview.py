@@ -138,7 +138,14 @@ def test_panel_restores_parameters_and_applies_only_a_reviewed_candidate(qapp):
     assert applied == [("Sorting", {"size": 5})]
     assert panel.images[0].image_item.levels.tolist() == panel.images[1].image_item.levels.tolist()
     assert not panel.images[2].image.any()
+    displayed = [canvas.image for canvas in panel.images]
+    metrics = panel.metrics.text()
     panel.candidate._controls["size"].setValue(7)
+    panel.reconstruct.setChecked(True)
+    panel.set_busy(True)
+    panel.set_busy(False)
+    assert all(canvas.image is image for canvas, image in zip(panel.images, displayed))
+    assert panel.metrics.text() == metrics
     assert not panel.use_buttons[1].isEnabled()
     assert "Settings changed" in panel.status.text()
 
@@ -211,9 +218,16 @@ def test_row_slider_keeps_spin_locator_and_preview_in_sync(qapp):
     panel.set_busy(False)
     panel._clicked(DetectorClick())
     assert panel.row.value() == panel.row_slider.value() == 2
-    assert panel.images[0].image is None
+    assert panel.images[0].image is not None
+    assert "row 4" in panel.status.text()
     assert not panel.use_buttons[1].isEnabled()
+    panel.run_button.click()
+    assert tried[-1]["row"] == 2
+    panel.show_result(compare_stripes(tried[-1], lambda *_: np.full((30, 1, 31), .75)))
+    assert panel.use_buttons[1].isEnabled()
+    np.testing.assert_allclose(panel.images[0].image, .75)
     panel.set_source((30, 2, 31))
+    assert panel.images[0].image is None
     assert panel.row_slider.maximum() == 1
     assert panel.row.value() == panel.row_slider.value() == 1
     assert panel.projection.image is None

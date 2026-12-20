@@ -416,6 +416,7 @@ class StripePreviewPanel(QtWidgets.QWidget):
         self._shape = None
         self._loading = {}
         self._result = None
+        self.pending_edits = False
         self._busy = False
         self._slice_available = True
         self._projection_scale_y = 1
@@ -538,9 +539,9 @@ class StripePreviewPanel(QtWidgets.QWidget):
         layout.addWidget(self.status)
         self.row.valueChanged.connect(self._row_changed)
         self.row_slider.valueChanged.connect(self.row.setValue)
-        self.reconstruct.toggled.connect(lambda _: self.invalidate())
-        self.baseline.changed.connect(self.invalidate)
-        self.candidate.changed.connect(self.invalidate)
+        self.reconstruct.toggled.connect(self._edited)
+        self.baseline.changed.connect(self._edited)
+        self.candidate.changed.connect(self._edited)
         self.run_button.clicked.connect(self._request)
         self.view.currentIndexChanged.connect(self._render)
         self.show_original.toggled.connect(self._render)
@@ -588,7 +589,7 @@ class StripePreviewPanel(QtWidgets.QWidget):
 
     def set_recipe(self, method, params):
         self.candidate.set_selection(method, params)
-        self.invalidate()
+        self._edited()
 
     def set_capabilities(self, capabilities):
         self.baseline.set_capabilities(capabilities)
@@ -619,9 +620,23 @@ class StripePreviewPanel(QtWidgets.QWidget):
             )
         )
         for button in self.use_buttons:
-            button.setEnabled(ready and self._result is not None)
+            button.setEnabled(ready and self._result is not None and not self.pending_edits)
+
+    def _edited(self):
+        # Keep the displayed comparison, navigation and analysis intact until
+        # a replacement preview succeeds. Only reviewed settings can be used.
+        if not self.pending_edits:
+            self.pending_edits = True
+            if self._result is not None:
+                row = self._result["request"]["row"]
+                message = f"Settings changed. Showing the last preview for row {row}."
+            else:
+                message = "Settings changed."
+            self.status.setText(message + " Run Preview to update.")
+        self.set_busy(self._busy)
 
     def invalidate(self, message=None):
+        self.pending_edits = False
         self._result = None
         self.status.setText(message or "Settings changed. Run a preview to compare these settings.")
         self.metrics.clear()
@@ -648,7 +663,8 @@ class StripePreviewPanel(QtWidgets.QWidget):
         with QtCore.QSignalBlocker(self.row_slider):
             self.row_slider.setValue(value)
         self._row_label()
-        self.invalidate()
+        if not self.pending_edits:
+            self._edited()
 
     def _clicked(self, event):
         if self._busy or self._shape is None or self.projection.image is None:
@@ -675,12 +691,13 @@ class StripePreviewPanel(QtWidgets.QWidget):
         )
 
     def _apply(self, side):
-        if self._result is not None:
+        if self._result is not None and not self.pending_edits:
             label, params = self._result["request"][side]
             self.applyRequested.emit(label, deepcopy(params))
 
     def show_result(self, result):
         self._result = result
+        self.pending_edits = False
         self.edit_settings.setChecked(False)
         self.status.setText(
             f"Prepared row {result['request']['row']} · {result['input'].shape[0]} angles"

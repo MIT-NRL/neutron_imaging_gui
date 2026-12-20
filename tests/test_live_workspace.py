@@ -798,6 +798,38 @@ class LiveWorkspaceTests(unittest.TestCase):
         r.next.click()
         self.assertEqual(w.stage, "Geometry")
 
+    def test_stripe_drag_does_not_load_input_until_preview(self):
+        w = self.window
+        w.add_source_paths("white", [self.write("white.tif", 100)])
+        w.add_source_paths("projections", [
+            self.write(f"p{i}.tif", 40+i, description=f"RotationAngle:{i * 25}") for i in range(6)
+        ])
+        w.binning_x.setValue(1)
+        w.binning_y.setValue(1)
+        w.set_stage("Prepare", "Tomography")
+        w.ring_combo.setCurrentText("Sorting")
+        review = w.prepare_review
+        review.tabs.setCurrentIndex(review.tab_index["stripe"])
+        panel = review.stripes
+        with mock.patch.object(review, "_preview") as preview:
+            # Even the initial timer may expire while the user holds the slider.
+            self.assertTrue(review.input_timer.isActive())
+            panel.row_slider.setSliderDown(True)
+            review.input_timer.stop()
+            review._load_input()
+            for row in (3, 7, 11):
+                panel.row_slider.setValue(row)
+                self.assertFalse(review.input_timer.isActive())
+            panel.row_slider.setSliderDown(False)
+            review._schedule_input()
+            self.assertFalse(review.input_timer.isActive())
+            review._load_input()
+            preview.assert_not_called()
+            self.assertTrue(panel.run_button.isEnabled(), (panel._shape, w.live_status.text()))
+            review.check_button.click()
+            preview.assert_called_once()
+            self.assertEqual(panel.row.value(), 11)
+
     def test_ram_summary_reuses_dose_after_skipping_stripes(self):
         w = self.window
         w.add_source_paths("white", [self.write("white.tif", 100)])
@@ -3698,7 +3730,15 @@ class LiveWorkspaceTests(unittest.TestCase):
             self.app.processEvents()
             self.assertFalse(w.jobs_toggle.isChecked())
             self.assertEqual(w.live_progress.value(), 25)
+            with mock.patch("neutron_imaging_gui.stage_progress.time") as clock:
+                clock.monotonic.side_effect = [10, 12]
+                clock.time.return_value = 1750000000
+                w._task_progress((.25, "Denoising projection 1/21 · 20 Rayon threads"))
+                w._task_progress((.25, "Denoising projection 3/21 · 20 Rayon threads"))
+                self.assertIn("about 18 s", w.live_progress.toolTip())
+                self.assertIn("Estimated completion", w.live_progress.toolTip())
             w._task_progress(("samples", 1, 5, "Loading"))
+            self.assertNotIn("Estimated completion", w.live_progress.toolTip())
             self.assertEqual(w.live_progress.value(), 25)
             w._task_progress(("samples", 5, 5, "Saving"))
             self.assertEqual(w.live_progress.value(), 99)

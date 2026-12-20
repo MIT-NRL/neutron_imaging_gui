@@ -32,6 +32,7 @@ from .reconstruction_comparison import (
     ReconstructionComparison,
 )
 from .volume_checkpoint import CROP_STAGE_PREFIX, POSTPROCESS_STAGE_PREFIX, delete_volume_checkpoint, is_volume_stage
+from .stage_progress import StageProgressBar
 from .stage_browser import STAGE_TITLES, stage_title
 from .rigid_alignment_dialog import RigidAlignmentDialog, has_pitch, summary as rigid_summary
 from .workspace import STAGES, WorkspaceWindow, button, combo, decimal, form_group, integer, label
@@ -39,6 +40,9 @@ from .workspace_model import (
     DENOISE_CODES, GPU_BM3D_LABEL, GPU_VO_LABEL, RADIOGRAPHY_PROCESS_STEPS,
     number_reconstruction_variants,
 )
+
+
+_PROGRESS_NOTE = "Overall progress. Iterations refer to the current block."
 
 
 class _TaskSignals(QtCore.QObject):
@@ -883,7 +887,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.live_status.setTextFormat(QtCore.Qt.PlainText)
         self.live_status.setWordWrap(False)
         self.live_status.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
-        self.live_progress = QtWidgets.QProgressBar()
+        self.live_progress = StageProgressBar()
         self.live_progress.setRange(0, 100)
         self.cancel_live_button = button("Cancel operation", self.cancel_live_operation)
         self.cancel_live_button.setEnabled(False)
@@ -919,7 +923,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             (self.apply_ram_suggestion, "Use the estimated RAM for this reconstruction."),
             (self.running_slices_button, "Inspect slices from completed blocks."),
             (self.cancel_live_button, "Stop the foreground operation at a safe point."),
-            (self.live_progress, "Overall progress. Iterations refer to the current block."),
+            (self.live_progress, _PROGRESS_NOTE),
             (self.jobs_toggle, "Show or hide job details and the activity log."),
         ):
             control.setToolTip(tip)
@@ -2700,6 +2704,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.live_status.setText(title)
         self.live_progress.setRange(0, 0)
         self.live_progress.reset()
+        self.live_progress.clear_timing(_PROGRESS_NOTE)
         # Keep the operator's drawer and splitter positions throughout the job.
         self.live_progress.setFormat("%p%")
         if show_activity:
@@ -2725,6 +2730,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             # Writes and result handoff can outlast the last counted step.
             value = min(99, max(0, int(fraction * 100)))
             self.live_progress.setValue(max(self.live_progress.value(), value))
+        if self._live_task is not None and not self._live_task.cancel.is_set():
+            self.live_progress.report(message, fraction=fraction, note=_PROGRESS_NOTE)
         self.live_status.setText(message)
 
     @QtCore.Slot(object, object)
@@ -2737,6 +2744,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._live_task = self._live_done = self._live_on_finished = None
         self.live_progress.setRange(0, 100)
         self.live_progress.reset()
+        self.live_progress.clear_timing(_PROGRESS_NOTE)
         if error is not None:
             message = f"{'Cancelled' if cancelled else 'Operation failed'}: {error}"
             if isinstance(error, MemoryError) and not cancelled:
@@ -2772,6 +2780,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
     def cancel_live_operation(self):
         if self._live_task is not None and self._live_task.cancellable:
             self._live_task.cancel.set()
+            self.live_progress.clear_timing(_PROGRESS_NOTE)
             self.live_status.setText("Cancellation requested; finishing the current block…")
 
     def choose_dataset_folder(self):
@@ -5992,7 +6001,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         known = measured or self._job_terminal(job["status"])
         bar.setRange(0, 100 if known else 0)
         bar.setValue(100 if complete else min(99, job.get("progress", 0)))
-        bar.setToolTip(measured.get("message", "") if measured else "")
+        message = measured.get("message", "") if measured else ""
+        if self._job_terminal(job["status"]):
+            bar.clear_timing(message)
+        else:
+            bar.report(message, fraction=(measured or {}).get("fraction"), source=id(job), note=message)
 
     def _show_job_progress(self):
         """Keep the running job visible even when the jobs drawer is collapsed."""
@@ -6004,6 +6017,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 self.live_progress.setFormat("%p%")
                 self.live_progress.setRange(0, 100)
                 self.live_progress.reset()
+                self.live_progress.clear_timing(_PROGRESS_NOTE)
                 self.live_status.setText("Tomography jobs continue in the background.")
             return
         row = self.job_table.currentRow()
@@ -6017,6 +6031,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 self.live_progress.setFormat("%p%")
                 self.live_progress.setRange(0, 100)
                 self.live_progress.reset()
+                self.live_progress.clear_timing(_PROGRESS_NOTE)
                 if self._dataset is not None and self._dataset.volume is None:
                     self.volume_panel.empty_label.setText("Run a reconstruction to display its volume.")
                 if any(j is previous for j in self.jobs):
@@ -6046,6 +6061,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.live_progress.setValue(value)
             self.live_progress.setFormat(f"{value / 10:.1f}%")
         message = (telemetry or {}).get("message") or job["status"]
+        self.live_progress.report(
+            message, fraction=(telemetry or {}).get("fraction"), source=id(job), note=_PROGRESS_NOTE
+        )
         self.live_status.setText(f"{job['name']} · {message}")
         if (self.stage == "Run" and job.get("stage") != "prepare"
                 and job["record"].get("run_dir") == self._real_run_dir):

@@ -461,12 +461,16 @@ class PreparePreviewInputs:
             roi = self.prep["dose_roi"]
             if row < 0:
                 row = (roi[0] + roi[1] - 1) // 2 if roi else self.frame_shape[0] // 2
+            cache_row = False
             if dose:
                 saved = self._flat_checkpoint()
             elif outlier_options(self.prep["normalized_outliers"])["enabled"]:
                 saved = self._checkpoint("filtered", _STRIPE_INPUT_OPTIONS)
+                cache_row = True
             else:
                 saved = self._checkpoint("normalized", _NORMALIZATION_OPTIONS)
+                # A flat-only fallback is for display, not the A/B row cache.
+                cache_row = saved is not None
                 if saved is None and roi is None:
                     saved = self._flat_checkpoint()
             if role == "sinogram" and saved is not None:
@@ -474,7 +478,13 @@ class PreparePreviewInputs:
                     raise ValueError("Choose a row inside the prepared detector.")
                 self._require_preview_memory(len(self.files) * self.frame_shape[1] * 4 + 32 * _MIB,
                                              "Input sinogram")
-                image = np.asarray(saved["projections"][:, row, :], np.float32)
+                if cache_row:
+                    image = self._array(
+                        ("sinogram", row, row + 1),
+                        lambda: np.asarray(saved["projections"][:, row:row + 1, :], np.float32),
+                    )[:, 0]
+                else:
+                    image = np.asarray(saved["projections"][:, row, :], np.float32)
                 return image, f"Detector row {row}", True, note
             if role == "sinogram":
                 note = "Showing one projection. Preview reads the selected row across all angles."

@@ -1008,7 +1008,7 @@ class PrepareReview:
         self.input_timer.setInterval(120)
         self.input_timer.timeout.connect(self._load_input)
         w.crop_frame.valueChanged.connect(self._schedule_input)
-        for control in (self.frames.index, self.frames.dose_row, self.stripes.row):
+        for control in (self.frames.index, self.frames.dose_row):
             control.valueChanged.connect(self._schedule_input)
         self.frames.role.currentIndexChanged.connect(self._schedule_input)
         self.browser.index.valueChanged.connect(self._remember_projection)
@@ -1849,6 +1849,7 @@ class PrepareReview:
             and bool(sources["white"])
         ):
             self._prime_stripes()
+            self.check_button.setEnabled(self.stripes.run_button.isEnabled())
         if self.dose_editor is not None:
             if self._editor_key != self.signature:
                 self._close_dose()
@@ -2171,6 +2172,13 @@ class PrepareReview:
             self.input_timer.stop()
             self._input_key = None
             return
+        # A stripe input spans every angle. Prime the initial view once, then
+        # leave row selection and A/B edits local until explicit Preview.
+        if section == "stripe" and (
+            self.stripes.pending_edits or self.stripes.images[0].image is not None
+        ):
+            self.input_timer.stop()
+            return
         key = self.signature, self._input_selection(), self.partial_path, w.processing_resources.ram
         if key != self._input_key and w._live_task is None:
             self._input_key = key
@@ -2185,6 +2193,10 @@ class PrepareReview:
             return
         section, index, role, row = self._input_selection()
         key = self._input_key
+        if section == "stripe" and (
+            self.stripes.pending_edits or self.stripes.row_slider.isSliderDown()
+        ):
+            return
         if section == "crop":
             self._load_crop(index, key)
             return

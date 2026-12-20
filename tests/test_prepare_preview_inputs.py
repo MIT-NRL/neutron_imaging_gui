@@ -392,7 +392,9 @@ class PreparePreviewInputsTests(unittest.TestCase):
         with patch.object(source, "_raw", side_effect=AssertionError("unexpected raw read")):
             row, _, sinogram, _ = source.step_input("stripe", 2, "sinogram", 3, None, Event())
             self.assertTrue(sinogram)
-            np.testing.assert_array_equal(row, source.sinogram_rows(3, 4)[:, 0])
+            cached = source.sinogram_rows(3, 4)[:, 0]
+            self.assertTrue(np.shares_memory(row, cached))
+            np.testing.assert_array_equal(row, cached)
             ram = {"indices": [1, 4], "projections": np.full((2, *source.frame_shape), .123),
                    "row_offset": 0}
             image, label, _, _ = source.step_input("normalized_outliers", 4, "projection", -1,
