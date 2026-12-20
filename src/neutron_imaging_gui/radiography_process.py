@@ -347,7 +347,7 @@ class RadiographyProcess:
         self.preview_step.setProperty("primary", False)
         self.preview_step.setToolTip("Run through this step for the selected group or reference.")
         self.preview_step.clicked.connect(self._preview)
-        self.process_step = QtWidgets.QPushButton("Process all", self.page)
+        self.process_step = QtWidgets.QPushButton("Process step", self.page)
         self.process_step.setProperty("primary", True)
         self.process_step.setToolTip("Process every sample and stay here to inspect the results.")
         self.process_step.clicked.connect(self._process_step)
@@ -916,7 +916,7 @@ class RadiographyProcess:
                 self.source.setCurrentIndex(max(0, self.source.findData(previous)))
         enabled = bool(self.selected_files()[1]) and not self._busy
         self.source.setEnabled(enabled)
-        self.process_step.setText("Reprocess" if stage in self.processed else "Process all")
+        self.process_step.setText("Reprocess" if stage in self.processed else "Process step")
         self.next_step.setEnabled(enabled and (summary or not guided or skipped or stage in self.completed or stage in self.processed))
         unavailable = self._unavailable_reason(stage)
         self.preview_step.setEnabled(enabled and not unavailable)
@@ -1225,7 +1225,7 @@ class RadiographyProcess:
                                            input_only=True, message="ROI changed · preview or process all."),)
             self._visible_comparison = None
         self.canvases[1].hide()
-        self.status.setText("ROI changed · Preview step for this sample or Process all for the trend.")
+        self.status.setText("ROI changed · Preview step for this sample or Process step for the trend.")
         self.next_step.setEnabled(self.mode.currentIndex() != 0 or self._skipped("dose"))
         self.window.stage_docks.sync_process_actions()
 

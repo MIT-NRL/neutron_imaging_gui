@@ -12,6 +12,23 @@ _NAME = re.compile(r"[A-Za-z0-9_.-]+")
 _GPU_GRES = re.compile(r"(?:^|,)\s*gpu(?::([A-Za-z0-9_.-]+))?:(\d+)(?=$|[,(\s])")
 
 
+# Slurm GRES names do not usually include memory. Use nominal decimal GB
+# converted to bytes, taking the smaller variant for ambiguous model names.
+# https://docs.nvidia.com/reference-architectures/hgx-ai-factory-h100-h200-b200/components
+_GPU_GB = {
+    "l4": 24, "l40s": 48, "a100": 40, "h100": 80, "h200": 141,
+    "b200": 180, "b300": 270, "rtx_pro_6000": 96,
+}
+
+
+def gpu_memory_bytes(model):
+    """Nominal capacity for known models or explicit sizes such as 3g.135gb."""
+    model = model.lower()
+    size = re.search(r"(?:^|[._-])([1-9][0-9]{0,3})gb$", model)
+    gb = int(size[1]) if size else _GPU_GB.get(model)
+    return gb * 10**9 if gb else None
+
+
 @dataclass(frozen=True)
 class _Node:
     partition: str
@@ -45,6 +62,12 @@ class ClusterResources:
 
     def gpu_types(self, partition):
         return tuple(sorted(self.gpu_counts(partition), key=str.casefold))
+
+    def planning_vram(self, partition, selected_types, count):
+        """Budget one device, even if the job requests several GPUs."""
+        models = self.eligible_gpu_types(partition, selected_types, count)
+        sizes = [gpu_memory_bytes(model) for model in models]
+        return min(sizes) if sizes and all(sizes) else None
 
     def eligible_gpu_types(self, partition, selected_types, count):
         """Return allowed types that can provide the full GPU count on one node."""
@@ -186,6 +209,10 @@ class ClusterResourceControls(QtCore.QObject):
         for name in sorted(counts.keys() | self._selected, key=str.casefold):
             title = name if name in counts else f"{name} (not listed)"
             tip = f"Up to {counts[name]} configured per node" if name in counts else "Saved type."
+            capacity = gpu_memory_bytes(name)
+            if capacity:
+                title += f" · {capacity / 10**9:g} GB"
+                tip += ". Estimated memory per GPU."
             self._checks[name] = self._check_box(title, name, name in self._selected, tip)
         if not counts:
             unavailable = self._menu.addAction("No GPU types listed for this partition")
@@ -219,3 +246,133 @@ class ClusterResourceControls(QtCore.QObject):
         self.gpu_menu.setText(text)
         note = f"Allowed GPU types: {', '.join(selected)}." if selected else "Allow any listed GPU type."
         self.gpu_menu.setToolTip(note + " When several qualify, compare estimated Slurm start times.")
+
+
+@dataclass(frozen=True)
+class GPUCount:
+    total: int
+    free: int | None
+    max_on_node: int | None
+
+
+def _gpu_counts(field):
+    counts = {}
+    for name, quantity in _GPU_GRES.findall(field):
+        counts[name] = counts.get(name, 0) + int(quantity)
+    return counts
+
+
+def parse_gpu_availability(output):
+    """Count unallocated devices on unflagged idle/mixed nodes per partition."""
+    counts = {}
+    seen = set()
+    for line in output.splitlines():
+        fields = [field.strip() for field in line.split("|")]
+        if len(fields) != 5:
+            continue
+        partitions, node, configured, allocated, state = fields
+        devices = _gpu_counts(configured)
+        used = _gpu_counts(allocated)
+        for partition in partitions.split(","):
+            partition = partition.strip().removesuffix("*")
+            if not partition or not node or (partition, node) in seen:
+                continue
+            seen.add((partition, node))
+            for model, total in devices.items():
+                if not total:
+                    continue
+                # Never infer free devices from an absent or ambiguous usage count.
+                taken = used.get(model)
+                if taken is None and len(devices) == 1:
+                    taken = used.get("")
+                key = partition, model or "Untyped"
+                previous = counts.get(key, GPUCount(0, 0, 0))
+                if state.lower() not in {"idle", "mixed"}:
+                    taken = total
+                if previous.free is None or taken is None or taken > total:
+                    counts[key] = GPUCount(previous.total + total, None, None)
+                else:
+                    free = total - taken
+                    counts[key] = GPUCount(previous.total + total, previous.free + free,
+                                           max(previous.max_on_node, free))
+    return counts
+
+
+def query_gpu_availability(timeout=8):
+    """Read a single scheduler snapshot without changing the submission options."""
+    try:
+        result = subprocess.run(
+            ["sinfo", "-N", "-h", "-O",
+             "PartitionName:64|,NodeList:64|,Gres:256|,GresUsed:256|,StateLong:64"],
+            check=True, capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Slurm GPU availability query timed out.") from exc
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError((exc.stderr or "").strip() or "Slurm GPU query failed.") from exc
+    except FileNotFoundError as exc:
+        raise RuntimeError("GPU availability requires Slurm sinfo.") from exc
+    return parse_gpu_availability(result.stdout)
+
+
+class GPUAvailabilityDialog(QtWidgets.QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("GPU availability")
+        layout = QtWidgets.QVBoxLayout(self)
+        self.status = QtWidgets.QLabel()
+        self.status.setTextFormat(QtCore.Qt.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.table = QtWidgets.QTableWidget()
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
+        self.table.verticalHeader().hide()
+        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self.table.horizontalHeader().setMinimumSectionSize(145)
+        layout.addWidget(self.table)
+        note = QtWidgets.QLabel(
+            "Free counts include only unallocated GPUs on unflagged idle or mixed nodes. "
+            "Partitions can share nodes. CPU, RAM and queue limits may still delay a job. "
+            "Hover over a count to see the most free on one node."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        buttons.rejected.connect(self.close)
+        self.refresh = buttons.addButton("Refresh", QtWidgets.QDialogButtonBox.ActionRole)
+        layout.addWidget(buttons)
+        self.resize(640, 520)
+
+    def show_counts(self, counts, error):
+        self.refresh.setEnabled(True)
+        self.table.clear()
+        self.table.setVisible(bool(counts))
+        if not counts:
+            self.status.setText(str(error or "Slurm reported no GPU nodes."))
+            return
+        stamp = QtCore.QDateTime.currentDateTime().toString("hh:mm:ss t")
+        self.status.setText(f"Free / total GPUs by partition · {stamp}")
+        partitions = sorted({partition for partition, _ in counts})
+        models = sorted({model for _, model in counts}, key=str.casefold)
+        self.table.setColumnCount(len(partitions) + 1)
+        self.table.setHorizontalHeaderLabels(["GPU type", *partitions])
+        self.table.setRowCount(len(models))
+        for row, model in enumerate(models):
+            title = f"{model} (MIG)" if re.fullmatch(r"\d+g\.\d+gb", model) else model
+            self.table.setItem(row, 0, QtWidgets.QTableWidgetItem(title))
+            for col, partition in enumerate(partitions, 1):
+                count = counts.get((partition, model))
+                item = QtWidgets.QTableWidgetItem("—")
+                item.setTextAlignment(QtCore.Qt.AlignCenter)
+                if count is not None:
+                    free = "?" if count.free is None else str(count.free)
+                    item.setText(f"{free} / {count.total}")
+                    item.setToolTip("Slurm did not report usage for every node."
+                                    if count.free is None else
+                                    f"Most free on one node: {count.max_on_node}")
+                    if count.free:
+                        font = item.font()
+                        font.setBold(True)
+                        item.setFont(font)
+                self.table.setItem(row, col, item)

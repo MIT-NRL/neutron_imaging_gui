@@ -30,6 +30,69 @@ def footprint(shape, indices, rows):
     return 20*plane + 2*output + 128*1024**2, output
 
 
+def preparation_ram_estimate(recipe, native_shape, cpus):
+    """Plan a disk-backed run without applying the GUI node's allocation limits."""
+    from math import ceil
+    from neutron_imaging_tools.preparation_memory import (
+        GIB, MIB, REFERENCE_ROWS, preparation_working_bytes,
+    )
+    from neutron_imaging_tools.workflow_runner import PROJECTION_CHUNK_ROWS, _geometry, _selected
+
+    _, shape = _geometry(recipe, native_shape)
+    height, width = shape
+    count = len(_selected(recipe)[0])
+    workers = min(cpus, count, 32)  # _frame_workers default cap
+    prep = recipe["preparation"]
+    stages = {}
+
+    def stage(name, operation, concurrency=1, shared=0, **options):
+        per_worker = preparation_working_bytes(operation, shape, **options)
+        stages[name] = (shared + per_worker, shared + concurrency * per_worker)
+
+    refs = recipe["input"]
+    params = prep["reference_params"]
+    halo = max(params.get("local_window", 5) // 2, params.get("edge_guard_size", 11) // 2 + 1)
+    # Native TIFF decode is shared across the reference tile workers.
+    stage("Merge", "references", min(cpus, 32, ceil(height / REFERENCE_ROWS)),
+          shared=8 * int(np.prod(native_shape)), reference_halo=halo,
+          reference_count=max(len(refs["white_files"]), len(refs["dark_files"])),
+          reference_stride=params.get("noise_sample_stride", 8),
+          reference_calibration=prep["reference_method"] == "mad_adaptive")
+    if prep["outliers"]["enabled"]:
+        stage("Raw outliers", "raw_filter", workers, source_shape=native_shape,
+              shared=8 * height * width)
+    if prep.get("white_alignment"):
+        stage("Align", "white_alignment", source_shape=native_shape)
+    stage("Normalize", "normalized", workers, shared=8 * height * width,
+          source_shape=native_shape, dose_roi=prep["dose_roi"])
+    if prep["normalized_outliers"]["enabled"]:
+        stage("Transmission outliers", "transmission_filter", workers)
+    ring = prep["ring_method"]
+    if ring != "none":
+        row = preparation_working_bytes("striped", shape, angle_count=count, stripe_method=ring)
+        if ring in ("bm3d", "fourier_svd"):
+            row += 192 * MIB + 8 * count * width  # isolated backend and transfers
+        block = min(height, PROJECTION_CHUNK_ROWS)
+        parallel = 1 if ring in ("bm3d", "fourier_svd", "vo_gpu") else min(cpus, block)
+        storage = (16 if ring == "vo_gpu" else 4) * count * width
+        stages["Stripes"] = (row + storage, row * parallel + storage * block)
+    method = prep["denoise"]
+    if method != "none":
+        parallel = 1 if method in ("bm3d_cpu", "bm3d_gpu") else min(cpus, count)
+        stage("Denoise", "preprocessed", parallel, denoise_method=method)
+    stage("Attenuation", "attenuation", workers)
+
+    # Stages run sequentially. Allow 1 GiB for the process and leave a quarter
+    # of the remaining allocation free, as the backend's worker planner does.
+    peak = max(stages, key=lambda name: stages[name][1])
+    return {
+        "shape": (count, height, width),
+        "single_gib": 1 + ceil(max(one for one, _ in stages.values()) * 4 / (3 * GIB)),
+        "suggested_gib": 1 + ceil(stages[peak][1] * 4 / (3 * GIB)),
+        "peak": peak,
+    }
+
+
 def full_ram_stage(recipe, through, previous, progress, cancel):
     """Use production kernels and retain their verified outputs until Attenuation."""
     from neutron_imaging_tools.ram_preparation import RamPreparation

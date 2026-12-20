@@ -25,7 +25,10 @@ from .processing import (RADIOGRAPHY_OUTPUTS, ReductionConfig, discover_tiffs,
                          normalize_radiographs, run_reduction)
 from .preparation_runs import preparation_directory
 from .radiography_settings import MERGE_METHODS, encode_settings, load_settings
-from .cluster_resources import ClusterResources, ClusterResourceControls, discover_cluster_resources
+from .cluster_resources import (
+    ClusterResources, ClusterResourceControls, GPUAvailabilityDialog,
+    discover_cluster_resources, query_gpu_availability,
+)
 from .reconstruction_plan import GIB, deskew_bounds, local_gpu_free_bytes, plan_reconstruction
 from .reconstruction_comparison import (
     ITERATIONS_TIP, PADDING_TIP, PRECONDITIONERS, PRECONDITIONER_TIP, TV_BETA_TIP, TV_DELTA_TIP, TV_TIP,
@@ -767,6 +770,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
         group, form = form_group("Scheduler / executable")
         self.scheduler_group = group
+        self._advanced_resources = self.resource_panel.parentWidget()
+        self._scheduler_budget = QtWidgets.QVBoxLayout()
         self.cluster_resources = ClusterResourceControls(self)
         self.cluster_resources.set_selection(None)
         self.partition_edit = self.cluster_resources.partition.lineEdit()
@@ -779,9 +784,15 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             ("Python executable", self.python_edit),
         ):
             form.addRow(title, widget)
+        form.insertRow(2, self._scheduler_budget)
         self.cluster_note = label("", muted=True)
+        self._availability_task = None
+        self.availability_dialog = GPUAvailabilityDialog(self)
+        self.availability_dialog.refresh.clicked.connect(self._check_gpu_availability)
+        self.gpu_availability = button("GPU availability…", self._check_gpu_availability)
         self.cluster_refresh = button("Refresh partitions and GPUs", self._discover_cluster_resources)
         form.addRow(self.cluster_note)
+        form.addRow(self.gpu_availability)
         form.addRow(self.cluster_refresh)
         self.cluster_resources.changed.connect(self._cluster_selection_changed)
         self.prepare_cluster_controls = []
@@ -849,8 +860,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         form.addRow("Slices per chunk", self.chunk_spin)
         form.addRow("Padding per side", self.padding_spin)
         self.cluster_vram_spin = decimal(0, 0, 1024, decimals=1, suffix=" GiB")
-        self.cluster_vram_spin.setSpecialValueText("Unknown")
-        form.addRow("Available per cluster GPU", self.cluster_vram_spin)
+        self.cluster_vram_spin.setSpecialValueText("Auto")
+        self.cluster_vram_spin.setToolTip(
+            "Auto uses the smallest eligible GPU's estimated capacity. "
+            "Enter a per-GPU budget to override it, or set zero to restore Auto."
+        )
+        form.addRow("VRAM per GPU (GiB)", self.cluster_vram_spin)
         self.cluster_vram_label = form.labelForField(self.cluster_vram_spin)
         self.slab_rate_spin = decimal(0, 0, 86400, decimals=3, suffix=" s")
         self.slab_rate_spin.setSpecialValueText("Unknown")
@@ -1740,6 +1755,13 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if real and not preparation_current:
             self.run_geometry_label.setText("Finish preprocessing to confirm geometry.")
             self.reconstruction_comparison.geometry_summary.setText(self.run_geometry_label.text())
+        # Keep one set of bound controls for the session, planner and Slurm.
+        cluster = real and self.target_combo.currentText() == "Cluster"
+        budget = self._scheduler_budget if cluster else self._advanced_resources.layout()
+        if budget.indexOf(self.resource_panel) < 0:
+            budget.addWidget(self.resource_panel)
+            self.resource_panel.setVisible(cluster or self._advanced_resources.isChecked())
+        self._advanced_resources.setVisible(not cluster)
         self.profile_combo.setVisible(not real)
         self.execution_form.labelForField(self.profile_combo).setVisible(not real)
         self.backend_hint.setVisible(real)
@@ -1938,7 +1960,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         ):
             widget.setToolTip(tip if preparation_current else "Finish preprocessing first.")
         active_run = self._run_in_progress(self._real_run_dir)
-        self.simulate_button.setText("Reconstruction queued or running" if active_run else "Run reconstruction")
+        self.simulate_button.setText(
+            "Reconstruction queued or running" if active_run else
+            "Submit cluster reconstruction" if cluster else "Run local reconstruction"
+        )
         self.scheduler_group.setVisible(self.target_combo.currentText() == "Cluster")
         self.recon_output_crop_button.setEnabled(prepared and not busy)
         cluster_without_gpu = self.target_combo.currentText() == "Cluster" and self.gpu_spin.value() < 1
@@ -2119,6 +2144,25 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if (self._live_ready and not self.session["demo"] and self.stage == "Run"
                 and self.target_combo.currentText() == "Cluster" and not self._cluster_discovered):
             self._discover_cluster_resources()
+
+    def _check_gpu_availability(self):
+        dialog = self.availability_dialog
+        dialog.show()
+        dialog.raise_()
+        if self._availability_task is not None:
+            return
+        dialog.refresh.setEnabled(False)
+        dialog.status.setText("Checking GPU availability with Slurm…")
+        dialog.table.hide()
+        self._availability_task = _Task(lambda _p, _c: query_gpu_availability())
+        self._availability_task.signals.finished.connect(self._gpu_availability_result)
+        self._load_pool.start(self._availability_task)
+
+    @QtCore.Slot(object, object)
+    def _gpu_availability_result(self, counts, error):
+        self._availability_task = None
+        if not self._closing:
+            self.availability_dialog.show_counts(counts, error)
 
     def _discover_cluster_resources(self):
         if self._cluster_task is not None:
@@ -5775,6 +5819,16 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 self.slab_plan_note.setText(str(exc))
                 return
         gpu = self._local_vram_bytes if local else self.cluster_vram_spin.value() * GIB or None
+        models = self.cluster_resources.gpu_types()
+        automatic = not local and not gpu
+        if automatic:
+            try:
+                gpu = self._cluster_inventory.planning_vram(
+                    self.cluster_resources.partition_name(), models, self.gpu_spin.value()
+                )
+            except ValueError as exc:
+                self.slab_plan_note.setText(str(exc))
+                return
         roll = self.roll_spin.value() if self.correction_combo.currentText() != "Resample projections" else 0
         fit = self.session["geometry"].get("rigid_alignment")
         if fit:
@@ -5784,7 +5838,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         method = self.method_combo.currentText()
         padding = self.padding_spin.value()
         timing_key = (self._real_run_dir, local, shape, roll, method, self.iteration_spin.value(),
-                      self.tv_enabled.isChecked(), padding, self.partition_edit.text(), self.gpu_spin.value())
+                      self.tv_enabled.isChecked(), padding, self.partition_edit.text(), self.gpu_spin.value(), models if not local else ())
         if self._slab_timing_key != timing_key:
             with QtCore.QSignalBlocker(self.slab_rate_spin):
                 self.slab_rate_spin.setValue(0)
@@ -5804,6 +5858,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         saved_y, saved_x = (crop[1] - crop[0], crop[3] - crop[2]) if crop_valid else (width, width)
         redo = min(chunk, depth)
         gpu_budget = f"{gpu/GIB:.1f} GiB {'free locally' if local else 'cluster budget'}" if gpu else "unknown"
+        if automatic and gpu:
+            gpu_budget = f"{gpu/GIB:.1f} GiB estimated per GPU · smallest eligible model"
         lines = [
             f"Save {depth} × {saved_y} × {saved_x} voxels · {depth * saved_y * saved_x * 4/GIB:.2f} GiB uncompressed",
             f"Recommended RAM · {self._ram_suggestion} GiB",
@@ -6009,7 +6065,18 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     def _show_job_progress(self):
         """Keep the running job visible even when the jobs drawer is collapsed."""
-        if self._live_task is not None or self.session["demo"]:
+        if self.session["demo"]:
+            return
+        background = self.mode == "Tomography" and any(
+            not self._job_terminal(job["status"]) for job in self.jobs
+        )
+        self.cancel_live_button.setToolTip(
+            "This job runs in the background. Open Jobs / Activity, select the job, "
+            "then click Cancel selected job."
+            if background and not self.cancel_live_button.isEnabled()
+            else "Stop the foreground operation at a safe point."
+        )
+        if self._live_task is not None:
             return
         if self.mode != "Tomography":
             if getattr(self, "_showing_job", None) is not None:

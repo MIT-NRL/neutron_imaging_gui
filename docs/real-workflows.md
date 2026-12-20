@@ -114,11 +114,31 @@ retain their original provenance.
 
 ### Review preprocessing settings on a sample
 
-All **Tomography → Preprocessing** tabs stay visible. Use each tab’s checkbox in the right column to enable or disable the correction. **Skip** moves past an unchecked step without changing the recipe. Reference merging and normalization remain required.
+**Tomography → Preprocessing → Overview** lists the steps in order. Choose
+methods, enable corrections or open an individual step for detailed settings.
+To transfer settings between scans, use **Export settings…** on the first
+scan and **Import settings…** on the second. Check the detector crop and
+projection count. For native resolution set both bin sizes to 1. To include
+every projection set stride to 1 and limit to All. Changing binning or crop
+requires a new ROI if dose correction is enabled.
 
-When you reopen a project, jump directly to the step you want to work on.
-**Process all** runs any missing earlier steps using the saved settings.
-In **RAM** mode, review the final output folder on Summary before continuing to Geometry. In **Disk cache** mode, choose the folder and optional filtered projection cache on Dataset.
+**Process all steps** runs preparation locally through attenuation. For one
+Slurm job, set **Prepare on** to **Cluster** and select a shared disk cache.
+Review the partition, walltime, CPUs and memory before choosing **Submit all
+steps to cluster**. The job stops before geometry and reconstruction.
+Completed steps can be reused. Track the submission in **Jobs / Activity**.
+
+The RAM estimate uses the detector size, selected projections, enabled methods
+and requested CPUs. It shows a single-worker estimate and a suggested budget
+for parallel work. The suggestion allows 1 GiB for the process and leaves
+25% of the rest free. **Use … GiB** copies that value to the shared memory
+budget. These estimates cover host RAM for a disk-backed run. GPU memory,
+checkpoint storage, and extra memory for RAM-mode intermediates are separate.
+Actual usage varies. Lower budgets can reduce parallelism.
+
+**Start at Crop** starts the guided workflow. **Skip** moves past a disabled
+step. Reference merging and normalization remain required. **Process step**
+also runs missing earlier steps using the current settings.
 
 **RAM** loses unfinished results when you close the GUI. **Disk cache**
 retains completed steps across restarts. The GUI verifies the original TIFFs
@@ -128,14 +148,17 @@ step invalidates its result and the steps that depend on it.
 Each active step opens with its input in **Before**. The projection index
 follows the last projection you inspected. Dose opens on a single projection. Choose **Sinogram · all projections** for an across-angle comparison. Stripes shows a detector
 row across the scan when the upstream stack is available. Otherwise it
-shows one projection until you request the sinogram.show one projection until you request the sinogram.
+shows one projection until you request the sinogram.
 
-**Preview** tests the selected image or row in memory. **Process all** saves
+**Preview** tests the selected image or row in memory. **Process step** saves
 the step for the selected dataset and becomes **Reprocess**. **Continue**
 opens the following tab. Use **Browse saved** to inspect checkpoints.
-For a RAM subset, **Process scope** keeps only the trial in memory. With **Full scan**, work through the tabs or configure them and run the full preparation from **Summary**. Once the last enabled step is ready, **Continue · Geometry** verifies the full scan, saves the checkpoints and computes attenuation as needed. Closing a RAM session before this handoff discards the in-memory images. The cluster requires disk storage and access to the same run directory and sources.
+For a RAM subset, **Process scope** keeps only the trial in memory.
+With **Full scan**, save the preparation from **Overview** or **Attenuation**
+before closing the workspace. The cluster needs access to the same run
+directory and sources.
 
-| Tab | Preview | Process all |
+| Tab | Preview | Process step |
 | --- | --- | --- |
 | Merge | Compare the first white or dark exposure with the merged field. Click a pixel or enter x and y to inspect every exposure and the merged value. | Merge reference exposures separately, keeping projection angles distinct. |
 | Raw outliers | Compare a projection or merged reference before and after filtering. | Filter the references. With **Cache filtered projections for Normalize** cleared in Dataset, disk mode defers projection filtering to Normalize. |
@@ -151,7 +174,7 @@ The image and difference colormaps and scales can be changed after a comparison.
 
 Checks evaluate the full prepared detector for projection methods. Large images use a sampled display across the whole field, and the readout gives the sampling stride. The metrics still cover every prepared pixel. The reference trajectory uses the exact selected detector pixel. [iPod reference comparison](research/ipod-prepare-raw.png)
 
-On the native iPod crop (4,472 detector rows × 3,552 columns), a 1 GiB check displayed 1,491 × 1,184 samples covering the whole field. The raw outlier check counted 36,570 changed pixels and 54 remaining candidates, with 302 MiB peak process RSS. A selected-view dose check peaked at 591 MiB. Its first run took about 48 seconds with uncached white and dark merges. **Process all** on Merge saves those merges for subsequent checks. Timing depends on storage and reference settings.
+On the native iPod crop (4,472 detector rows × 3,552 columns), a 1 GiB check displayed 1,491 × 1,184 samples covering the whole field. The raw outlier check counted 36,570 changed pixels and 54 remaining candidates, with 302 MiB peak process RSS. A selected-view dose check peaked at 591 MiB. Its first run took about 48 seconds with uncached white and dark merges. **Process step** on Merge saves those merges for subsequent checks. Timing depends on storage and reference settings.
 
 On the binned iPod, the Dose tab displayed prepared row 75 across 96 selected projections and all 284 detector columns in about 1.1 seconds from saved pre-dose data. The illustrative ROI covers x=4–15 and y=4–15 in prepared detector pixels. The row plot samples the ROI's columns at row 75, outside the calibration rectangle. For this example its across-angle coefficient of variation rose from 9.58% to 18.17% after correction. An operator can use this independent row to decide whether the chosen reference patch tracks the background. [iPod dose sinogram](research/ipod-dose-sinogram.png)
 

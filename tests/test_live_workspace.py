@@ -124,7 +124,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.projection_stride.setValue(2)
         path = self.root / "transfer-settings.json"
         with mock.patch.object(QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(path), "")):
-            w.export_processing_settings()
+            w.prepare_review.save_settings.click()
         w.dirty = False
         w.new_workspace()
         w.set_stage("Dataset", "Tomography")
@@ -137,11 +137,20 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.import_dataset_folder(self.root / "second")
         self.wait_for_task()
         w.output_edit.setText(str(self.root / "new-output"))
+        w.stage_docks.continue_buttons["Dataset"].click()
+        self.assertEqual(w.stage, "Prepare")
+        self.assertIs(w.prepare_review.stack.currentWidget(), w.prepare_review.overview_page)
         with mock.patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(path), "")):
-            w.import_processing_settings()
+            w.prepare_review.load_settings.click()
         self.assertIsNone(w._dataset)
         self.assertEqual(len(w.session["sources"]["projections"]), 8)
-        w.prepare_real_dataset()
+        r = w.prepare_review
+        self.assertIs(r.stack.currentWidget(), r.overview_page)
+        self.assertIn("4 of 8 projections", r.scope.text())
+        self.assertEqual(w.output_edit.text(), str(self.root / "new-output"))
+        self.assertEqual(w.prepare_button.text(), "Process all steps")
+        self.assertFalse(w.prepare_button.isHidden())
+        w.prepare_button.click()
         self.wait_for_task()
         self.assertIsNotNone(w._dataset, w.live_status.text())
         self.assertEqual(w._dataset.shape, (4, 20, 24))
@@ -561,7 +570,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.set_stage("Prepare", "Tomography")
         r = w.prepare_review
         r.tabs.setCurrentIndex(r.tab_index["crop"])
-        self.assertEqual([r.tabs.tabData(i) for i in range(3)], ["crop", "merge", "raw"])
+        self.assertEqual([r.tabs.tabData(i) for i in range(4)], ["overview", "crop", "merge", "raw"])
         self.assertFalse(w.tomography_crop_group.isHidden())
         self.assertTrue(w.reference_merge_group.isHidden())
         self.assertTrue(w.raw_filter_group.isHidden())
@@ -594,6 +603,20 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.set_stage("Prepare", "Tomography")
         review = w.prepare_review
         self.assertIsInstance(review.tabs, QtWidgets.QTabBar)
+        self.assertEqual(review.tabs.tabText(0), "Overview")
+        self.assertEqual(review.tabs.currentIndex(), 0)
+        self.assertEqual(review.overview.topLevelItemCount(), review.tabs.count() - 2)
+        self.assertFalse(w.prepare_button.isEnabled())
+        review.overview_controls["raw"][0].click()
+        self.assertEqual(w.raw_filter_check.isChecked(), review.overview_controls["raw"][0].isChecked())
+        review.overview_controls["stripe"][0].setCurrentText("Sorting")
+        self.assertEqual(w.ring_combo.currentText(), "Sorting")
+        review.overview_controls["stripe"][0].setCurrentText("None")
+        review.step_next.click()
+        self.assertEqual(review.tabs.currentIndex(), review.tab_index["crop"])
+        review.tabs.setCurrentIndex(0)
+        review.overview.itemWidget(review.overview.topLevelItem(1), 3).click()
+        self.assertEqual(review.tabs.currentIndex(), review.tab_index["merge"])
         self.assertEqual(review.tabs.tabText(review.tabs.count() - 1), "Review")
         self.assertTrue(w.preprocess_inspector.isAncestorOf(review.frames.run))
         self.assertTrue(w.preprocess_inspector.isAncestorOf(review.stripes.run_button))
@@ -901,7 +924,7 @@ class LiveWorkspaceTests(unittest.TestCase):
 
         before(40)
         self.assertEqual(r.check_button.text(), "Preview")
-        self.assertEqual(r.step_button.text(), "Process all")
+        self.assertEqual(r.step_button.text(), "Process step")
         self.assertEqual(r.step_next.text(), "Continue")
         r.step_button.click()
         self.wait_for_task()
@@ -2038,6 +2061,27 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.window.prepare_gpu_spin.setValue(1)
         branch = self.root / "cluster-prepared"
         self.window.output_edit.setText(str(branch))
+        w = self.window
+        w.set_stage("Prepare", "Tomography")
+        r = w.prepare_review
+        r.tabs.setCurrentIndex(r.tab_index["overview"])
+        self.assertFalse(w.preparation_action_group.isHidden())
+        self.assertEqual(w.prepare_button.text(), "Submit all steps to cluster")
+        w.processing_resources.storage.setCurrentText("RAM")
+        w.processing_resources.scope.setCurrentText("Representative views")
+        self.assertFalse(w.prepare_button.isEnabled())
+        self.assertFalse(r.use_disk.isHidden())
+        r.use_disk.click()
+        self.assertTrue(w.prepare_button.isEnabled(), r.dock_status.text())
+        self.assertIn("12 × 24 × 32", r.ram_estimate.text())
+        r.sampling_controls[w.binning_y].setValue(1)
+        r.sampling_controls[w.binning_x].setValue(1)
+        self.assertIn("12 × 48 × 64", r.ram_estimate.text())
+        w.prepare_cpu_spin.setValue(24)
+        self.assertIn("24 CPUs", r.ram_estimate.text())
+        r.use_ram.click()
+        self.assertEqual(w.prepare_memory_spin.value(), r.suggested_ram)
+        w.prepare_memory_spin.setValue(64)
         records = []
 
         def submit(recipe_path, run_dir, resources, **kwargs):
@@ -2056,8 +2100,12 @@ class LiveWorkspaceTests(unittest.TestCase):
         with mock.patch(
             "neutron_imaging_tools.execution.submit_slurm", side_effect=submit
         ) as launch:
-            self.window.prepare_real_dataset()
+            w.prepare_button.click()
             self.wait_for_task()
+            self.assertEqual(launch.call_args.args[2]["cpus"], 24)
+            self.assertEqual(launch.call_args.args[2]["memory_gb"], 64)
+            frozen = json.loads(Path(launch.call_args.args[0]).read_text())
+            self.assertEqual(frozen["loading"]["binning"], [1, 1])
             self.assertEqual(launch.call_args.kwargs["until"], "prepare")
             self.assertEqual(launch.call_args.args[2]["gpus"], 1)
             self.assertEqual(self.window.jobs[-1]["stage"], "prepare")
@@ -3688,6 +3736,9 @@ class LiveWorkspaceTests(unittest.TestCase):
             self.window.jobs[0]["record"]["progress_path"] = str(progress)
             self.window.job_table.selectRow(0)
             self.assertTrue(self.window.stop_button.isEnabled())
+            self.assertFalse(self.window.cancel_live_button.isEnabled())
+            self.assertIn("Jobs / Activity", self.window.cancel_live_button.toolTip())
+            self.assertIn("Cancel selected job", self.window.cancel_live_button.toolTip())
             with mock.patch(
                 "neutron_imaging_tools.execution.cancel_local", return_value={"status": "canceled"}
             ) as cancel:
@@ -3695,6 +3746,7 @@ class LiveWorkspaceTests(unittest.TestCase):
                 self.wait_for_task()
             self.assertEqual(cancel.call_args.args[0], attempts[0]["status_path"])
             self.assertEqual(self.window.jobs[0]["status"], "canceled")
+            self.assertNotIn("Jobs / Activity", self.window.cancel_live_button.toolTip())
             self.assertIn("2 saved chunks · 16 slices (z 0–15)", self.window.checkpoint_count.text())
             self.assertEqual(Path(self.window.checkpoint_path.text()), Path(attempts[0]["run_dir"]) / "checkpoints")
             self.assertTrue(self.window.resume_button.isEnabled())
@@ -4298,6 +4350,73 @@ class LiveWorkspaceTests(unittest.TestCase):
             self.window.simulate_reconstruction()
         launch.assert_not_called()
         self.assertIn("depth", self.window.live_status.text())
+
+    def test_gpu_availability_refresh_preserves_scheduler_selection(self):
+        from neutron_imaging_gui.cluster_resources import GPUCount
+
+        w = self.window
+        w.cluster_resources.set_selection("gpu", ["h200"])
+        dialog = w.availability_dialog
+        with mock.patch("neutron_imaging_gui.live_workspace.query_gpu_availability",
+                        side_effect=[{("gpu", "h200"): GPUCount(16, 5, 3)}, RuntimeError("offline")]):
+            w.gpu_availability.click()
+            self.wait_for_widget(lambda: w._availability_task is None, dialog.status)
+            self.assertTrue(dialog.isVisible())
+            self.assertIn("Free / total", dialog.status.text())
+            self.assertEqual(dialog.table.item(0, 1).text(), "5 / 16")
+            self.assertIn("one node: 3", dialog.table.item(0, 1).toolTip())
+            dialog.refresh.click()
+            self.wait_for_widget(lambda: w._availability_task is None, dialog.status)
+            self.assertTrue(dialog.table.isHidden())
+            self.assertIn("offline", dialog.status.text())
+            self.assertTrue(dialog.refresh.isEnabled())
+        dialog.close()
+        self.assertEqual(w.cluster_resources.partition_name(), "gpu")
+        self.assertEqual(w.cluster_resources.gpu_types(), ("h200",))
+
+    def test_scheduler_budget_and_automatic_cluster_chunk_plan(self):
+        from neutron_imaging_gui.cluster_resources import parse_sinfo_output
+
+        self.dataset()
+        w = self.window
+        w._cluster_discovered_result(
+            parse_sinfo_output("gpu|gpu:l40s:4\ngpu|gpu:h200:8"), None
+        )
+        w.set_stage("Run", "Tomography")
+        w.target_combo.setCurrentText("Cluster")
+        w.cluster_resources.partition.setCurrentText("gpu")
+        for control in (w.cpu_spin, w.memory_spin, w.gpu_spin, w.walltime_edit):
+            self.assertTrue(w.scheduler_group.isAncestorOf(control))
+            self.assertTrue(control.isVisibleTo(w.run_inspector))
+            self.assertTrue(control.isEnabled())
+        self.assertIn("cluster", w.simulate_button.text())
+        w.cpu_spin.setValue(8)
+        w.memory_spin.setValue(128)
+        w.gpu_spin.setValue(2)
+        w.method_combo.setCurrentText("FBP")
+        with mock.patch.object(w, "_run_shape", return_value=(781, 2300, 2255)):
+            w._refresh_slab_plan()
+            self.assertIn("44.7 GiB estimated", w.chunk_summary.text())
+            small = w._slab_suggestion
+            w.cluster_resources._checks["h200"].click()
+            self.assertIn("131.3 GiB estimated", w.chunk_summary.text())
+            self.assertGreater(w._slab_suggestion, small)
+            w.memory_spin.setValue(8)
+            self.assertLess(w._slab_suggestion, small)
+            w.cluster_vram_spin.setValue(12)
+            w.cluster_resources._checks["l40s"].click()
+            self.assertIn("12.0 GiB cluster budget", w.chunk_summary.text())
+            w.cluster_vram_spin.setValue(0)
+            w.gpu_spin.setValue(5)
+            self.assertIn("131.3 GiB estimated", w.chunk_summary.text())
+        w.target_combo.setCurrentText("Local")
+        self.assertFalse(w.scheduler_group.isAncestorOf(w.cpu_spin))
+        self.assertIn("local", w.simulate_button.text())
+        w.target_combo.setCurrentText("Cluster")
+        self.assertTrue(w.scheduler_group.isAncestorOf(w.cpu_spin))
+        self.assertEqual(w._resources()["cpus"], 8)
+        self.assertEqual(w._resources()["gpus"], 5)
+        self.assertEqual(w._resources()["memory_gb"], 8)
 
     def test_chunk_plan_applies_to_recipe_and_keeps_remote_gpu_budget_separate(self):
         from neutron_imaging_gui.reconstruction_plan import GIB, deskew_bounds

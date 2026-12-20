@@ -50,6 +50,20 @@ class ClusterInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing"):
             inventory.eligible_gpu_types("preempt", ["h200"], 1)
 
+    def test_planner_uses_smallest_eligible_device_without_pooling(self):
+        inventory = parse_sinfo_output(
+            "gpu|gpu:l40s:4\ngpu|gpu:h200:8\nother|gpu:mystery:2\n"
+            "other|gpu:h100:4\nshared|gpu:3g.135gb:8"
+        )
+        self.assertEqual(inventory.planning_vram("gpu", [], 2), 48_000_000_000)
+        self.assertEqual(inventory.planning_vram("gpu", ["l40s", "h200"], 5), 141_000_000_000)
+        self.assertEqual(inventory.planning_vram("gpu", ["h200"], 2), 141_000_000_000)
+        self.assertEqual(inventory.planning_vram("shared", [], 1), 135_000_000_000)
+        self.assertEqual(inventory.planning_vram("custom", ["b300"], 1), 270_000_000_000)
+        self.assertIsNone(inventory.planning_vram("other", [], 1))
+        self.assertIsNone(inventory.planning_vram("gpu", [], 0))
+        self.assertIsNone(ClusterResources().planning_vram(None, [], 1))
+
     def test_unavailable_scheduler_allows_manual_partition_and_typed_request(self):
         for error in (FileNotFoundError(), subprocess.TimeoutExpired("sinfo", 0.2)):
             with patch("neutron_imaging_gui.cluster_resources.subprocess.run", side_effect=error):
@@ -105,3 +119,41 @@ class ClusterResourceControlTests(unittest.TestCase):
         self.assertEqual(controls.gpu_types(), ("a100",))
         self.assertIn("not listed", controls._checks["a100"].text())
         self.assertFalse(controls._checks["h200"].isChecked())
+
+
+class GPUAvailabilityTests(unittest.TestCase):
+    def test_free_counts_are_per_model_partition_and_node(self):
+        from neutron_imaging_gui.cluster_resources import parse_gpu_availability, GPUCount
+
+        counts = parse_gpu_availability("""
+            normal* | n1 | gpu:l40s:4(S:0-1) | gpu:l40s:2(IDX:0,3) | mixed
+            normal  | n1 | gpu:l40s:4(S:0-1) | gpu:l40s:2(IDX:0,3) | mixed
+            preempt | n1 | gpu:l40s:4(S:0-1) | gpu:l40s:2(IDX:0,3) | mixed
+            normal  | n2 | gpu:l40s:4 | gpu:l40s:0(IDX:N/A) | idle
+            normal  | n3 | gpu:l40s:4 | gpu:l40s:0 | drained
+            normal  | n4 | gpu:h200:8 | gpu:h200:0 | mixed-
+            normal  | n5 | gpu:h200:8 | gpu:h200:0 | reserved
+            normal  | n6 | gpu:h200:8 | gpu:h200:0 | idle*
+            preempt | n7 | gpu:b300:4(S:0),gpu:3g.135gb:8(S:1) | gpu:b300:2(IDX:1,3),gpu:3g.135gb:6(IDX:4-8,11) | mixed
+            normal  | n8 | gpu:h100:4 | (null) | mixed
+            normal  | n9 | (null) | (null) | idle
+        """)
+        self.assertEqual(counts, {
+            ("normal", "l40s"): GPUCount(12, 6, 4),
+            ("preempt", "l40s"): GPUCount(4, 2, 2),
+            ("normal", "h200"): GPUCount(24, 0, 0),
+            ("normal", "h100"): GPUCount(4, None, None),
+            ("preempt", "b300"): GPUCount(4, 2, 2),
+            ("preempt", "3g.135gb"): GPUCount(8, 2, 2),
+        })
+
+    def test_availability_uses_one_read_only_query_and_reports_timeouts(self):
+        from neutron_imaging_gui.cluster_resources import query_gpu_availability
+
+        with patch("neutron_imaging_gui.cluster_resources.subprocess.run",
+                   side_effect=subprocess.TimeoutExpired("sinfo", 1)) as run:
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                query_gpu_availability(timeout=1)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][0], "sinfo")
+            self.assertIn("GresUsed", run.call_args.args[0][-1])

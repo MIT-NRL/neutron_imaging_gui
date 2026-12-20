@@ -45,18 +45,20 @@ retains kernel 3/auto sigma 5. Saved explicit settings are preserved. An open-be
 be selected before the first preparation. `--demo` opens the synthetic design
 demonstration.
 
-Dataset **Continue** opens **Preprocessing**. Set the native detector area in
-**Crop** before binning. After **Merge**, use **Raw outliers** to inspect
-replaced pixels or switch to a signed difference image. **Outliers** after
-**Dose** works on transmission. Use **Continue** or **Skip** to advance.
-**Attenuation** previews transmission alongside −log(T). If stripe removal is
-enabled, process **Stripes** before previewing attenuation.
+Dataset **Continue** opens **Preprocessing → Overview**. Use **Export settings…**
+on the first scan and **Import settings…** on the second. Check the crop,
+binning, stride, projection limit and dose ROI. **Process all steps** runs
+the enabled steps locally through attenuation. To run one Slurm job, select
+**Cluster** under **Prepare on**, review the CPU and memory budgets and
+choose **Submit all steps to cluster**. Check the cache folder before starting.
+A completed branch can be reopened from Overview.
 
-In **Review**, check the cache output folder in the right column. Changing
-folders leaves existing checkpoints in place. Prepare the full scan locally
-or submit a cluster job. If all required steps are available locally, choose
-**Save and continue to Geometry**. Already prepared data has a direct
-**Continue to Geometry** action.
+For step-by-step processing, choose **Start at Crop** or **Open** next to
+any step. **Process step** runs through that step for the selected data.
+Use **Continue** or **Skip** to advance. **Attenuation** previews transmission
+alongside −log(T). If stripe removal is enabled, process **Stripes** before
+previewing attenuation. Inspect the prepared scan in **Review**, then choose
+**Continue to Geometry**.
 
 In **Postprocessing**, Denoise and Ring Removal display the selected volume's
 input slice. Preview the filter to compare its output and signed difference.
@@ -105,7 +107,7 @@ every pixel. Hover over a replacement to read its original and corrected values.
 For lighter previews, enable **View → Downsample radiography previews** and run
 **Preview step** again. This saved preference limits new previews to 1,000 pixels
 per side. Click a marked block to see all its replacements. Processing and Review
-retain full resolution. **Process all** stays on the
+retain full resolution. **Process step** stays on the
 current tab for inspection. Choose **Continue** or skip a disabled step.
 Return to earlier tabs to inspect each result. Crop directly on the detector image.
 Optional **Align** uses shared detector defects to shift the merged white field

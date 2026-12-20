@@ -117,7 +117,10 @@ class StageDocks:
         widget.style().polish(widget)
 
     def _continue_tomography(self, target):
-        if target == "Trials":
+        if target == "Prepare":
+            review = self.window.prepare_review
+            review.tabs.setCurrentIndex(review.tab_index["overview"])
+        elif target == "Trials":
             self.window._select_tuning_setup()
         self.window.set_stage(target, "Tomography")
 
@@ -193,7 +196,7 @@ class StageDocks:
         w.reduce_button.setVisible(summary)
         note = self.radiography_status["Process"]
         if not summary:
-            note.setText("Preview one group. Process all, inspect each result, then continue."
+            note.setText("Preview one group. Use Process step for all groups, then continue."
                          if w.radiography_process.mode.currentIndex() == 0 else
                          "Configure each tab, then process all groups in Overview.")
         elif not w.session["sources"]["projections"]:
