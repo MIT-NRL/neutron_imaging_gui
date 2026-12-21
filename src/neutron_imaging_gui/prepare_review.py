@@ -2196,16 +2196,17 @@ class PrepareReview:
             return f"{value / 1024**3:.2f} GiB"
         return f"{value / 1024**2:.2f} MiB"
 
-    def measure_storage(self):
+    def measure_storage(self, *, path=None):
         from .preparation_storage import scan_preparation_storage
 
         w = self.window
-        path = getattr(self, "measure_path", None)
+        path = path or getattr(self, "measure_path", None)
         if not path:
             return
 
         def done(report):
             self.storage_report, self.storage_dir = report, path
+            w._rebuild_tree()
             w.live_status.setText("Measured checkpoint storage on disk.")
 
         w._start_operation(

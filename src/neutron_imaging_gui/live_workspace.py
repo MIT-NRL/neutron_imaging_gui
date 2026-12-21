@@ -125,6 +125,15 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         from .radiography_process import RadiographyProcess
         from .stage_dock import StageDocks
         self.prepare_review = PrepareReview(self)
+        self.project_size_check = QtWidgets.QCheckBox("Show checkpoint sizes")
+        self.project_size_check.setToolTip("Show measured disk usage for saved checkpoints. Unmeasured sizes are marked as uncompressed.")
+        self.project_tree.setColumnCount(2)
+        self.project_tree.setHeaderLabels(["Checkpoint", "Size"])
+        self.project_tree.header().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        self.project_tree.header().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
+        self.project_tree.setColumnHidden(1, True)
+        self.project_panel.layout().insertWidget(1, self.project_size_check)
+        self.project_size_check.toggled.connect(self._show_checkpoint_sizes)
         self.reconstruction_comparison = ReconstructionComparison(self)
         self.radiography_process = RadiographyProcess(self)
         self.image_inspector.layout().insertWidget(3, self.radiography_process.alignment)
@@ -2366,6 +2375,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
     def _sync_mode_chrome(self):
         """Hide tomography/cluster concepts that have no meaning for radiography."""
         radio = self.mode == "Radiography" and not self.session["demo"]
+        show_sizes = not radio and not self.session["demo"]
+        self.project_size_check.setVisible(show_sizes)
+        sizes_visible = show_sizes and self.project_size_check.isChecked()
+        self.project_tree.setColumnHidden(1, not sizes_visible)
+        self.project_tree.setHeaderHidden(not sizes_visible)
         self.running_slices_button.setVisible(not radio and not self.session["demo"])
         if radio or self.session["demo"]:
             self.checkpoint_info.hide()
@@ -5374,6 +5388,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         trial_name = name or self.trial_name.text().strip() or "Measured trial"
         identifier = uuid.uuid4().hex
         run_dir = self._real_run_dir
+        show_sizes = self.project_size_check.isChecked()
+        storage = self.prepare_review.storage_report if self.prepare_review.storage_dir == run_dir else None
+        measured_attenuation = {name for name in (storage or {}).get("stages", {}) if name.startswith("attenuation-")}
 
         def reconstruct(progress, cancel):
             payload = self._backend().reconstruct_preview(
@@ -5381,9 +5398,21 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             )
             if save:
                 payload["checkpoint"] = self._backend().save_trial(run_dir, identifier, payload)
-            return payload
+            report = None
+            if show_sizes:
+                from .preparation_storage import scan_preparation_storage
 
-        def reconstructed(payload):
+                cached = {path.name for path in (Path(run_dir) / "checkpoints").glob("attenuation-*")
+                          if path.is_dir()}
+                if cached != measured_attenuation:
+                    report = scan_preparation_storage(run_dir, cancel_event=cancel)
+            return payload, report
+
+        def reconstructed(result):
+            payload, report = result
+            if report is not None and run_dir == self._real_run_dir:
+                self.prepare_review.storage_report = report
+                self.prepare_review.storage_dir = run_dir
             signature = (geometry["center"], geometry["roll"], tuple(rows), geometry["correction"],
                          geometry.get("motion_shift_px"), geometry.get("rigid_alignment"))
             current = self._working_axis_signature()
@@ -6277,6 +6306,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             if branch.childCount():
                 saved.addChild(branch)
 
+    def _show_checkpoint_sizes(self, enabled):
+        self.project_tree.setColumnHidden(1, not enabled)
+        self.project_tree.setHeaderHidden(not enabled)
+        if enabled and self._real_run_dir and self._live_task is None:
+            self.prepare_review.measure_storage(path=self._real_run_dir)
+
     def _add_checkpoint_items(self, parent, run_dir, store, results=None):
         names = tuple(STAGE_TITLES)
         records = sorted(store.list_stages(), key=lambda r: names.index(r["name"])
@@ -6302,11 +6337,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             elif {"projections", "white", "dark"}.intersection(arrays):
                 title = stage_title(name)
                 if name.startswith("attenuation-") and name != "attenuation-prepared":
-                    geometry = record.get("metadata", {}).get("geometry", {})
-                    if "center" in geometry and "roll_deg" in geometry:
-                        title += f" · {geometry['center']:.2f} px, {geometry['roll_deg']:+.3f}°"
-                    else:
-                        title += f" · {name[-8:]}"
+                    title = f"Geometry correction · {name[-8:]}"
                 item = QtWidgets.QTreeWidgetItem(parent, [title])
                 item.setData(0, QtCore.Qt.UserRole, ("preparation_stage", (run_dir, name)))
             else:
@@ -6318,7 +6349,15 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             measured = (report or {}).get("stages", {}).get(name) if self.prepare_review.storage_dir == run_dir else None
             size_text = (f"{measured / GIB:.3g} GiB on disk" if measured is not None
                          else f"{size / GIB:.3g} GiB uncompressed")
+            item.setText(1, self.prepare_review._size(measured) if measured is not None
+                         else f"{self.prepare_review._size(size)} raw")
+            item.setTextAlignment(1, QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            item.setToolTip(1, size_text)
             history = f"Source checkpoint · {stage_title(parent_stage)}\n" if parent_stage else ""
+            if name.startswith("attenuation-") and name != "attenuation-prepared":
+                geometry = metadata.get("geometry", {})
+                if "center" in geometry and "roll_deg" in geometry:
+                    history += f"Center {geometry['center']:.2f} px · roll {geometry['roll_deg']:+.3f}°\n"
             if "volume" in arrays and method:
                 history = f"Reconstructed with {method}\n" + history
             item.setToolTip(0, f"{item.text(0)}\n{size_text}\n{history}{record['path']}")
@@ -6326,6 +6365,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
     def _project_menu(self, pos):
         item = self.project_tree.itemAt(pos)
         value = item.data(0, QtCore.Qt.UserRole) if item is not None else None
+        if value and value[0] == "preparation_stage":
+            run_dir, name = value[1]
+            if name.startswith("attenuation-") and name != "attenuation-prepared":
+                return self._geometry_cache_menu(pos, run_dir, name)
         if not value or value[0] != "reconstruction_stage" or self._dataset is None:
             return super()._project_menu(pos)
         menu = QtWidgets.QMenu(self)
@@ -6356,6 +6399,56 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.live_status.setText(f"Deleted {name}")
 
         self._start_operation("Deleting saved volume…", remove, removed,
+                              cancellable=False, show_activity=False)
+
+    def _geometry_cache_menu(self, pos, run_dir, name):
+        from neutron_imaging_tools.workflow import StageStore
+        from neutron_imaging_tools.workflow_runner import delete_geometry_attenuation
+        from .preparation_storage import scan_preparation_storage
+
+        store = StageStore(Path(run_dir) / "checkpoints")
+        try:
+            identity = store.manifest(name)["identity"]
+        except (OSError, ValueError, KeyError):
+            self._rebuild_tree()
+            return
+        dependent = any(stage["parent"] == identity for stage in store.list_stages())
+        busy = self._live_task is not None or self._run_in_progress(run_dir)
+
+        menu = QtWidgets.QMenu(self)
+        action = "Delete geometry cache…"
+        if dependent:
+            action += " (required by saved results)"
+        elif busy:
+            action += " (run in use)"
+        delete = menu.addAction(action)
+        delete.setEnabled(not busy and not dependent)
+        if menu.exec_(self.project_tree.viewport().mapToGlobal(pos)) != delete or not delete.isEnabled():
+            return
+        if QtWidgets.QMessageBox.question(
+            self, "Delete geometry cache",
+            f"Delete {name} from disk?\n\n"
+            "The fitted geometry and saved trial slices are retained. "
+            "The corrected attenuation can be regenerated when needed.",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel, QtWidgets.QMessageBox.Cancel,
+        ) != QtWidgets.QMessageBox.Yes:
+            return
+
+        def remove(_progress, _cancel):
+            delete_geometry_attenuation(run_dir, name)
+            return scan_preparation_storage(run_dir)
+
+        def removed(report):
+            review = self.prepare_review
+            if review.project_stage == (run_dir, name) or review.saved_stage == (run_dir, name):
+                review.browser.clear()
+                review.saved_stage = None
+                review.select_result()
+            review.storage_report, review.storage_dir = report, run_dir
+            self._rebuild_tree()
+            self.live_status.setText(f"Deleted geometry cache {name}")
+
+        self._start_operation("Deleting geometry cache…", remove, removed,
                               cancellable=False, show_activity=False)
 
     def _project_selected(self, item, column):

@@ -1,6 +1,7 @@
 """Real workspace actions exercise workers and checkpoint data, with no job submission."""
 
 import gc
+from copy import deepcopy
 import json
 import os
 import tempfile
@@ -4259,6 +4260,65 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.window._dataset.reconstruction_stage, filtered)
         self.assertEqual(self.window.stage, "Results")
         self.assertEqual(self.window.postprocessing.section, "export")
+
+    def test_project_checkpoint_sizes_and_geometry_cache_deletion(self):
+        self.dataset()
+        w = self.window
+        store = w._dataset.store
+        run = w._real_run_dir
+        removable = "attenuation-aaaaaaaaaaaaaaaa"
+        protected = "attenuation-bbbbbbbbbbbbbbbb"
+        for name, center in ((removable, 14.0), (protected, 15.0)):
+            store.write_stage(name, {
+                "projections": np.ones(w._dataset.shape, np.float32),
+                "angles_deg": w._dataset.angles_deg,
+            }, {"geometry": {"center": center, "roll_deg": 0.0}}, parent="preprocessed")
+        store.write_stage("chunk-protected", {"volume": np.ones((1, 4, 4), np.float32)},
+                          {}, parent=protected)
+        geometry = deepcopy(w.session["geometry"])
+
+        def item_for(name):
+            iterator = QtWidgets.QTreeWidgetItemIterator(w.project_tree)
+            while iterator.value() is not None:
+                item = iterator.value()
+                if item.data(0, QtCore.Qt.UserRole) == ("preparation_stage", (run, name)):
+                    return item
+                iterator += 1
+            return None
+
+        w._rebuild_tree()
+        self.assertTrue(w.project_tree.isColumnHidden(1))
+        w.project_size_check.setChecked(True)
+        self.wait_for_task()
+        self.assertFalse(w.project_tree.isColumnHidden(1))
+        item = item_for(removable)
+        self.assertIsNotNone(item)
+        self.assertIn("aaaaaaaa", item.text(0))
+        self.assertEqual(item.text(1), w.prepare_review._size(
+            w.prepare_review.storage_report["stages"][removable]))
+        self.assertIn("on disk", item.toolTip(1))
+
+        with (mock.patch.object(w.project_tree, "itemAt", return_value=item_for(protected)),
+              mock.patch.object(QtWidgets.QMenu, "exec_", new=lambda menu, _pos: menu.actions()[0]),
+              mock.patch.object(QtWidgets.QMessageBox, "question") as confirm):
+            w._project_menu(QtCore.QPoint())
+        confirm.assert_not_called()
+        self.assertTrue(store.stage_path(protected).exists())
+
+        w._project_selected(item, 0)
+        self.assertEqual(w.prepare_review.project_stage, (run, removable))
+        with (mock.patch.object(w.project_tree, "itemAt", return_value=item_for(removable)),
+              mock.patch.object(QtWidgets.QMenu, "exec_", new=lambda menu, _pos: menu.actions()[0]),
+              mock.patch.object(QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.Yes)):
+            w._project_menu(QtCore.QPoint())
+        self.wait_for_task()
+        self.assertFalse(store.stage_path(removable).exists())
+        self.assertIsNone(item_for(removable))
+        self.assertTrue(store.stage_path(protected).exists())
+        self.assertTrue(store.stage_path("attenuation-prepared").exists())
+        self.assertEqual(w.session["geometry"], geometry)
+        self.assertIsNone(w.prepare_review.project_stage)
+        self.assertNotIn(removable, w.prepare_review.storage_report["stages"])
 
     def test_volume_comparison_refreshes_after_reference_checkpoint_is_deleted(self):
         self.dataset()
