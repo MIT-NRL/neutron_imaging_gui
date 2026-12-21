@@ -202,10 +202,11 @@ The expert JSON editor supports additional arguments in `reference_params`, `out
 `normalized_outliers`, `ring` and `denoise_params`.
 
 Checks can reuse matching checkpoints or read the selected TIFFs. They keep their results in memory. Processing a stage writes lossless Zarr arrays. Saving a separate striped checkpoint uses space for one additional transmission stack. On **Summary**, hover over the measured sizes for the breakdown by stage. **Continue to geometry** keeps all
-checkpoints. **Keep final & clear intermediates…** gives the branch and estimated space recovery for
-confirmation, verifies the final transmission, then removes the earlier preparation arrays. The prepared
-recipe, lineage, final arrays, reconstruction stages, trials and sibling variants are retained. Earlier
-settings can be tested again from the source TIFFs. [Example Summary tab](research/ipod-prepare-summary.png) In a disposable copy of the binned iPod run, allocated
+checkpoints. **Clear intermediate caches…** reports estimated disk space recovery across the scan's preparation
+variants, counting shared files once. After confirmation it verifies completed final transmissions and
+removes intermediate preparation arrays from matching variants. Recipes, lineage for completed
+preparations, final arrays, reconstruction stages and trials are retained. Earlier settings can be tested
+again from the source TIFFs. [Example Summary tab](research/ipod-prepare-summary.png) In a disposable copy of the binned iPod run, allocated
 storage fell from 120.59 MiB to 93.16 MiB; the checked projection and reconstructed slice were bit-identical.
 
 For tomography, enable **Beam-dose normalization**, then use **Draw open-beam

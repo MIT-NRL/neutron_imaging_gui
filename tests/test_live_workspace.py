@@ -1281,14 +1281,28 @@ class LiveWorkspaceTests(unittest.TestCase):
         review.select_result()
         np.testing.assert_allclose(w._dataset.sinogram(11), expected, rtol=1e-6)
         self.assertTrue(review.keep.isEnabled())
-        self.assertIn("reclaimable", review.storage_note.text())
+        self.assertEqual(review.keep.text(), "Clear intermediate caches…")
+        self.assertIn("Estimated disk space to free", review.cleanup_note.text())
+        self.assertIn("Keeps final prepared projections and attenuation", review.cleanup_note.text())
         self.assertTrue(review.next.isEnabled())
-        with mock.patch.object(QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.Cancel):
+        with mock.patch.object(
+            QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.Cancel
+        ) as confirm:
             review.keep.click()
+        self.assertIn("Clear intermediate caches", confirm.call_args.args[1])
+        self.assertIn("source TIFFs", confirm.call_args.args[2])
+        self.assertIn("Intermediate cache data to remove", confirm.call_args.args[2])
+        self.assertIn("Estimated disk space to free", confirm.call_args.args[2])
+        self.assertIn("Shared checkpoint files are counted once", confirm.call_args.args[2])
+        self.assertIn("preparation folders for this scan", confirm.call_args.args[2])
         self.assertTrue(w._dataset.has_stage("normalized"))
         with mock.patch.object(QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.Yes):
             run(review.keep)
-        self.assertEqual(w.stage, "Geometry")
+        self.assertEqual(w.stage, "Prepare")
+        self.assertEqual(review.tabs.currentIndex(), review.tab_index["result"])
+        self.assertIn("Intermediate caches cleared", review.cleanup_note.text())
+        self.assertFalse(review.storage_report["scan"]["clearable"])
+        self.assertTrue(review.next.isEnabled())
         self.assertFalse(w._dataset.has_stage("normalized"))
         np.testing.assert_allclose(w._dataset.sinogram(11), expected, rtol=1e-6)
         w.set_stage("Prepare", "Tomography")
@@ -2054,6 +2068,29 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertTrue(self.window.prepare_review.dock.isAncestorOf(self.window.final_folder_button))
         self.assertTrue(all(control.isHidden() for control in self.window.prepare_cluster_controls))
 
+    def test_cluster_email_is_optional_and_shared(self):
+        w = self.window
+        self.assertFalse(w.email_check.isChecked())
+        self.assertFalse(w.email_edit.isEnabled())
+        self.assertEqual(w._slurm_email_options(), {})
+        with mock.patch.dict(os.environ, NIT_SLURM_EMAIL="test@example.org"):
+            group = QtWidgets.QWidget()
+            check, field = w._add_email_controls(QtWidgets.QFormLayout(group))
+            self.assertFalse(check.isChecked())
+            self.assertEqual(field.text(), "test@example.org")
+        w.prepare_target_combo.setCurrentText("Cluster")
+        self.assertFalse(w.prepare_email_check.isHidden())
+        w.prepare_email_check.click()
+        self.assertTrue(w.email_edit.isEnabled())
+        w.prepare_email_edit.setText("test@example.org")
+        self.assertEqual(w._slurm_email_options(), {"mail_user": "test@example.org"})
+        w.email_check.click()
+        self.assertFalse(w.prepare_email_edit.isEnabled())
+        self.assertEqual(w._slurm_email_options(), {})
+        w.prepare_target_combo.setCurrentText("Local")
+        self.assertTrue(w.prepare_email_check.isHidden())
+        self.assertTrue(w.prepare_email_edit.isHidden())
+
     def test_cluster_preparation_freezes_stage_and_opens_completed_branch(self):
         self.dataset()
         self.window.prepare_target_combo.setCurrentText("Cluster")
@@ -2100,8 +2137,15 @@ class LiveWorkspaceTests(unittest.TestCase):
         with mock.patch(
             "neutron_imaging_tools.execution.submit_slurm", side_effect=submit
         ) as launch:
+            w.prepare_email_check.setChecked(True)
+            w.prepare_email_edit.setText("invalid")
+            w.prepare_button.click()
+            launch.assert_not_called()
+            self.assertIn("email address", w.live_status.text())
+            w.prepare_email_edit.setText("test@example.org")
             w.prepare_button.click()
             self.wait_for_task()
+            self.assertEqual(launch.call_args.kwargs["mail_user"], "test@example.org")
             self.assertEqual(launch.call_args.args[2]["cpus"], 24)
             self.assertEqual(launch.call_args.args[2]["memory_gb"], 64)
             frozen = json.loads(Path(launch.call_args.args[0]).read_text())
@@ -2116,10 +2160,12 @@ class LiveWorkspaceTests(unittest.TestCase):
             self.window.jobs[-1]["status"] = "canceled"
             self.window.job_table.selectRow(len(self.window.jobs) - 1)
             self.window.prepare_gpu_spin.setValue(0)
+            w.email_check.setChecked(False)
             self.window.resume_demo_job()
             self.wait_for_task()
             self.assertEqual(launch.call_args.args[2]["gpus"], 1)
             self.assertTrue(launch.call_args.kwargs["resume"])
+            self.assertNotIn("mail_user", launch.call_args.kwargs)
             self.assertEqual(launch.call_args.kwargs["until"], "prepare")
         record = records[-1]
         with mock.patch.object(self.window, "open_checkpoint") as opened:
@@ -3807,12 +3853,15 @@ class LiveWorkspaceTests(unittest.TestCase):
             stage, {"volume": np.full((1, 5, 6), 2.25, np.float32)}, {},
         )
         self.window.target_combo.setCurrentText("Cluster")
-        self.window.partition_edit.setText("gpu_test")
+        self.window.cluster_resources.set_selection("gpu_test", ["h100", "h200"])
         self.window.account_edit.setText("project_test")
         self.window.cpu_spin.setValue(3)
         self.window.gpu_spin.setValue(1)
 
-        def submit(recipe_path, run_dir, resources):
+        self.window.email_check.setChecked(True)
+        self.window.email_edit.setText("notify@example.org")
+
+        def submit(recipe_path, run_dir, resources, **kwargs):
             return {
                 "kind": "slurm",
                 "status": "submitted",
@@ -3829,7 +3878,9 @@ class LiveWorkspaceTests(unittest.TestCase):
             self.window.simulate_reconstruction()
             self.wait_for_task()
         self.assertEqual(start.call_count, 1)
+        self.assertEqual(start.call_args.kwargs["mail_user"], "notify@example.org")
         self.assertEqual(start.call_args.args[2]["partition"], "gpu_test")
+        self.assertEqual(start.call_args.args[2]["gpu_types"], ["h100", "h200"])
         self.assertEqual(start.call_args.args[2]["account"], "project_test")
         self.assertEqual(start.call_args.args[2]["cpus"], 3)
         progress_path.write_text(json.dumps({
@@ -3871,12 +3922,68 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.window.set_stage("Run", "Tomography")
         self.window.session_path = self.root / "cluster.json"
         self.assertTrue(self.window.save_workspace())
+        self.assertNotIn("notify@example.org", Path(self.window.session_path).read_text())
         self.assertTrue(self.window.open_session_path(self.root / "cluster.json"))
         self.wait_for_task()
         self.assertEqual(self.window.stage, "Run")
         self.assertEqual(self.window.jobs[0]["record"]["job_id"], "12345")
         self.assertEqual(self.window.job_table.item(0, 4).text(), "00:18")
         self.assertEqual(self.window.account_edit.text(), "project_test")
+
+    def test_reopen_discovers_external_reconstruction_and_saved_slices(self):
+        self.dataset()
+        w = self.window
+        w.set_stage("Run", "Tomography")
+        run = Path(w._real_run_dir)
+        w.session_path = self.root / "before-submission.json"
+        self.assertTrue(w.save_workspace())
+        project = w.session_path
+
+        attempt = run / "attempts" / "slurm-replacement"
+        attempt.mkdir(parents=True)
+        recipe = w._recipe()
+        recipe["output"]["directory"] = str(run)
+        (attempt / "recipe.json").write_text(json.dumps(recipe))
+        record = {
+            "kind": "slurm", "status": "submitted", "until": "reconstruct",
+            "job_id": "33893024", "submitted": "2026-12-21T04:02:22+00:00",
+            "run_dir": str(run), "status_path": str(attempt / "status.json"),
+            "recipe_path": str(attempt / "recipe.json"),
+            "progress_path": str(attempt / "progress.json"),
+        }
+        (attempt / "status.json").write_text(json.dumps(record))
+
+        self.assertTrue(w.open_session_path(project))
+        self.wait_for_task()
+        self.assertEqual(w.jobs, [])
+        self.assertTrue(w.refresh_jobs_button.isEnabled())
+        with mock.patch(
+            "neutron_imaging_tools.execution.poll_slurm", return_value={"state": "PENDING"}
+        ):
+            w._poll_jobs()
+            self.wait_for_task()
+            self.assertEqual(len(w.jobs), 1)
+            self.assertEqual(w.jobs[0]["status"], "PENDING")
+            self.assertIn("33893024", w.job_table.item(0, 0).text())
+            self.assertEqual(w.job_table.currentRow(), 0)
+            w._poll_jobs()
+            self.wait_for_task()
+            self.assertEqual(len(w.jobs), 1)
+
+        w._show_running_slices()
+        view = w._progress_slices[record["progress_path"]]
+        stage = "chunk-replacement-fixture"
+        w._dataset.store.write_stage(stage, {"volume": np.full((2, 5, 6), 3.5, np.float32)}, {})
+        (attempt / "progress.json").write_text(json.dumps({
+            "fraction": 0.2, "message": "Saved chunk", "blocks": [[stage, 3, 5]],
+        }))
+        w._poll_progress()
+        self.wait_for_widget(lambda: w._progress_task is None, w.live_status)
+        self.assertEqual(view.row.value(), 4)
+        np.testing.assert_allclose(view.canvas.image, np.full((5, 6), 3.5))
+        view.close()
+        self.assertTrue(w.save_workspace())
+        self.assertEqual(len(json.loads(project.read_text())["execution_jobs"]), 1)
 
     def test_completed_volume_export_uses_its_checkpoint_provenance(self):
         from neutron_imaging_gui.export_dialogs import CurrentImageExportDialog

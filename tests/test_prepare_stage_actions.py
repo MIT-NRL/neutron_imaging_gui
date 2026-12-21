@@ -113,6 +113,67 @@ def test_branch_shares_compatible_upstream_when_denoiser_changes(recipe):
     assert (first_root / "checkpoints" / "striped" / "complete.json").is_file()
 
 
+def test_scan_cleanup_reclaims_shared_caches_and_preserves_completed_variants(recipe, tmp_path):
+    import os
+    from neutron_imaging_gui.preparation_storage import keep_final_scan, scan_preparation_storage
+    from neutron_imaging_tools.checkpoint_retention import _INTERMEDIATES
+
+    recipe["preparation"].update(ring_method="sorting", ring={"size": 3})
+    partial = Path(process_prepare_stage(recipe, "striped")["run_dir"])
+    changed = deepcopy(recipe)
+    changed["preparation"]["denoise"] = "bilateral"
+    complete = Path(process_prepare_stage(changed, "preprocessed")["run_dir"])
+    alternate = deepcopy(recipe)
+    alternate["preparation"]["denoise"] = "median"
+    other = Path(process_prepare_stage(alternate, "preprocessed")["run_dir"])
+    outputs = {folder: open_dataset(folder).projection(0).copy() for folder in (complete, other)}
+    # Saved trial payloads and an external hard link must survive scan cleanup.
+    trial = StageStore(complete / "trials")
+    trial.write_stage("trial", {"slices": np.ones((1, 12, 12), np.float32)}, {})
+    shared = partial / "checkpoints/striped/complete.json"
+    outside = tmp_path / "external-link.json"
+    os.link(shared, outside)
+    assert shared.samefile(complete / "checkpoints/striped/complete.json")
+    branch_report = preparation_storage(complete)
+    scan = scan_preparation_storage(complete)["scan"]
+    assert set(scan["branches"]) == {str(partial), str(complete), str(other)}
+    assert scan["reclaimable_bytes"] > branch_report["reclaimable_bytes"]
+    assert scan["intermediate_bytes"] > scan["reclaimable_bytes"] > 0
+
+    # The old current-folder action may already have been used. The scan action
+    # still discovers the shared earlier checkpoints in the other folders.
+    keep_final_preparation(complete)
+    after_branch_clear = scan_preparation_storage(complete)
+    assert not after_branch_clear["clearable"]
+    assert after_branch_clear["scan"]["clearable"]
+    assert set(after_branch_clear["scan"]["branches"]) == {str(partial), str(other)}
+
+    # A different acquisition using the same output tree remains outside the
+    # cleanup scope. Its references could still share an inode with this scan.
+    unrelated_recipe = deepcopy(recipe)
+    unrelated_recipe["input"]["projection_files"] = list(reversed(recipe["input"]["projection_files"]))
+    unrelated = Path(process_prepare_stage(unrelated_recipe, "merged")["run_dir"])
+    unrelated_reference = unrelated / "checkpoints/references/complete.json"
+    assert unrelated_reference.is_file()
+
+    report = keep_final_scan(complete)
+    assert not report["scan"]["clearable"]
+    assert report["scan"]["intermediate_bytes"] == report["scan"]["reclaimable_bytes"] == 0
+    for folder in (partial, complete, other):
+        assert not any((folder / "checkpoints" / name).exists() for name in _INTERMEDIATES)
+    for folder, expected in outputs.items():
+        np.testing.assert_array_equal(open_dataset(folder).projection(0), expected)
+        assert (folder / "retained-preparation.json").is_file()
+    assert outside.exists() and outside.stat().st_nlink == 1
+    assert unrelated_reference.is_file()
+    assert trial.open_stage("trial")["slices"].shape == (1, 12, 12)
+    # The retained dataset reopens unchanged; the old incomplete recipe can be
+    # reprocessed later from the source TIFFs.
+    assert not keep_final_scan(complete)["scan"]["clearable"]
+    assert process_prepare_stage(recipe, "striped")["run_dir"] == str(partial)
+    assert (partial / "checkpoints/striped/complete.json").exists()
+
+
 def test_moving_a_tiff_between_reference_roles_cannot_reuse_old_merge(recipe, tmp_path):
     reference = tmp_path / "second-white.tif"
     tifffile.imwrite(reference, np.full((8, 12), 90, dtype=np.uint16))

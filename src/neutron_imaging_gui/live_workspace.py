@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib
 import json
 import math
+import os
 import sys
 import threading
 import time
@@ -29,6 +30,7 @@ from .cluster_resources import (
     ClusterResources, ClusterResourceControls, GPUAvailabilityDialog,
     discover_cluster_resources, query_gpu_availability,
 )
+from .reconstruction_jobs import known_attempts, reconstruction_attempts
 from .reconstruction_plan import GIB, deskew_bounds, local_gpu_free_bytes, plan_reconstruction
 from .reconstruction_comparison import (
     ITERATIONS_TIP, PADDING_TIP, PRECONDITIONERS, PRECONDITIONER_TIP, TV_BETA_TIP, TV_DELTA_TIP, TV_TIP,
@@ -169,7 +171,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.volume_panel.viewChanged.connect(self.mark_dirty)
         self._poll_timer = QtCore.QTimer(self)
         self._poll_timer.setInterval(4000)
-        self._poll_timer.timeout.connect(self._poll_jobs)
+        self._next_attempt_scan = 0
+        self._poll_timer.timeout.connect(lambda: self._poll_jobs(manual=False))
         self._poll_timer.start()
         # Read worker progress independently of the slower Slurm status query.
         self._progress_task = None
@@ -372,7 +375,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 if widget.text() == "Save variant…"
             ],
         ]
-        self.refresh_jobs_button = button("Refresh job status", self._poll_jobs)
+        self.refresh_jobs_button = button("Refresh job status", lambda: self._poll_jobs())
         self.job_body.layout().itemAt(1).layout().insertWidget(2, self.refresh_jobs_button)
         self.live_groups.append(self.refresh_jobs_button)
         frame_row = self.image_frame_row
@@ -784,6 +787,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             ("Python executable", self.python_edit),
         ):
             form.addRow(title, widget)
+        self.email_check, self.email_edit = self._add_email_controls(form)
         form.insertRow(2, self._scheduler_budget)
         self.cluster_note = label("", muted=True)
         self._availability_task = None
@@ -809,6 +813,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.prepare_cluster_controls.extend(
                 [mirror, self._prepare_resource_form.labelForField(mirror)]
             )
+        self.prepare_email_check, self.prepare_email_edit = self._add_email_controls(self._prepare_resource_form)
+        self.prepare_cluster_controls.extend([self.prepare_email_check, self.prepare_email_edit])
+        self.email_check.toggled.connect(self.prepare_email_check.setChecked)
+        self.prepare_email_check.toggled.connect(self.email_check.setChecked)
+        self.email_edit.textChanged.connect(self.prepare_email_edit.setText)
+        self.prepare_email_edit.textChanged.connect(self.email_edit.setText)
         self._update_prepare_budget_note()
         self.run_inspector.layout().insertWidget(2, group)
         self.live_groups.append(group)
@@ -1572,6 +1582,29 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return max(1, count)
         return count
 
+    @staticmethod
+    def _add_email_controls(form):
+        check = QtWidgets.QCheckBox("Email notifications")
+        address = QtWidgets.QLineEdit(os.environ.get("NIT_SLURM_EMAIL", ""))
+        address.setAccessibleName("Slurm notification email address")
+        address.setPlaceholderText("name@example.org")
+        address.setEnabled(False)
+        check.toggled.connect(address.setEnabled)
+        tip = ("Email when a cluster job starts, ends or fails. Shared by Preprocessing and Run. "
+               "Set NIT_SLURM_EMAIL before launch to prefill the address.")
+        check.setToolTip(tip)
+        address.setToolTip(tip)
+        form.addRow(check, address)
+        return check, address
+
+    def _slurm_email_options(self):
+        # Capture the opt-in on the GUI thread. Keep the address out of saved recipes.
+        if not self.email_check.isChecked():
+            return {}
+        from neutron_imaging_tools.execution import validate_slurm_email
+
+        return {"mail_user": validate_slurm_email(self.email_edit.text().strip())}
+
     def _resources(self):
         return {
             "cpus": self.cpu_spin.value(),
@@ -2048,7 +2081,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.resume_button.setToolTip("Resume with the original settings. Completed checkpoints are reused. "
                                       "An interrupted chunk starts again.")
         self.stop_button.setText("Cancel selected job")
-        self.refresh_jobs_button.setEnabled(bool(self.jobs) and self._poll_task is None)
+        self.refresh_jobs_button.setEnabled(bool(self.jobs or self._real_run_dir) and self._poll_task is None)
         self._job_selected(self.job_table.currentRow(), 0)
         self._update_real_product_choices()
         count = (
@@ -4233,12 +4266,15 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return
         from .preparation_runs import (active_preparation_attempt, has_saved_preparation,
                                        preparation_action_lock, validate_saved_preparation)
-        from .preparation_storage import preparation_storage
+        from .preparation_storage import scan_preparation_storage as preparation_storage
 
         action = self.preparation_action_state()
+        mail_options = {}
         try:
             if action["state"] not in ("saved", "prepared"):
                 self.processing_resources.validate(production=True)
+            if action["state"] == "ready" and self.prepare_target_combo.currentText() == "Cluster":
+                mail_options = self._slurm_email_options()
         except ValueError as exc:
             self.live_status.setText(str(exc))
             return
@@ -4285,7 +4321,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 if target == "Cluster":
                     path = Path(run_dir) / "recipes" / f"prepare-{uuid.uuid4().hex}.json"
                     save_recipe(recipe, path)
-                    record = execution.submit_slurm(path, run_dir, resources, until="prepare")
+                    record = execution.submit_slurm(path, run_dir, resources, until="prepare", **mail_options)
                     return "submitted", run_dir, record
                 summary = self._backend().prepare_dataset(
                     recipe, run_dir, progress=progress, cancel_event=cancel,
@@ -4414,7 +4450,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 else None
             )
             geometry = handle.volume_metadata.get("geometry") if handle.volume is not None else None
-            from .preparation_storage import preparation_storage
+            from .preparation_storage import scan_preparation_storage as preparation_storage
             return handle, saved_recipe, measured, geometry, preparation_storage(folder, cancel_event=_c)
 
         def opened(value):
@@ -4428,6 +4464,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.volume_panel.set_volume(None)
             self.session["demo"] = False
             self._real_run_dir = str(Path(folder).expanduser().resolve())
+            self._next_attempt_scan = 0
             self.session["run_dir"] = self._real_run_dir
             if not preserve_settings:
                 self.output_edit.setText(self._real_run_dir)
@@ -5976,11 +6013,17 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             crop = recipe["reconstruction"].get("xy_crop")
             if crop and (crop[1] > width or crop[3] > width):
                 raise ValueError("Choose an output crop inside the current reconstruction grid.")
-            gpu_types = ()
             if target == "Cluster":
-                gpu_types = self._cluster_inventory.eligible_gpu_types(
-                    resources["partition"], self.cluster_resources.gpu_types(), resources["gpus"]
+                mail_options = self._slurm_email_options()
+                selected = self.cluster_resources.gpu_types()
+                eligible = self._cluster_inventory.eligible_gpu_types(
+                    resources["partition"], selected, resources["gpus"]
                 )
+                if selected and len(eligible) == 1:
+                    resources["gpu_type"] = eligible[0]
+                else:
+                    # An empty list explicitly requests unrestricted GPUs.
+                    resources["gpu_types"] = list(eligible) if selected else []
             else:
                 resources["python"] = sys.executable
             recipe["execution"].update(resources)
@@ -5993,14 +6036,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             from neutron_imaging_tools.workflow import save_recipe
 
             path = Path(run_dir) / "recipes" / f"run-{uuid.uuid4().hex}.json"
-            if target == "Cluster":
-                if len(gpu_types) > 1:
-                    progress(0, "Comparing estimated start times for allowed GPUs…")
-                resources["gpu_type"] = execution.choose_slurm_gpu_type(path, run_dir, resources, gpu_types)
-                recipe["execution"].update(resources)
+            if "gpu_types" in resources:
+                progress(0, "Configuring GPU choices with Slurm…")
             save_recipe(recipe, path)
             if target == "Cluster":
-                return execution.submit_slurm(path, run_dir, resources)
+                return execution.submit_slurm(path, run_dir, resources, **mail_options)
             return execution.launch_local(path, run_dir, resources)
 
         def launched(record):
@@ -6045,6 +6085,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self._sync_mode_chrome()
             self._job_selected(self.job_table.currentRow(), 0)
             for row, job in enumerate(self.jobs):
+                job_id = job["record"].get("job_id")
+                if job_id:
+                    self.job_table.item(row, 0).setText(f"{job['name']} · {job_id}")
                 self._update_job_bar(row, job)
             self._show_job_progress()
 
@@ -6371,7 +6414,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return super()._job_selected(row, column, *_args)
         if 0 <= row < len(self.jobs):
             record = self.jobs[row]["record"]
-            gpu_type = record.get("resources", {}).get("gpu_type")
+            resources = record.get("resources", {})
+            gpu_type = resources.get("gpu_type")
+            if "gpu_types" in resources:
+                gpu_type = " or ".join(resources["gpu_types"]) or "Any"
             telemetry = record.get("telemetry", {})
             self.job_detail.setText(
                 f"{record.get('kind', '')} · {self.jobs[row]['status']}"
@@ -6406,7 +6452,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             and selected["status"].lower().split()[0] not in {"complete", "completed"}
             and self._live_task is None
         )
-        self.refresh_jobs_button.setEnabled(bool(self.jobs) and self._poll_task is None)
+        self.refresh_jobs_button.setEnabled(bool(self.jobs or self._real_run_dir) and self._poll_task is None)
         self._show_job_progress()
 
     @staticmethod
@@ -6439,19 +6485,27 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             "boot_fail",
         }
 
-    def _poll_jobs(self):
-        if self.session["demo"] or self._poll_task is not None or not self.jobs:
+    def _poll_jobs(self, *, manual=True):
+        if self.session["demo"] or self._poll_task is not None or self._closing:
             return
+        run_dir = self._real_run_dir
+        scan = bool(run_dir and self._live_task is None
+                    and (manual or time.monotonic() >= self._next_attempt_scan))
+        if scan:
+            self._next_attempt_scan = time.monotonic() + 30
+        known = known_attempts(self.jobs) if scan else set()
         # Frozen recipes can contain thousands of TIFF paths. Only copy the
         # attempt details needed for active scheduler queries.
         jobs = [(dict(job["record"]), job.get("stage")) for job in self.jobs
                 if not self._job_terminal(job["status"])]
-        if not jobs:
+        if not jobs and not scan:
             return
 
         def poll(_p, _c):
             from neutron_imaging_tools import execution
 
+            found = reconstruction_attempts(run_dir, known) if scan else []
+            jobs.extend((job["record"], None) for job in found)
             updates = []
             for record, stage in jobs:
                 try:
@@ -6490,11 +6544,37 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                         state,
                     )
                 )
-            return updates
+            return run_dir, found, updates
 
         self._poll_task = _Task(poll)
-        self._poll_task.signals.finished.connect(self._poll_finished)
+        self._poll_task.signals.finished.connect(self._jobs_polled)
         self._load_pool.start(self._poll_task)
+
+    @QtCore.Slot(object, object)
+    def _jobs_polled(self, result, error):
+        if error is not None or self._closing:
+            self._poll_finished([], error)
+            return
+        run_dir, found, updates = result
+        known = known_attempts(self.jobs)
+        added = []
+        if found and self._live_task is not None:
+            # A submission or resume may be about to register the same attempt.
+            self._next_attempt_scan = 0
+        elif run_dir == self._real_run_dir and not self.session["demo"]:
+            for job in found:
+                if job["record"]["status_path"] not in known:
+                    self.jobs.append(job)
+                    added.append(len(self.jobs) - 1)
+        if not updates:
+            self._poll_task = None
+            return
+        self._poll_finished(updates, None)
+        if added:
+            self._apply_live_state()
+            # Prefer the newest active attempt over a cancelled predecessor.
+            active = [i for i in added if not self._job_terminal(self.jobs[i]["status"])]
+            self.job_table.selectRow((active or added)[-1])
 
     @QtCore.Slot(object, object)
     def _poll_finished(self, updates, error):
@@ -6630,13 +6710,19 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         record = deepcopy(job["record"])
         resources = deepcopy(record.get("resources", job.get("settings", {}).get("execution", {})))
 
+        try:
+            mail_options = self._slurm_email_options() if record.get("kind") == "slurm" else {}
+        except ValueError as exc:
+            self.live_status.setText(str(exc))
+            return
+
         def resume(_p, _c):
             from neutron_imaging_tools import execution
 
             launch = (
                 execution.submit_slurm if record.get("kind") == "slurm" else execution.launch_local
             )
-            kwargs = {"resume": True}
+            kwargs = {"resume": True, **mail_options}
             until = record.get("until") or ("prepare" if job.get("stage") == "prepare" else None)
             if until is not None:
                 kwargs["until"] = until

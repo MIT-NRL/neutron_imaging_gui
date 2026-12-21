@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import numpy as np
 import pyqtgraph as pg
 from qtpy import QtWidgets
 
@@ -28,7 +27,6 @@ class DetectorSlabPreview(QtWidgets.QWidget):
         self.caption.setWordWrap(True)
         layout.addWidget(self.caption)
         self._projection = None
-        self._stride = 1
         self._region = None
         self._core = self._rectangle(COLORS["teal"], z=11)
         self._padding = []
@@ -51,12 +49,7 @@ class DetectorSlabPreview(QtWidgets.QWidget):
         self._projection = projection
         self._region = None
         self.setVisible(projection is not None)
-        if projection is None:
-            self.canvas.set_image(None)
-            return
-        self._stride = max(1, (max(projection.shape) + 383) // 384)
-        step = self._stride
-        self.canvas.set_image(np.ascontiguousarray(projection[::step, ::step]), reset=True)
+        self.canvas.set_image(projection, reset=True)
 
     def set_region(self, bounds, first, count, padding, *, first_variant=1):
         if self._projection is None:
@@ -75,9 +68,8 @@ class DetectorSlabPreview(QtWidgets.QWidget):
             self.caption.setText("No fully supported detector rows.")
             return
 
-        stride = self._stride
-        width = self._projection.shape[1] / stride
-        self._core.setRect(0, first / stride, width, count / stride)
+        width = self._projection.shape[1]
+        self._core.setRect(0, first, width, count)
         rows = f"Row {first}" if count == 1 else f"Rows {first}–{stop - 1}"
         details = []
         if any(padding):
@@ -89,7 +81,7 @@ class DetectorSlabPreview(QtWidgets.QWidget):
                 before = min(pad, first - bounds[0])
                 after = min(pad, bounds[1] - stop)
                 for item, edge, size in zip(self._padding[index], (first - before, stop), (before, after)):
-                    item.setRect(index * lane, edge / stride, lane, size / stride)
+                    item.setRect(index * lane, edge, lane, size)
                     item.setVisible(size > 0)
                 details.append(f"Variant {first_variant + index:02d} {before}/{after}")
         caption = rows

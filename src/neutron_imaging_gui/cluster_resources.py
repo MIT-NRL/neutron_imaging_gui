@@ -245,7 +245,7 @@ class ClusterResourceControls(QtCore.QObject):
             text = selected[0] if selected else "Any GPU type"
         self.gpu_menu.setText(text)
         note = f"Allowed GPU types: {', '.join(selected)}." if selected else "Allow any listed GPU type."
-        self.gpu_menu.setToolTip(note + " When several qualify, compare estimated Slurm start times.")
+        self.gpu_menu.setToolTip(note + " Keep all eligible models available while the job waits in Slurm.")
 
 
 @dataclass(frozen=True)

@@ -155,12 +155,22 @@ the previous selection inactive. **Continue · Reconstruction Tuning** opens
 Tuning and Run use the displayed working values even before acceptance.
 
 In **Tomography → Run**, choose **Local** or **Cluster**. The cluster form
-lists Slurm partitions and allowed GPU types. With multiple allowed types,
-it submits the type with the earliest estimated Slurm start. It estimates peak RAM from the
+lists Slurm partitions and allowed GPU types. On ORCD, select multiple models to
+keep matching nodes eligible while the job waits, or choose **Any GPU type**
+for an unrestricted GPU request. The GUI submits one held job, configures
+and verifies its GPU request, then releases it. A single model uses a
+typed request directly. It estimates peak RAM from the
 prepared dimensions, padded slab size, and reconstruction method. Use
 **Select output crop…** to set the saved XY bounds and the depth controls to set Z.
 New workspaces default to **Local**. For **Cluster**, ensure the compute node
 can read the TIFFs, Python environment and recipe, and write to the run folder.
+For cluster submissions, check **Email notifications** and enter one address
+to receive Slurm messages when the job starts, ends or fails. Preprocessing
+and Run share this setting, including when resuming a job. To prefill the
+address locally, set `NIT_SLURM_EMAIL` before starting the GUI. Notifications
+start unchecked. The address appears in the submitted job script only when
+enabled and is excluded from workspace settings and processing recipes.
+
 The status bar tracks the selected active job without opening the Jobs drawer.
 The percentage estimates overall work across stages and slices. LEAP reports
 the current iteration within each slab. The GUI reads progress twice a second,

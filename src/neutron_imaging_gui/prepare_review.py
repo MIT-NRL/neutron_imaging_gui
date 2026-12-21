@@ -853,14 +853,15 @@ class PrepareReview:
         self.storage_note = label("", muted=True)
         self.storage_note.setWordWrap(True)
         storage.addWidget(self.storage_note)
-        row = QtWidgets.QHBoxLayout()
         self.measure = button("Measure disk use", self.measure_storage)
-        self.keep = button("Keep final & clear intermediates…", self.keep_final)
+        self.keep = button("Clear intermediate caches…", self.keep_final)
+        self.cleanup_note = label("", muted=True)
+        self.cleanup_note.setWordWrap(True)
         self.next = button("Continue to Geometry", self._continue_geometry)
         self.next.setToolTip("Inspect prepared projections and adjust geometry.")
-        for item in (self.measure, self.keep):
-            row.addWidget(item)
-        storage.addLayout(row)
+        storage.addWidget(self.measure)
+        storage.addWidget(self.cleanup_note)
+        storage.addWidget(self.keep)
         result_layout.addWidget(self.summary_heading)
         result_layout.addWidget(self.submission_note)
         result_layout.addWidget(self.summary, 1)
@@ -908,7 +909,6 @@ class PrepareReview:
         # Dose needs an ROI before it can preview or save; offer it as the next action.
         self.dose_roi_button = button("Set open-beam ROI…", w._edit_dose_roi, primary=True)
         self.dose_roi_button.setToolTip("Draw the open-beam region before dose correction.")
-        self.keep.setToolTip("Verify the final transmission and remove intermediate checkpoints.")
         self.measure.setToolTip("Measure actual checkpoint storage for this run.")
         resources = QtWidgets.QHBoxLayout()
         resources.setContentsMargins(0, 0, 0, 0)
@@ -1430,6 +1430,7 @@ class PrepareReview:
         path = w._real_run_dir if current else self.partial_path
         self.actions.setVisible(bool(path))
         self.keep.setVisible(current)
+        self.cleanup_note.setVisible(current)
         self._sync_storage(busy, current, str(path) if path else None)
         self.next.show()
         self.next.setEnabled(not busy and current)
@@ -2145,25 +2146,44 @@ class PrepareReview:
     def _sync_storage(self, busy, preparation_current, run_dir):
         self.measure_path = run_dir
         report = self.storage_report if self.storage_dir == run_dir else None
+        scan = report.get("scan") if report else None
         self.measure.setEnabled(bool(run_dir) and not busy)
         self.keep.setEnabled(
-            preparation_current and bool(report and report["clearable"]) and not busy
+            preparation_current and bool(scan and scan["clearable"]) and not busy
         )
+        if not preparation_current:
+            cleanup = ""
+        elif not scan:
+            cleanup = "Measure disk use to check which intermediate caches can be cleared."
+        elif scan["clearable"]:
+            cleanup = (
+                f"Intermediate caches across {len(scan['branches'])} preparation folders: "
+                f"{self._size(scan['intermediate_bytes'])}. "
+                f"Estimated disk space to free: {self._size(scan['reclaimable_bytes'])}. "
+                "Keeps final prepared projections and attenuation."
+            )
+        elif report["cleared"]:
+            cleanup = "Intermediate caches cleared. Final prepared projections and attenuation are available."
+        else:
+            cleanup = "No intermediate caches available to clear."
+        self.cleanup_note.setText(cleanup)
+        self.keep.setToolTip(cleanup)
         if report:
 
             def size(key):
                 return self._size(report[key])
 
-            self.storage_note.setText(
-                f"{run_dir}\nOn disk {size('total_bytes')}  ·  checkpoints {size('checkpoint_bytes')}"
-                f"  ·  reclaimable {size('reclaimable_bytes')}  ·  retained after clearing {size('retained_bytes')}"
-            )
+            usage = f"{run_dir}\nOn disk {size('total_bytes')} · checkpoints {size('checkpoint_bytes')}"
+            if scan:
+                usage += f"\nCurrent variant retained after clearing {size('retained_bytes')}"
+            self.storage_note.setText(usage)
             self.storage_note.setToolTip(
                 "\n".join(
                     f"{stage}: {self._size(amount)}" for stage, amount in report["stages"].items()
                 )
             )
         else:
+            self.storage_note.setToolTip("")
             self.storage_note.setText(
                 f"Saved checkpoints · {run_dir}"
                 if run_dir
@@ -2177,7 +2197,7 @@ class PrepareReview:
         return f"{value / 1024**2:.2f} MiB"
 
     def measure_storage(self):
-        from .preparation_storage import preparation_storage
+        from .preparation_storage import scan_preparation_storage
 
         w = self.window
         path = getattr(self, "measure_path", None)
@@ -2190,24 +2210,30 @@ class PrepareReview:
 
         w._start_operation(
             "Measuring run storage…",
-            lambda _, cancel: preparation_storage(path, cancel_event=cancel),
+            lambda _, cancel: scan_preparation_storage(path, cancel_event=cancel),
             done,
         )
 
     def keep_final(self):
-        from .preparation_storage import keep_final_preparation, preparation_storage
+        from .preparation_storage import keep_final_scan, scan_preparation_storage
 
         w = self.window
         path = w._real_run_dir
         report = self.storage_report
-        if not report or self.storage_dir != path or not report["clearable"]:
+        scan = report.get("scan") if report else None
+        if self.storage_dir != path or not scan or not scan["clearable"]:
             return
         answer = QtWidgets.QMessageBox.question(
             w,
-            "Keep final preparation and clear intermediates?",
-            f"{path}\n\nClear approximately {self._size(report['reclaimable_bytes'])} of intermediate "
-            "checkpoints from this branch? Prepared transmission, attenuation, recipes, trials and reconstructions "
-            "are retained. Repeating earlier steps will require the source TIFFs.",
+            "Clear intermediate caches?",
+            f"Delete intermediate preprocessing checkpoints across {len(scan['branches'])} "
+            f"preparation folders for this scan?\n\n{path}\n\n"
+            f"Intermediate cache data to remove: {self._size(scan['intermediate_bytes'])}.\n"
+            f"Estimated disk space to free: {self._size(scan['reclaimable_bytes'])}.\n\n"
+            "Shared checkpoint files are counted once. Files linked elsewhere remain stored.\n\n"
+            "Each completed final preparation is verified before cleanup. Prepared transmission, attenuation, "
+            "source TIFFs, recipes, trials and reconstructions are retained. Previewing or repeating "
+            "earlier processing steps may require reading the source TIFFs again.",
             QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel,
             QtWidgets.QMessageBox.Cancel,
         )
@@ -2218,16 +2244,19 @@ class PrepareReview:
         def compact(progress, cancel):
             error = None
             try:
-                updated = keep_final_preparation(path, progress=progress, cancel_event=cancel)
+                updated = keep_final_scan(path, progress=progress, cancel_event=cancel)
             except OSError as exc:
                 # Clearing may have reached the final-only commit before a filesystem
                 # error. Reopen from disk so the next attempt can resume safely.
                 error = str(exc)
-                updated = preparation_storage(path)
+                updated = scan_preparation_storage(path)
             return updated, w._backend().open_dataset(path, reconstruction_stage=stage), error
 
         def done(result):
             self.source = self.source_key = None
+            self.saved_stage = self.project_stage = None
+            self.browser.clear()
+            self.step_state_key = None
             self.storage_report, handle, error = result
             self.storage_dir = path
             w._open_dataset_handle(handle, preserve_geometry=True)
@@ -2236,14 +2265,13 @@ class PrepareReview:
                     f"Checkpoint cleanup interrupted. Review storage and retry: {error}"
                 )
                 return
-            if w._preparation_is_current():
-                w.set_stage("Geometry", "Tomography")
             w.live_status.setText(
-                f"Final preparation retained · {self._size(result[0]['total_bytes'])} on disk."
+                f"Intermediate caches cleared · final preparation retained · "
+                f"{self._size(result[0]['total_bytes'])} on disk."
             )
 
         w._start_operation(
-            "Verifying the final preparation and clearing intermediates…",
+            "Verifying final preparation and clearing intermediate caches…",
             compact,
             done,
             cancellable=False,

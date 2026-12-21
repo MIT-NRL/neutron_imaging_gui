@@ -214,7 +214,8 @@ class RigidAlignmentDialog(QtWidgets.QDialog):
         self.seed.setEnabled(bool(self.fit or geometry.get("motion_shift_px")))
         self.seed.setChecked(self.seed.isEnabled())
         self.seed.setToolTip(
-            "Start from the current fit. Limits are relative to this starting point."
+            "Start from the current saved fit. Limits are relative to this starting point. "
+            "A successful refinement replaces the current fit."
         )
         form.addRow(self.seed)
         self.track = (self.fit or {}).get("cylinder_shift_px", geometry.get("motion_shift_px"))
