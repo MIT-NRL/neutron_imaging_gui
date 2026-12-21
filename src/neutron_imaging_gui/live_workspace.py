@@ -30,8 +30,11 @@ from .cluster_resources import (
     ClusterResources, ClusterResourceControls, GPUAvailabilityDialog,
     discover_cluster_resources, query_gpu_availability,
 )
-from .reconstruction_jobs import known_attempts, reconstruction_attempts
-from .reconstruction_plan import GIB, deskew_bounds, local_gpu_free_bytes, plan_reconstruction
+from .slurm_recovery import attach_check
+from .reconstruction_jobs import (
+    claim_auto_retry, known_attempts, reconstruction_attempts, retry_resources, walltime_seconds,
+)
+from .reconstruction_plan import GIB, deskew_bounds, local_gpu_free_bytes, plan_reconstruction, rough_duration
 from .reconstruction_comparison import (
     ITERATIONS_TIP, PADDING_TIP, PRECONDITIONERS, PRECONDITIONER_TIP, TV_BETA_TIP, TV_DELTA_TIP, TV_TIP,
     ReconstructionComparison,
@@ -113,6 +116,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._placing_dose_roi = False
         self._capabilities = {}
         self._poll_task = None
+        # Keep authorization in memory, bound to the actual submission object.
+        self._auto_retries = {}
         self._cluster_task = None
         self._cluster_inventory = ClusterResources()
         self._cluster_discovered = False
@@ -797,6 +802,23 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         ):
             form.addRow(title, widget)
         self.email_check, self.email_edit = self._add_email_controls(form)
+        self.auto_retry_check = QtWidgets.QCheckBox("Auto-retry new reconstructions twice")
+        self.auto_retry_check.setToolTip(
+            "While this workspace stays open, retry node failures on other nodes and "
+            "double the time limit after a timeout (6 h max on mit_normal_gpu, 48 h on mit_preemptable). "
+            "Applies to new submissions and manual resumes. Uncheck to disarm GUI-managed retries."
+        )
+        self.auto_retry_check.toggled.connect(lambda enabled: None if enabled else self._auto_retries.clear())
+        form.addRow(self.auto_retry_check)
+        self.background_retry_check = QtWidgets.QCheckBox("Keep retries active after closing (ORCD)")
+        self.background_retry_check.setEnabled(False)
+        self.background_retry_check.setToolTip(
+            "Submit a small mit_normal CPU job after each attempt to check its outcome. "
+            "Changing this option affects future submissions only. Cancel the recovery "
+            "job shown in Jobs / Activity to disarm it."
+        )
+        self.auto_retry_check.toggled.connect(self.background_retry_check.setEnabled)
+        form.addRow(self.background_retry_check)
         form.insertRow(2, self._scheduler_budget)
         self.cluster_note = label("", muted=True)
         self._availability_task = None
@@ -887,9 +909,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         form.addRow("VRAM per GPU (GiB)", self.cluster_vram_spin)
         self.cluster_vram_label = form.labelForField(self.cluster_vram_spin)
         self.slab_rate_spin = decimal(0, 0, 86400, decimals=3, suffix=" s")
-        self.slab_rate_spin.setSpecialValueText("Unknown")
+        self.slab_rate_spin.setSpecialValueText("Auto from tuning")
         self.slab_rate_spin.setToolTip(
-            "Optional. Divide a representative block's elapsed seconds by its saved slice count, "
+            "Overrides the promoted tuning estimate. Divide a representative block's elapsed seconds by its saved slice count, "
             "using this method, geometry, padding and target GPU."
         )
         form.addRow("Seconds per slice (optional)", self.slab_rate_spin)
@@ -911,6 +933,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         for control in (self.chunk_spin, self.padding_spin, self.memory_spin,
                         self.iteration_spin, self.slab_rate_spin):
             control.valueChanged.connect(self._refresh_slab_plan)
+        self.walltime_edit.textChanged.connect(self._refresh_slab_plan)
         self.cluster_vram_spin.valueChanged.connect(self._cluster_vram_changed)
         self._build_run_plan(group)
         self.capability_note = label("Checking installed backends…", muted=True)
@@ -1353,6 +1376,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
     def _run_preconditioner_changed(self, value):
         if not self._updating:
             self.session["reconstruction"]["preconditioner"] = value.upper()
+            self._refresh_slab_plan()
             self.mark_dirty()
 
     def _reconstruction_depth_changed(self, *_args):
@@ -2088,7 +2112,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.job_table.setHorizontalHeaderLabels(["Job", "Target", "State", "Progress", "Elapsed"])
         self.resume_button.setText("Resume selected job")
         self.resume_button.setToolTip("Resume with the original settings. Completed checkpoints are reused. "
-                                      "An interrupted chunk starts again.")
+                                      "An interrupted chunk starts again. Slurm reconstruction retries "
+                                      "exclude failed nodes and double the time limit on timeout "
+                                      "(6 h max on mit_normal_gpu, 48 h on mit_preemptable).")
         self.stop_button.setText("Cancel selected job")
         self.refresh_jobs_button.setEnabled(bool(self.jobs or self._real_run_dir) and self._poll_task is None)
         self._job_selected(self.job_table.currentRow(), 0)
@@ -5080,6 +5106,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
         def reconstruct(progress, cancel):
             paths = []
+            timings = {}
             try:
                 previews = []
                 for i, (identifier, candidate) in enumerate(zip(identifiers, recipes)):
@@ -5095,6 +5122,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                         run_dir, candidate, rows, progress=report, cancel_event=cancel, contiguous=True
                     )
                     payload["elapsed_seconds"] = perf_counter() - start
+                    timings[identifier] = payload["elapsed_seconds"]
                     if previews:
                         self._check_comparison_results((previews[0], payload))
                     progress((i + 0.9) / len(recipes), f"Saving {label.lower()}…")
@@ -5105,14 +5133,14 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                         previews.append(payload)
                 if cancel.is_set():
                     raise InterruptedError("Reconstruction comparison canceled")
-                return paths, previews
+                return paths, previews, timings
             except BaseException:
                 for path in paths:
                     rmtree(path, ignore_errors=True)
                 raise
 
         def reconstructed(result):
-            paths, payloads = result
+            paths, payloads, timings = result
             self._discard_old_comparison_payloads(preview_ids)
             self._trial_payloads.update(zip(preview_ids, payloads))
             for number, (identifier, candidate, path) in enumerate(zip(identifiers, recipes, paths), start_number):
@@ -5120,6 +5148,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 self.session["trials"].append({
                     "id": identifier, "name": f"Variant {number:02d} · {panel.describe(settings)}",
                     "variant_number": number,
+                    "elapsed_seconds": timings[identifier], "timed_slices": len(rows),
                     "demo": False, "backend": backend, "method": settings["method"], "geometry": geometry,
                     "parent": run_dir, "recipe": candidate, "checkpoint": path,
                     "comparison_candidate": True, "comparison_pair": pair if identifier in preview_ids else None,
@@ -5393,9 +5422,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         measured_attenuation = {name for name in (storage or {}).get("stages", {}) if name.startswith("attenuation-")}
 
         def reconstruct(progress, cancel):
+            started = perf_counter()
             payload = self._backend().reconstruct_preview(
                 run_dir, recipe, rows, progress=progress, cancel_event=cancel
             )
+            payload["elapsed_seconds"] = perf_counter() - started
             if save:
                 payload["checkpoint"] = self._backend().save_trial(run_dir, identifier, payload)
             report = None
@@ -5427,6 +5458,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                     {
                         "id": identifier,
                         "name": trial_name,
+                        "elapsed_seconds": payload["elapsed_seconds"], "timed_slices": len(rows),
                         "demo": False,
                         "backend": backend_name,
                         "method": method_name,
@@ -5653,7 +5685,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.session["reconstruction"].update(backend=trial["backend"], method=trial["method"])
             self._apply_session()
             self._load_live_options()
-            payload = self._trial_payloads.get(trial.get("id"))
+            payload = (self._trial_payloads.get(trial.get("id"))
+                       or self.reconstruction_comparison.gallery.payload(trial.get("id")))
+            if payload and payload.get("elapsed_seconds") is not None:
+                trial.update(elapsed_seconds=payload["elapsed_seconds"], timed_slices=len(payload["rows"]))
             self._geometry_payload = (
                 payload if payload and payload["rows"] == self.session["geometry"]["rows"] else None
             )
@@ -5847,6 +5882,30 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._local_vram_checked = True
         self._refresh_slab_plan()
 
+    def _tuning_rate(self):
+        trial = next((t for t in self.session["trials"] if t.get("promoted")), None)
+        if not trial or trial.get("parent") != self._real_run_dir or trial.get("backend") != "LEAP":
+            return None
+        settings = (trial.get("recipe") or {}).get("reconstruction", {})
+        method = self.method_combo.currentText()
+        geometry = trial.get("geometry", {})
+        if (trial.get("method") != method or settings.get("pad_each") != self.padding_spin.value()
+                or geometry.get("roll") != self.roll_spin.value()
+                or geometry.get("correction") != self.correction_combo.currentText()):
+            return None
+        if method != "FBP" and (
+            settings.get("num_iter") != self.iteration_spin.value()
+            or bool(settings.get("regularization")) != self.tv_enabled.isChecked()
+            or (method.startswith("RWLS") and settings.get("preconditioner") != self.preconditioner_combo.currentText().upper())
+        ):
+            return None
+        elapsed = trial.get("elapsed_seconds") or 0
+        count = trial.get("timed_slices") or 0
+        if (isinstance(count, int) and count > 0 and isinstance(elapsed, (float, int))
+                and elapsed > 0 and math.isfinite(elapsed)):
+            return elapsed / count, f"{elapsed:.2f} s for {count} tuning slice{'s' if count != 1 else ''}"
+        return None
+
     def _refresh_slab_plan(self, *_args):
         if not self._live_ready or self._updating or self.stage != "Run" or self.mode != "Tomography":
             return
@@ -5910,11 +5969,14 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 self.slab_rate_spin.setValue(0)
             self._slab_timing_key = timing_key
         rate = self.slab_rate_spin.value()
+        source = "entered rate"
+        if not rate:
+            rate, source = self._tuning_rate() or (0, "")
         chunk = self.chunk_spin.value()
         depth = stop - start
         plan = plan_reconstruction(
             shape, depth=depth, slices=chunk, padding=padding, method=method, model_roll=roll,
-            pixel_aspect=aspect, ram_bytes=ram_gib * GIB, vram_bytes=gpu, seconds_per_slice=rate,
+            pixel_aspect=aspect, ram_bytes=ram_gib * GIB, vram_bytes=gpu, seconds_per_slice=self.slab_rate_spin.value(),
         )
         self._ram_suggestion = math.ceil(plan.ram_bytes / (0.85 * GIB))
         self.apply_ram_suggestion.setEnabled(not local and self.memory_spin.value() != self._ram_suggestion
@@ -5932,7 +5994,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             f"Estimated peak RAM {plan.ram_bytes/GIB:.2f} GiB / {ram_gib:.2f} GiB · "
             f"VRAM {plan.vram_bytes/GIB:.2f} GiB on one GPU / {gpu_budget}",
             f"Resuming repeats up to {redo} unfinished slices"
-            + (f" (~{redo * rate:.0f} s at the entered rate)." if rate else "."),
+            + (f" (~{redo * rate:.0f} s at this rate)." if rate else "."),
         ]
         limit = "Available RAM within budget" if local else "Requested RAM"
         self.chunk_summary.setText(
@@ -5940,6 +6002,18 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             f"GPU memory · {gpu_budget}\n"
             f"{plan.blocks} {'chunk' if plan.blocks == 1 else 'chunks'} · up to {redo} × {saved_y} × {saved_x} voxels each"
         )
+        if rate:
+            estimate = f"Full volume ({height} slices) {rough_duration(height * rate)}"
+            if depth != height:
+                estimate += f" · selected {depth} slices {rough_duration(depth * rate)}"
+            self.chunk_summary.setText(self.chunk_summary.text() + "\n" + estimate)
+            walltime = walltime_seconds(self.walltime_edit.text())
+            if not local and walltime and depth * rate > walltime:
+                if redo * rate >= walltime:
+                    lines.insert(0, "One chunk may exceed walltime. Reduce slices per chunk or request more time.")
+                else:
+                    lines.insert(0, "Estimated runtime exceeds walltime. Allow more time or enable checkpoint retries.")
+            lines.append(f"Based on {source}. Hardware, chunk size and I/O can change runtime. Queue time excluded.")
         self._slab_suggestion = n = plan.suggested_slices
         if n:
             tip = f"Suggested chunk · {n} slices ({n * saved_y * saved_x * 4 / GIB:.2f} GiB output)"
@@ -6035,6 +6109,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 )
             recipe = self._recipe()
             run_dir = self._real_run_dir
+            recipe["output"]["directory"] = str(Path(run_dir).resolve())
             resources = deepcopy(self._resources())
             target = self.target_combo.currentText()
             if target == "Cluster" and resources["gpus"] < 1:
@@ -6060,6 +6135,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.live_status.setText(str(exc))
             return
 
+        background = self.auto_retry_check.isChecked() and self.background_retry_check.isChecked()
+
         def launch(progress, _cancel):
             from neutron_imaging_tools import execution
             from neutron_imaging_tools.workflow import save_recipe
@@ -6069,7 +6146,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 progress(0, "Configuring GPU choices with Slurm…")
             save_recipe(recipe, path)
             if target == "Cluster":
-                return execution.submit_slurm(path, run_dir, resources, **mail_options)
+                record = execution.submit_slurm(path, run_dir, resources, **mail_options)
+                if background:
+                    attach_check(record, **mail_options)
+                return record
             return execution.launch_local(path, run_dir, resources)
 
         def launched(record):
@@ -6087,6 +6167,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 }
             )
             self._refresh_jobs()
+            if target == "Cluster":
+                self._arm_auto_retry(record, mail_options)
             self.job_table.selectRow(len(self.jobs) - 1)
             self.live_status.setText(f"{target} job {record.get('job_id', '')}: {record['status']}")
             self.mark_dirty()
@@ -6256,6 +6338,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         view = self._progress_slices.get(job["record"].get("progress_path"))
         if view is not None and telemetry.get("blocks") != (previous or {}).get("blocks"):
             view.update_blocks(telemetry.get("blocks", ()))
+        if (telemetry.get("blocks") and telemetry["blocks"] != (previous or {}).get("blocks")
+                and self.mode == "Tomography" and self._dataset is not None
+                and job["record"].get("run_dir") == self._real_run_dir):
+            self._rebuild_tree()
         return True
 
     def _populate_project_items(self, root):
@@ -6317,6 +6403,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         records = sorted(store.list_stages(), key=lambda r: names.index(r["name"])
                          if r["name"] in names else len(names))
         parents = {entry["identity"]: entry["name"] for entry in records}
+        if results is not None:
+            self._add_partial_volumes(results, run_dir, records)
         for record in records:
             name, arrays = record["name"], record["arrays"]
             metadata = record.get("metadata", {})
@@ -6361,6 +6449,36 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             if "volume" in arrays and method:
                 history = f"Reconstructed with {method}\n" + history
             item.setToolTip(0, f"{item.text(0)}\n{size_text}\n{history}{record['path']}")
+
+    def _add_partial_volumes(self, results, run_dir, records):
+        # Resume can span multiple attempts. Discover committed slabs on disk
+        # even if the worker died before reporting progress or the GUI was closed.
+        complete = {r["name"] for r in records if "volume" in r["arrays"]}
+        groups = {}
+        for record in records:
+            name = record["name"]
+            key, _, offset = name.removeprefix("chunk-").rpartition("-")
+            if not name.startswith("chunk-") or not key or f"reconstruction-{key}" in complete:
+                continue
+            metadata = record.get("metadata", {})
+            start, stop = metadata.get("z_start"), metadata.get("z_stop")
+            shape = record["arrays"].get("volume", {}).get("shape", ())
+            if (type(start) is not int or type(stop) is not int or not 0 <= start < stop
+                    or offset != f"{start:07d}" or len(shape) != 3 or shape[0] != stop - start):
+                continue
+            groups.setdefault(key, []).append((name, start, stop))
+        for key, blocks in sorted(groups.items()):
+            blocks.sort(key=lambda block: block[1])
+            count = sum(stop - start for _, start, stop in blocks)
+            title = f"Partial volume · {count} slices · {key[:8]}"
+            item = QtWidgets.QTreeWidgetItem(results, [title])
+            item.setData(0, QtCore.Qt.UserRole, ("partial_volume", (run_dir, key, blocks)))
+            item.setToolTip(0, f"{title}\nSaved axial slices only · z " + ", ".join(
+                f"{start}–{stop - 1}" for _, start, stop in blocks
+            ))
+            view = self._progress_slices.get((run_dir, key))
+            if view is not None:
+                view.update_blocks(blocks)
 
     def _project_menu(self, pos):
         item = self.project_tree.itemAt(pos)
@@ -6453,6 +6571,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     def _project_selected(self, item, column):
         value = item.data(0, QtCore.Qt.UserRole)
+        if self._live_ready and not self.session["demo"] and value and value[0] == "partial_volume":
+            run_dir, key, blocks = value[1]
+            self._show_saved_slices(run_dir, (run_dir, key), blocks, f"Partial volume · {key[:8]}")
+            return
         if self._live_ready and not self.session["demo"] and value and value[0] == "radiography_variant":
             self.compare_radiography_variants(focused=value[1])
             return
@@ -6515,8 +6637,19 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.job_detail.setText(
                 f"{record.get('kind', '')} · {self.jobs[row]['status']}"
                 + (f" · {gpu_type} GPU" if gpu_type else "")
+                + (f" · recovery job {record['recovery_job_id']}" if record.get("recovery_job_id") else "")
+                + (" · Slurm recovery setup failed, keep GUI open" if record.get("recovery_error") else "")
+                + (f" · node {record['node_list']}" if record.get("node_list") else "")
+                + (f" · exit {record['exit_code']}" if record.get("exit_code") else "")
+                + (f" · replaces {resources['replaces']}" if resources.get("replaces") else "")
+                + (f" · {resources['walltime']} limit" if record.get("kind") == "slurm"
+                   and resources.get("walltime") else "")
                 + (f" · {telemetry['message']}" if telemetry.get("message") else "")
             )
+            if (str(record.get("exit_code", "")).split(":")[0] == "139"
+                    and self.jobs[row].get("settings", {}).get("reconstruction", {}).get("backend") == "leap"):
+                self.job_detail.setText(self.job_detail.text() + " · LEAP segmentation fault. "
+                                        "Try a new submission with one GPU and more host RAM.")
             if record.get("result_error"):
                 self.job_detail.setText(f"{self.jobs[row]['status']} · {record['result_error']}")
             self.job_detail.setToolTip(record.get("log_path") or record.get("run_dir", ""))
@@ -6580,6 +6713,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     def _poll_jobs(self, *, manual=True):
         if self.session["demo"] or self._poll_task is not None or self._closing:
+            return
+        if self._retry_interrupted_job():
             return
         run_dir = self._real_run_dir
         scan = bool(run_dir and self._live_task is None
@@ -6725,6 +6860,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                     self.log(f"Job completed at {run_dir}. {state['result_error']}")
         self._refresh_jobs()
         if job_ended:
+            # A worker can die between committing a slab and publishing progress.
+            if self.mode == "Tomography" and self._dataset is not None:
+                self._rebuild_tree()
             self._apply_live_state()
         if updates:
             self.session["execution_jobs"] = deepcopy(self.jobs)
@@ -6735,6 +6873,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.open_checkpoint(prepared_dirs[-1], preserve_settings=True)
         else:
             self._open_pending_volume()
+        self._retry_interrupted_job()
 
     def _open_pending_volume(self):
         if self._live_task is not None or self._closing or self._pending_volume is None:
@@ -6768,8 +6907,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         return None
 
     def _show_running_slices(self):
-        from .reconstruction_run_views import RunningSlicesDialog
-
         row = self.job_table.currentRow()
         if not 0 <= row < len(self.jobs):
             return
@@ -6777,14 +6914,21 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         key = record.get("progress_path")
         if not key:
             return
+        telemetry = self._read_job_progress(record) or record.get("telemetry", {})
+        self._show_saved_slices(record["run_dir"], key, telemetry.get("blocks", ()))
+
+    def _show_saved_slices(self, run_dir, key, blocks, title=None):
+        from .reconstruction_run_views import RunningSlicesDialog
+
         view = self._progress_slices.get(key)
         if view is None:
-            view = RunningSlicesDialog(record["run_dir"], self)
+            view = RunningSlicesDialog(run_dir, self)
+            if title:
+                view.setWindowTitle(title)
             view.setAttribute(QtCore.Qt.WA_DeleteOnClose)
             view.destroyed.connect(lambda: self._progress_slices.pop(key, None))
             self._progress_slices[key] = view
-        telemetry = self._read_job_progress(record) or record.get("telemetry", {})
-        view.update_blocks(telemetry.get("blocks", ()))
+        view.update_blocks(blocks)
         view.show()
         view.raise_()
 
@@ -6800,11 +6944,46 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             "completed",
         }:
             return
+        self._resume_job(job)
+
+    def _arm_auto_retry(self, record, mail_options, remaining=2):
+        if record.get("recovery_job_id"):
+            return
+        if (remaining and self.auto_retry_check.isChecked() and record.get("kind") == "slurm"
+                and record.get("until") == "reconstruct" and record.get("status_path")):
+            self._auto_retries[id(record)] = (record, remaining, mail_options)
+
+    def _retry_interrupted_job(self):
+        if self._live_task is not None or self._closing or self.session["demo"]:
+            return False
+        for job in self.jobs:
+            record = job["record"]
+            if id(record) not in self._auto_retries or not self._job_terminal(job["status"]):
+                continue
+            _, remaining, mail_options = self._auto_retries.pop(id(record))
+            reason = job["status"].upper().split()[0].rstrip("+")
+            if reason not in {"NODE_FAIL", "TIMEOUT"} or self._run_in_progress(record["run_dir"]):
+                continue
+            if reason == "NODE_FAIL" and not record.get("node_list"):
+                self.log("Auto-retry skipped because Slurm did not report the failed node.")
+                continue
+            self._resume_job(job, remaining=remaining, saved_mail=mail_options)
+            return True
+        return False
+
+    def _resume_job(self, job, *, remaining=None, saved_mail=None):
+        automatic = remaining is not None
+        background = not automatic and self.auto_retry_check.isChecked() and self.background_retry_check.isChecked()
         record = deepcopy(job["record"])
         resources = deepcopy(record.get("resources", job.get("settings", {}).get("execution", {})))
 
         try:
-            mail_options = self._slurm_email_options() if record.get("kind") == "slurm" else {}
+            mail_options = {}
+            if record.get("kind") == "slurm":
+                if automatic:
+                    mail_options = saved_mail
+                else:
+                    mail_options = self._slurm_email_options()
         except ValueError as exc:
             self.live_status.setText(str(exc))
             return
@@ -6819,9 +6998,25 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             until = record.get("until") or ("prepare" if job.get("stage") == "prepare" else None)
             if until is not None:
                 kwargs["until"] = until
-            return launch(record["recipe_path"], record["run_dir"], resources, **kwargs)
+            options = resources
+            if record.get("kind") == "slurm" and until != "prepare":
+                if job["status"].upper().startswith("NODE_FAIL") and not record.get("node_list"):
+                    # Older projects may predate storage of the accounting NodeList.
+                    current = execution.poll_slurm(record["job_id"])
+                    if not current.get("node_list") or not current["state"].startswith("NODE_FAIL"):
+                        raise ValueError("Cannot confirm the failed node. Check Slurm before submitting again.")
+                    record["node_list"] = current["node_list"]
+                options = retry_resources(record, job["status"], resources)
+            if automatic:
+                claim_auto_retry(record)
+            attempt = launch(record["recipe_path"], record["run_dir"], options, **kwargs)
+            if background and record.get("kind") == "slurm" and until != "prepare":
+                attach_check(attempt, **mail_options)
+            return attempt
 
         def resumed(attempt):
+            self._auto_retries.pop(id(job["record"]), None)
+            self._arm_auto_retry(attempt, mail_options, remaining - 1 if automatic else 2)
             job.setdefault("previous_attempts", []).append(record)
             job.update(
                 record=attempt, status=attempt["status"], started=time.time(), elapsed=0, progress=0
@@ -6840,7 +7035,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             )
 
         self._start_operation(
-            "Resuming saved job from checkpoints…", resume, resumed, cancellable=False
+            f"Auto-retrying job {record['job_id']} after {job['status']}…"
+            if automatic else "Resuming saved job from checkpoints…",
+            resume, resumed, cancellable=False
         )
 
     def stop_demo_job(self):
@@ -6853,6 +7050,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if self._job_terminal(job["status"]):
             return
         record = deepcopy(job["record"])
+
+        self._auto_retries.pop(id(job["record"]), None)
 
         def stop(_p, _c):
             from neutron_imaging_tools import execution
@@ -7279,6 +7478,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         number_reconstruction_variants(session)
         super()._replace_session(session, demo=demo)
         if self._live_ready:
+            self._auto_retries.clear()
             self.jobs = deepcopy(session.get("execution_jobs", [])) if not demo else []
             self._load_live_options()
             self.include_subfolders.setChecked(bool(session.get("source_directories", {}).get("recursive")))

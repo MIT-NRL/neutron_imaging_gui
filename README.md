@@ -171,6 +171,26 @@ address locally, set `NIT_SLURM_EMAIL` before starting the GUI. Notifications
 start unchecked. The address appears in the submitted job script only when
 enabled and is excluded from workspace settings and processing recipes.
 
+Select **Auto-retry new reconstructions twice** before submitting or manually
+resuming a cluster reconstruction. By default the workspace must stay open.
+Unchecking the option disarms GUI-managed retries. Opening a saved project or
+discovering an existing job never enables automatic submissions for that job.
+After a Slurm `NODE_FAIL`, the GUI excludes the reported node. After a
+`TIMEOUT`, it doubles the time request, up to 6 hours on `mit_normal_gpu`
+and 48 hours on `mit_preemptable`.
+Both automatic retries and **Resume selected job** reuse the frozen recipe
+and completed checkpoints. The interrupted chunk starts again. Cancellations,
+out-of-memory errors and application crashes need manual review. For a
+different GPU count or RAM request, submit again from Run with the new budget.
+
+For unattended ORCD runs, also check **Keep retries active after closing (ORCD)**.
+Slurm schedules a short CPU job on `mit_normal` after each eligible attempt.
+The check needs the GUI checkout and Python environment on the shared filesystem.
+It skips a superseded submission. The checkbox only affects future submissions.
+To disarm an existing check, cancel its recovery job ID from **Jobs / Activity**
+using `scancel <id>`. Check the attempt folder for `recovery-*.log` and reopen
+the run folder to discover replacement jobs.
+
 The status bar tracks the selected active job without opening the Jobs drawer.
 The percentage estimates overall work across stages and slices. LEAP reports
 the current iteration within each slab. The GUI reads progress twice a second,
@@ -179,6 +199,17 @@ inspect saved slices as slabs finish. **Chunking and memory** shows available
 RAM within the local budget or requested cluster RAM, GPU memory when known,
 and a suggested chunk size. **Use one chunk** selects the whole depth. Check
 the peak estimates before launching.
+
+Tuning scales elapsed time per sampled slice to the full detector height.
+Promote a matching LEAP trial to see the full and selected depth estimates in
+**Chunking and memory**. A measured seconds-per-slice entry overrides this rate.
+Small samples include setup and padding overhead. Chunk size, GPU and storage
+can change runtime. The estimate excludes queue time.
+
+Open **Reconstructions → Partial volume** in the project tree to browse saved
+axial slices, including after reopening the run. The tooltip lists saved ranges.
+Gaps are marked unavailable. Once the final volume is committed it replaces
+the partial entry.
 
 After cancellation, select the attempt in **Jobs / Activity**. Its completed
 chunks are listed by slice range and stored under the displayed

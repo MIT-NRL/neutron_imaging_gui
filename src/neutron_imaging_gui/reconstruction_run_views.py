@@ -116,11 +116,13 @@ class RunningSlicesDialog(QtWidgets.QDialog):
         from neutron_imaging_tools.workflow import StageStore
 
         stage = next(((name, start) for name, start, stop in self._blocks if start <= index < stop), None)
-        if stage is not None and self.root.is_dir():
-            name, start = stage
-            try:
-                volume = StageStore(self.root).open_stage(name)["volume"]
-                step = max(1, (max(volume.shape[1:]) + 1023) // 1024)
-                self.canvas.set_image(volume[index - start, ::step, ::step], f"Axial slice {index}")
-            except (ValueError, KeyError, OSError):
-                self.canvas.set_image(None, "Saved slice unavailable")
+        if stage is None or not self.root.is_dir():
+            self.canvas.set_image(None, f"Axial slice {index} unavailable")
+            return
+        name, start = stage
+        try:
+            volume = StageStore(self.root).open_stage(name)["volume"]
+            step = max(1, (max(volume.shape[1:]) + 1023) // 1024)
+            self.canvas.set_image(volume[index - start, ::step, ::step], f"Axial slice {index}")
+        except (ValueError, KeyError, IndexError, OSError):
+            self.canvas.set_image(None, "Saved slice unavailable")

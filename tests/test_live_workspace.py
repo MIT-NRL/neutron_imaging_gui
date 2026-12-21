@@ -3246,7 +3246,8 @@ class LiveWorkspaceTests(unittest.TestCase):
             return dict(images=[np.full((32, 32), value, np.float32)], rows=rows,
                         backend="leap", method=recon["method"], geometry=recipe["geometry"], recipe=recipe)
 
-        with mock.patch("neutron_imaging_gui.live_backend.reconstruct_preview", side_effect=preview) as run:
+        with mock.patch("neutron_imaging_gui.live_workspace.perf_counter", side_effect=[0, 1, 10, 12]), \
+             mock.patch("neutron_imaging_gui.live_backend.reconstruct_preview", side_effect=preview) as run:
             panel.run_button.click()
             self.wait_for_task()
         self.assertEqual(run.call_count, 2)
@@ -3280,6 +3281,11 @@ class LiveWorkspaceTests(unittest.TestCase):
             self.assertEqual(applied[key], refined[key])
         self.assertEqual(applied["z_range"], [3, 13])
         self.assertEqual(applied["chunk_size"], 7)
+        self.assertIn("Full volume (24 slices) ~48 s", w.chunk_summary.text())
+        self.assertIn("selected 10 slices ~20 s", w.chunk_summary.text())
+        self.assertIn("tuning slice", w.slab_plan_note.text())
+        w.iteration_spin.setValue(12)
+        self.assertNotIn("Full volume", w.chunk_summary.text())
 
     def test_leap_calibration_selection_and_adopted_recipe(self):
         self.dataset()
@@ -3846,6 +3852,91 @@ class LiveWorkspaceTests(unittest.TestCase):
             release.set()
             self.wait_for_task()
 
+    def test_partial_volume_from_saved_slabs_without_job_history(self):
+        self.dataset()
+        w = self.window
+        store = w._dataset.store
+        key = "abcdef0123456789"
+        for z in (3, 6):
+            store.write_stage(
+                f"chunk-{key}-{z:07d}", {"volume": np.full((2, 5, 6), z, np.float32)},
+                {"z_start": z, "z_stop": z + 2},
+            )
+        w.session_path = self.root / "partial_volume.json"
+        self.assertTrue(w.save_workspace())
+        self.assertTrue(w.open_session_path(w.session_path))
+        self.wait_for_task()
+
+        def partial_items():
+            return w.project_tree.findItems(
+                "Partial volume", QtCore.Qt.MatchStartsWith | QtCore.Qt.MatchRecursive
+            )
+
+        item, = partial_items()
+        self.assertIn("4 slices", item.text(0))
+        w._project_selected(item, 0)
+        viewer = w._progress_slices[(w._real_run_dir, key)]
+        self.assertEqual(viewer.row.value(), 7)
+        np.testing.assert_allclose(viewer.canvas.image, 6)
+        viewer.row.setValue(5)
+        self.assertIsNone(viewer.canvas.image)
+        viewer.row.setValue(3)
+        np.testing.assert_allclose(viewer.canvas.image, 3)
+        viewer.close()
+        store.write_stage(f"reconstruction-{key}", {"volume": np.zeros((5, 5, 6), np.float32)}, {})
+        w._rebuild_tree()
+        self.assertFalse(partial_items())
+
+    def test_cluster_auto_retry_is_bounded_and_preserves_checkpoint_request(self):
+        w = self.window
+        self.assertFalse(w.auto_retry_check.isChecked())
+        w.auto_retry_check.setChecked(True)
+
+        def submit(recipe_path, run_dir, resources, **kwargs):
+            directory = self.root / f"submission-{start.call_count}"
+            directory.mkdir()
+            return dict(kind="slurm", job_id=str(start.call_count), run_dir=str(run_dir),
+                        recipe_path=str(recipe_path), status_path=str(directory / "status.json"),
+                        status="submitted", resources=resources, until="reconstruct")
+
+        with mock.patch("neutron_imaging_tools.execution.submit_slurm", side_effect=submit) as start:
+            resources = {"walltime": "1-06:00:00", "partition": "mit_preemptable"}
+            original = start(str(self.root / "recipe.json"), str(self.root), resources)
+            job = dict(name="Reconstruction", target="Cluster", status="submitted",
+                       record=original, progress=0, elapsed=0, settings={})
+            w.jobs = [job]
+            w._arm_auto_retry(original, {"mail_user": "notify@example.org"})
+            for reason, count in [("NODE_FAIL", 2), ("TIMEOUT", 3), ("TIMEOUT", 3)]:
+                state = dict(source="sacct", state=reason, node_list="node3")
+                with mock.patch("neutron_imaging_tools.execution.poll_slurm", return_value=state):
+                    w._poll_jobs()
+                    self.wait_for_task()
+                self.assertEqual(start.call_count, count, w.live_status.text())
+                self.assertTrue(start.call_args.kwargs["resume"])
+                self.assertEqual(start.call_args.kwargs["mail_user"], "notify@example.org")
+                self.assertEqual(start.call_args.args[:2], (original["recipe_path"], original["run_dir"]))
+                self.assertEqual(start.call_args.args[2]["exclude_nodes"], ["node3"])
+            self.assertEqual(start.call_args.args[2]["walltime"], "48:00:00")
+            self.assertEqual(start.call_args.args[2]["replaces"], "2")
+            self.assertEqual(len(job["previous_attempts"]), 2)
+            self.assertTrue(Path(original["status_path"]).with_name("auto-retry.claim").exists())
+            w.job_table.selectRow(0)
+            w.resume_demo_job()
+            self.wait_for_task()
+            self.assertEqual(start.call_count, 4)
+            self.assertNotIn("mail_user", start.call_args.kwargs)
+
+    def test_auto_retry_ignores_failures_cancellation_and_recovered_jobs(self):
+        w = self.window
+        w.auto_retry_check.setChecked(True)
+        for reason in ("FAILED", "CANCELLED", "OUT_OF_MEMORY", "NODE_FAIL", "TIMEOUT"):
+            record = dict(kind="slurm", job_id="4", run_dir=str(self.root),
+                          status_path=str(self.root / "status.json"), until="reconstruct")
+            w.jobs = [dict(record=record, status=reason)]
+            if reason != "TIMEOUT":
+                w._arm_auto_retry(record, {})
+            self.assertFalse(w._retry_interrupted_job())
+
     def test_cluster_submission_and_polling_are_explicit_and_persisted(self):
         self.dataset()
         progress_path = self.root / "job-progress.json"
@@ -3873,11 +3964,18 @@ class LiveWorkspaceTests(unittest.TestCase):
                 "resources": resources,
             }
 
+        self.window.auto_retry_check.setChecked(True)
+        self.window.background_retry_check.setChecked(True)
         with mock.patch(
             "neutron_imaging_tools.execution.submit_slurm", side_effect=submit
-        ) as start:
+        ) as start, mock.patch(
+            "neutron_imaging_gui.slurm_recovery.schedule_check", return_value="12346"
+        ) as check:
             self.window.simulate_reconstruction()
             self.wait_for_task()
+        check.assert_called_once()
+        self.assertEqual(self.window.jobs[0]["record"]["recovery_job_id"], "12346")
+        self.assertFalse(self.window._auto_retries)
         self.assertEqual(start.call_count, 1)
         self.assertEqual(start.call_args.kwargs["mail_user"], "notify@example.org")
         self.assertEqual(start.call_args.args[2]["partition"], "gpu_test")
@@ -4599,6 +4697,12 @@ class LiveWorkspaceTests(unittest.TestCase):
         w.apply_slab_suggestion.click()
         self.assertEqual(w._recipe()["reconstruction"]["chunk_size"], 3)
         self.assertIn("~60 s", w.slab_plan_note.text())
+        w.walltime_edit.setText("00:00:45")
+        self.assertIn("One chunk may exceed walltime", w.slab_plan_note.text())
+        w.walltime_edit.setText("00:02:00")
+        self.assertIn("Estimated runtime exceeds walltime", w.slab_plan_note.text())
+        w.walltime_edit.setText("1-00:00:00")
+        self.assertNotIn("exceeds walltime", w.slab_plan_note.text())
         with mock.patch("neutron_imaging_gui.live_workspace.local_gpu_free_bytes", return_value=6 * GIB):
             w.target_combo.setCurrentText("Local")
             w.refresh_gpu_memory.click()

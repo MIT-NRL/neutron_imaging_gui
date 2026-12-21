@@ -6,6 +6,7 @@ from qtpy import QtCore, QtWidgets
 from .comparison_display import ComparisonDisplay
 from .reconstruction_gallery import ReconstructionGallery
 from .reconstruction_levels import ReconstructionLevelControls, ReconstructionLevels
+from .reconstruction_plan import rough_duration
 from .reconstruction_region import DetectorSlabPreview
 from .view_navigation import LinkedImageViews
 from .workspace import button, combo, decimal, form_group, integer, label
@@ -560,7 +561,14 @@ class ReconstructionComparison:
         self.slice.setVisible(self.slice.maximum() > 0)
         self.slice_label.setText(f"Detector row {row}")
         self.slice_label.setVisible(row is not None)
-        times = [payload.get("elapsed_seconds") if payload is not None else None for payload in self.payloads]
-        self.info.setText(self.difference_reason or " · ".join(
-            f"{name} {elapsed:.1f} s" for name, elapsed in zip(numbers, times) if elapsed is not None
-        ))
+        times = []
+        height = self.row_bounds[1] - self.row_bounds[0]
+        for name, payload in zip(numbers, self.payloads):
+            elapsed = payload.get("elapsed_seconds") if payload is not None else None
+            if elapsed is None:
+                continue
+            timing = f"{name} {elapsed:.1f} s"
+            if height and payload["rows"] and elapsed > 0 and np.isfinite(elapsed):
+                timing += f" (full volume {rough_duration(elapsed * height / len(payload['rows']))})"
+            times.append(timing)
+        self.info.setText(self.difference_reason or " · ".join(times))

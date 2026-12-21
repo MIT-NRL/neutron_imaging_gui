@@ -10,6 +10,15 @@ import numpy as np
 GIB = 1024**3
 
 
+def rough_duration(seconds):
+    """Display a scaled timing without implying second-level precision on long runs."""
+    if seconds < 60:
+        return f"~{max(1, round(seconds))} s"
+    if seconds < 3600:
+        return f"~{seconds / 60:.0f} min"
+    return f"~{seconds / 3600:.1f} h"
+
+
 @lru_cache(maxsize=64)
 def deskew_bounds(shape_yx, roll_deg, pixel_width, pixel_height):
     """NIT's largest centered-row valid rectangle for a finite detector plane.
