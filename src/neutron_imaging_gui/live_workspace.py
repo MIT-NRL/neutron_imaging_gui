@@ -9,6 +9,7 @@ import importlib
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -27,10 +28,12 @@ from .processing import (RADIOGRAPHY_OUTPUTS, ReductionConfig, discover_tiffs,
 from .preparation_runs import preparation_directory
 from .radiography_settings import MERGE_METHODS, encode_settings, load_settings
 from .cluster_resources import (
+    PartitionCombo,
     ClusterResources, ClusterResourceControls, GPUAvailabilityDialog,
     discover_cluster_resources, query_gpu_availability,
 )
 from .slurm_recovery import attach_check
+from .postprocessing_workspace import POSTPROCESSED_VOLUME_TITLE, PostprocessingWorkspace, processing_history
 from .reconstruction_jobs import (
     claim_auto_retry, known_attempts, reconstruction_attempts, retry_resources, walltime_seconds,
 )
@@ -42,7 +45,9 @@ from .reconstruction_comparison import (
     ITERATIONS_TIP, PADDING_TIP, PRECONDITIONERS, PRECONDITIONER_TIP, TV_BETA_TIP, TV_DELTA_TIP, TV_TIP,
     ReconstructionComparison,
 )
-from .volume_checkpoint import CROP_STAGE_PREFIX, POSTPROCESS_STAGE_PREFIX, delete_volume_checkpoint, is_volume_stage
+from .volume_checkpoint import (
+    CROP_STAGE_PREFIX, POSTPROCESS_STAGE_PREFIX, SAVED_PREFIX, WORKING_PREFIX, delete_volume_checkpoint, is_volume_stage,
+)
 from .stage_progress import StageProgressBar
 from .stage_browser import STAGE_TITLES, stage_title
 from .rigid_alignment_dialog import RigidAlignmentDialog, has_pitch, summary as rigid_summary
@@ -88,8 +93,14 @@ class _Task(QtCore.QRunnable):
 class LiveWorkspaceWindow(WorkspaceWindow):
     """Connect explicit real-data actions to bounded workers and durable checkpoints."""
 
+    inventory_changed = QtCore.Signal(object)
+
     def __init__(self, *args, **kwargs):
         # The base constructor dispatches several overridden refresh methods.
+        project_root = os.environ.get("NIG_PROJECT_ROOT")
+        export_root = os.environ.get("NIG_VOLUME_EXPORT_ROOT")
+        self._project_root = Path(project_root).expanduser().resolve() if project_root else None
+        self._volume_export_root = Path(export_root).expanduser().resolve() if export_root else None
         self._live_ready = False
         self._live_task = None
         self._live_done = None
@@ -128,7 +139,6 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._real_run_dir = None
         super().__init__(*args, **kwargs)
         self._build_live_controls()
-        from .postprocessing_workspace import PostprocessingWorkspace
         from .prepare_review import PrepareReview
         from .radiography_process import RadiographyProcess
         from .stage_dock import StageDocks
@@ -679,10 +689,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         from .processing_resources import ProcessingResources
         self.processing_resources = ProcessingResources(self)
         self.data_inspector.layout().insertWidget(5, self.processing_resources)
-        checkout = Path(__file__).resolve().parents[2]
-        default_dir = (checkout if (checkout / "pyproject.toml").is_file() else Path.cwd()) / "runs"
-        default_dir /= datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        self.output_edit = QtWidgets.QLineEdit(str(default_dir))
+        self.output_edit = QtWidgets.QLineEdit(str(self._new_run_directory()))
         form.addRow("Run directory", self.output_edit)
         form.addRow(button("Choose output folder…", self.choose_output_folder,
                            tip="Choose where to save processed data and checkpoints."))
@@ -774,6 +781,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.geometry_inspector.layout().insertWidget(3, self.rigid_export)
         self._cylinder_selection = None
         self.running_slices_button = button("View saved slices…", self._show_running_slices)
+        self.open_postprocessed_result_button = button("Open postprocessed result", self._open_postprocessed_result)
+        self.open_postprocessed_result_button.hide()
         self.checkpoint_info = QtWidgets.QWidget()
         row = QtWidgets.QHBoxLayout(self.checkpoint_info)
         row.setContentsMargins(0, 0, 0, 0)
@@ -787,6 +796,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.job_body.layout().insertWidget(2, self.checkpoint_info)
         self.checkpoint_info.hide()
         self.job_body.layout().itemAt(1).layout().insertWidget(2, self.running_slices_button)
+        self.job_body.layout().itemAt(1).layout().insertWidget(2, self.open_postprocessed_result_button)
 
         group, form = form_group("Scheduler / executable")
         self.scheduler_group = group
@@ -833,10 +843,18 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         form.addRow(self.gpu_availability)
         form.addRow(self.cluster_refresh)
         self.cluster_resources.changed.connect(self._cluster_selection_changed)
-        self.prepare_cluster_controls = []
+        self.prepare_partition = self._partition_selector()
+        self.partition_edit.textChanged.connect(self.prepare_partition.setEditText)
+        self.prepare_partition.currentTextChanged.connect(self.partition_edit.setText)
+        self._prepare_resource_form.addRow("Partition", self.prepare_partition)
+        refresh = button("Refresh partitions", self._discover_cluster_resources)
+        self._prepare_resource_form.addRow(refresh)
+        self.prepare_cluster_controls = [
+            self.prepare_partition, self._prepare_resource_form.labelForField(self.prepare_partition), refresh,
+        ]
+        self.prepare_target_combo.currentTextChanged.connect(self._maybe_discover_cluster)
         for title, source in (
             ("Walltime", self.walltime_edit),
-            ("Partition", self.partition_edit),
             ("Account (optional)", self.account_edit),
             ("Python executable", self.python_edit),
         ):
@@ -847,12 +865,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.prepare_cluster_controls.extend(
                 [mirror, self._prepare_resource_form.labelForField(mirror)]
             )
-        self.prepare_email_check, self.prepare_email_edit = self._add_email_controls(self._prepare_resource_form)
+        self.prepare_email_check, self.prepare_email_edit = self._shared_email_controls(self._prepare_resource_form)
         self.prepare_cluster_controls.extend([self.prepare_email_check, self.prepare_email_edit])
-        self.email_check.toggled.connect(self.prepare_email_check.setChecked)
-        self.prepare_email_check.toggled.connect(self.email_check.setChecked)
-        self.email_edit.textChanged.connect(self.prepare_email_edit.setText)
-        self.prepare_email_edit.textChanged.connect(self.email_edit.setText)
+
         self._update_prepare_budget_note()
         self.run_inspector.layout().insertWidget(2, group)
         self.live_groups.append(group)
@@ -1626,11 +1641,21 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         address.setPlaceholderText("name@example.org")
         address.setEnabled(False)
         check.toggled.connect(address.setEnabled)
-        tip = ("Email when a cluster job starts, ends or fails. Shared by Preprocessing and Run. "
+        tip = ("Email when a cluster job starts, ends or fails. Shared across all stages. "
                "Set NIT_SLURM_EMAIL before launch to prefill the address.")
         check.setToolTip(tip)
         address.setToolTip(tip)
         form.addRow(check, address)
+        return check, address
+
+    def _shared_email_controls(self, form):
+        check, address = self._add_email_controls(form)
+        check.setChecked(self.email_check.isChecked())
+        address.setText(self.email_edit.text())
+        self.email_check.toggled.connect(check.setChecked)
+        check.toggled.connect(self.email_check.setChecked)
+        self.email_edit.textChanged.connect(address.setText)
+        address.textChanged.connect(self.email_edit.setText)
         return check, address
 
     def _slurm_email_options(self):
@@ -1739,8 +1764,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             if self.mode == "Tomography" and self.stage == "Run":
                 self.views.setCurrentWidget(self.run_plan)
                 self.page_heading.setText("Reconstruction plan")
-                self._maybe_discover_cluster()
                 self._show_job_progress()
+            self._maybe_discover_cluster()
         elif self._live_ready:
             self._sync_postprocessing()
 
@@ -2214,9 +2239,18 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._apply_capabilities()
         self._maybe_discover_cluster()
 
+    def _partition_selector(self):
+        selector = PartitionCombo()
+        selector.set_inventory(self._cluster_inventory)
+        selector.select_partition(self.partition_edit.text())
+        self.inventory_changed.connect(selector.set_inventory)
+        return selector
+
     def _maybe_discover_cluster(self):
-        if (self._live_ready and not self.session["demo"] and self.stage == "Run"
-                and self.target_combo.currentText() == "Cluster" and not self._cluster_discovered):
+        if not self._live_ready or self.session["demo"] or self._cluster_discovered:
+            return
+        if ((self.stage == "Run" and self.target_combo.currentText() == "Cluster")
+                or (self.stage == "Prepare" and self.prepare_target_combo.currentText() == "Cluster")):
             self._discover_cluster_resources()
 
     def _check_gpu_availability(self):
@@ -2256,6 +2290,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._cluster_discovered = True
         self._cluster_inventory = inventory if error is None else ClusterResources()
         self.cluster_resources.set_inventory(self._cluster_inventory)
+        self.inventory_changed.emit(self._cluster_inventory)
         self.cluster_note.setText(str(error or self._cluster_inventory.error or ""))
         self.cluster_refresh.setEnabled(True)
         self._apply_live_state()
@@ -2415,6 +2450,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.running_slices_button.setVisible(not radio and not self.session["demo"])
         if radio or self.session["demo"]:
             self.checkpoint_info.hide()
+            self.open_postprocessed_result_button.hide()
         for widget in (self.job_table, self.view_job_log_button, self.stop_button, self.resume_button,
                        self.refresh_jobs_button, self.reopen_checkpoints_button):
             widget.setVisible(not radio)
@@ -2432,8 +2468,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                        busy=self._live_task is not None)
 
     def _sync_postprocessing(self, *_):
-        active = self.mode == "Tomography" and self.stage == "Results"
-        self.inspector_column.setVisible(self.inspector_action.isChecked() and not active)
+        active = self.mode == "Tomography" and self.stage in ("Postprocess", "Results")
         handle = (self._dataset
                   if not self.session["demo"] and getattr(self._dataset, "volume", None) is not None
                   else None)
@@ -2842,6 +2877,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     @QtCore.Slot(object)
     def _task_progress(self, args):
+        if self._closing:
+            return
         message = str(args[-1]) if args else "Processing…"
         fraction = None
         if len(args) >= 3 and all(isinstance(x, (int, float)) for x in args[1:3]):
@@ -2859,6 +2896,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
 
     @QtCore.Slot(object, object)
     def _task_finished(self, result, error):
+        if self._closing:
+            self._live_task = self._live_done = self._live_on_finished = None
+            return
         browsing = getattr(self, "_browsing_stage", False)
         self._browsing_stage = False
         callback = self._live_done
@@ -3054,7 +3094,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.postprocessing.clear()
             self.volume_panel.set_volume(None)
             self._release_volume()
-            self.postprocessing.open_section("view", restore=True)
+            self.postprocessing.section = "view"
             self.prepare_review.reset()
             self.reconstruction_comparison.set_result(None, None)
             self.reconstruction_comparison.set_candidates([])
@@ -3185,6 +3225,28 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.refresh_preprocessing()
         if self._live_ready:
             self._apply_live_state()
+
+    def _new_run_directory(self):
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        if self._project_root is not None:
+            return self._project_root / f"{stamp}-{uuid.uuid4().hex[:8]}"
+        checkout = Path(__file__).resolve().parents[2]
+        root = checkout if (checkout / "pyproject.toml").is_file() else Path.cwd()
+        return root / "runs" / stamp
+
+    def _project_file_stem(self):
+        name = re.sub(r"[^\w.-]+", "-", self.session["name"].lower())[:80]
+        return name.strip(".-") or "workspace"
+
+    def _workspace_save_destination(self):
+        if self._project_root is None or self.session["demo"]:
+            return super()._workspace_save_destination()
+        run = Path(self.output_edit.text()).expanduser().resolve()
+        project = run.parent.parent if run.parent.name == "variants" else run
+        name = self._project_file_stem()
+        if project.is_relative_to(self._project_root) and project.is_dir():
+            return project / f"{name}.nig.json"
+        return self._project_root / f"{name}-{run.name}.nig.json"
 
     def choose_output_folder(self):
         folder = QtWidgets.QFileDialog.getExistingDirectory(
@@ -4525,7 +4587,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self._apply_live_state()
             if reconstruction_stage and handle.volume is not None:
                 self.set_stage("Results", "Tomography")
+                derived = reconstruction_stage.startswith((CROP_STAGE_PREFIX, POSTPROCESS_STAGE_PREFIX))
+                self.postprocessing.open_section("compare" if derived else "view")
                 self.live_status.setText(f"Volume ready · {handle.volume.shape} · {folder}")
+                self.mark_dirty()
             else:
                 if preserve_settings:
                     self.set_stage(saved_stage, saved_mode)
@@ -4701,11 +4766,15 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         metadata = handle.volume_metadata
         title = "Cropped reconstruction" if "volume_crop" in metadata else "Reconstruction"
         filtering = metadata.get("volume_postprocessing")
-        if filtering:
+        postprocessed = (handle.reconstruction_stage or "").startswith(WORKING_PREFIX)
+        if postprocessed:
+            title = POSTPROCESSED_VOLUME_TITLE
+        if filtering and filtering.get("method") != "crop":
             from .volume_postprocessing import POSTPROCESS_METHODS
 
             method = POSTPROCESS_METHODS.get(filtering.get("method"))
-            title = f"Filtered {title.lower()}"
+            if not postprocessed:
+                title = f"Filtered {title.lower()}"
             if method:
                 title += f" · {method}"
         self.volume_panel.set_volume(
@@ -6237,6 +6306,30 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         else:
             bar.report(message, fraction=(measured or {}).get("fraction"), source=id(job), note=message)
 
+    def _show_preview_progress(self, fraction, message):
+        # The status bar is shared. Foreground operations and monitored jobs
+        # own it while active; the preview panel always shows its block count.
+        if self._closing or self._live_task is not None or getattr(self, "_showing_job", None) is not None:
+            return
+        bar = self.live_progress
+        self.live_status.setText(message)
+        if fraction is None or fraction == 1:
+            bar.setRange(0, 100)
+            bar.setFormat("%p%")
+            bar.clear_timing(_PROGRESS_NOTE)
+            if fraction is None:
+                bar.reset()
+            else:
+                bar.setValue(100)
+        elif fraction == 0:
+            bar.setRange(0, 0)
+            bar.clear_timing("Waiting for the first BM4D block to finish…")
+        else:
+            bar.setRange(0, 10000)
+            bar.setValue(int(10000 * fraction))
+            bar.setFormat(f"{bar.value() / 100:.2f}%")
+            bar.report(message, fraction=fraction, note="Fraction of BM4D preview blocks completed.")
+
     def _show_job_progress(self):
         """Keep the running job visible even when the jobs drawer is collapsed."""
         if self.session["demo"]:
@@ -6280,7 +6373,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                         self.live_progress.setValue(100)
                     record = previous["record"]
                     message = f"{previous['name']} · {previous['status']}"
-                    if previous["status"].lower().startswith("cancel") and previous.get("stage") != "prepare":
+                    if previous["status"].lower().startswith("cancel") and previous.get("stage") not in ("prepare", "postprocess"):
                         message += " · " + self._checkpoint_summary(previous)
                         message += "\nJobs / Activity → View saved slices or Resume selected job"
                         if self._dataset is not None and self._dataset.volume is None:
@@ -6306,10 +6399,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             message, fraction=(telemetry or {}).get("fraction"), source=id(job), note=_PROGRESS_NOTE
         )
         self.live_status.setText(f"{job['name']} · {message}")
-        if (self.stage == "Run" and job.get("stage") != "prepare"
+        if (self.stage == "Run" and job.get("stage") not in ("prepare", "postprocess")
                 and job["record"].get("run_dir") == self._real_run_dir):
             self.run_progress_note.setText(f"{job['target']} · {message}\n{self._checkpoint_summary(job)}")
-        if (self.stage == "Run" and job.get("stage") != "prepare"
+        if (self.stage == "Run" and job.get("stage") not in ("prepare", "postprocess")
                 and job["record"].get("run_dir") == self._real_run_dir
                 and self._dataset is not None and self._dataset.volume is None):
             blocks = (telemetry or {}).get("blocks", ())
@@ -6435,6 +6528,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                          "Filtered volume" if name.startswith(POSTPROCESS_STAGE_PREFIX) else
                          "Cropped volume" if name.startswith(CROP_STAGE_PREFIX) else
                          f"{method} volume" if method else "Volume")
+                if name.startswith(WORKING_PREFIX):
+                    title = POSTPROCESSED_VOLUME_TITLE
+                elif name.startswith(SAVED_PREFIX):
+                    title = name.removeprefix(SAVED_PREFIX)
                 shape = " × ".join(map(str, arrays["volume"]["shape"]))
                 item = QtWidgets.QTreeWidgetItem(results, [f"{title} · {shape}"])
                 item.setData(0, QtCore.Qt.UserRole, ("reconstruction_stage", name))
@@ -6468,6 +6565,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                     history += f"Center {geometry['center']:.2f} px · roll {geometry['roll_deg']:+.3f}°\n"
             if "volume" in arrays and method:
                 history = f"Reconstructed with {method}\n" + history
+            if "volume" in arrays and (batches := processing_history(metadata)):
+                history += "\n".join(batches) + "\n"
             item.setToolTip(0, f"{item.text(0)}\n{size_text}\n{history}{record['path']}")
 
     def _add_partial_volumes(self, results, run_dir, records):
@@ -6608,17 +6707,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             and value[0] == "reconstruction_stage"
             and self._real_run_dir
         ):
-            run_dir = self._real_run_dir
-            if self._dataset.reconstruction_stage == value[1]:
-                self.set_stage("Results", "Tomography")
-                return
-
-            self._start_operation(
-                "Opening selected reconstructed volume…",
-                lambda _p, _c: self._backend().open_dataset(run_dir, reconstruction_stage=value[1]),
-                self._select_volume_checkpoint,
-                show_activity=False,
-            )
+            self._open_volume_in_viewer(value[1])
             return
         if (
             self._live_ready
@@ -6644,8 +6733,48 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             return
         super()._project_selected(item, column)
 
+    def _open_volume_in_viewer(self, stage):
+        run_dir = self._real_run_dir
+        if not run_dir or self._dataset is None:
+            return
+        if self._live_task is not None:
+            self._pending_volume = run_dir, stage, True
+            self.live_status.setText("The selected volume will open after the current operation.")
+            return
+        if self._dataset.reconstruction_stage == stage and not stage.startswith(WORKING_PREFIX):
+            self.postprocessing.section = "view"
+            self.set_stage("Results", "Tomography")
+            return
+        self._start_operation(
+            "Opening selected reconstructed volume…",
+            lambda _p, _c: self._backend().open_dataset(run_dir, reconstruction_stage=stage),
+            self._select_volume_checkpoint,
+            show_activity=False,
+        )
+
+    def _open_postprocessed_result(self):
+        row = self.job_table.currentRow()
+        if not 0 <= row < len(self.jobs):
+            return
+        job = self.jobs[row]
+        record = job["record"]
+        if job.get("stage") != "postprocess" or record.get("run_dir") != self._real_run_dir:
+            return
+        try:
+            receipt = Path(record["recipe_path"]).with_name("result.json")
+            stage = json.loads(receipt.read_text(encoding="utf-8"))["reconstruction_stage"]
+            if not isinstance(stage, str) or not stage.startswith((CROP_STAGE_PREFIX, POSTPROCESS_STAGE_PREFIX)):
+                raise ValueError("The job receipt has no postprocessed checkpoint.")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.live_status.setText(f"Could not open the postprocessed result. {exc}")
+            return
+        self._open_volume_in_viewer(stage)
+
     def _job_selected(self, row, column, *_args):
-        if not self._live_ready or self.session["demo"]:
+        if not self._live_ready:
+            return super()._job_selected(row, column, *_args)
+        if self.session["demo"]:
+            self.open_postprocessed_result_button.hide()
             return super()._job_selected(row, column, *_args)
         if 0 <= row < len(self.jobs):
             record = self.jobs[row]["record"]
@@ -6677,10 +6806,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.job_detail.setText("No submitted jobs")
             self.job_detail.setToolTip("")
         selected = self.jobs[row] if 0 <= row < len(self.jobs) else None
-        self.running_slices_button.setEnabled(bool(selected and selected.get("stage") != "prepare"
-                                                   and selected["record"].get("progress_path")))
-        show_checkpoints = bool(selected and self.mode == "Tomography" and selected.get("stage") != "prepare"
-                                and selected["record"].get("run_dir"))
+        reconstruction = selected and selected.get("stage") not in ("prepare", "postprocess")
+        self.running_slices_button.setEnabled(bool(reconstruction and selected["record"].get("progress_path")))
+        show_checkpoints = bool(reconstruction and self.mode == "Tomography" and selected["record"].get("run_dir"))
         self.checkpoint_info.setVisible(show_checkpoints)
         if show_checkpoints:
             folder = str(Path(selected["record"]["run_dir"]) / "checkpoints")
@@ -6688,6 +6816,14 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.checkpoint_path.setCursorPosition(len(folder))
             self.checkpoint_count.setText(self._checkpoint_summary(selected))
         terminal = self._job_terminal(selected["status"]) if selected else False
+        result_available = bool(
+            selected and terminal and selected.get("stage") == "postprocess" and self.mode == "Tomography"
+            and self._dataset is not None and selected["record"].get("run_dir") == self._real_run_dir
+            and selected["record"].get("recipe_path")
+            and Path(selected["record"]["recipe_path"]).with_name("result.json").is_file()
+        )
+        self.open_postprocessed_result_button.setVisible(result_available)
+        self.open_postprocessed_result_button.setEnabled(result_available and self._live_task is None)
         self.stop_button.setEnabled(
             selected is not None and not terminal and self._live_task is None
         )
@@ -6774,8 +6910,21 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                     telemetry = self._read_job_progress(record)
                     if telemetry is not None:
                         state["telemetry"] = telemetry
-                    if (state.get("state", state.get("status", "")).lower() in {"complete", "completed"}
-                            and stage != "prepare"):
+                    status = state.get("state", state.get("status", ""))
+                    complete = status.lower() in {"complete", "completed"}
+                    if stage == "postprocess" and self._job_terminal(status):
+                        try:
+                            result = Path(record["recipe_path"]).with_name("result.json")
+                            receipt = json.loads(result.read_text(encoding="utf-8"))
+                            state["reconstruction_stage"] = receipt["reconstruction_stage"]
+                            if receipt.get("export_error"):
+                                state["result_error"] = f"Volume saved. Export failed. {receipt['export_error']}"
+                            if receipt.get("export_path"):
+                                state["export_path"] = receipt["export_path"]
+                        except (OSError, ValueError, KeyError) as exc:
+                            if complete:
+                                state["result_error"] = str(exc)
+                    elif complete and stage != "prepare":
                         try:
                             state["reconstruction_stage"] = self._backend().completed_volume_stage(
                                 record["run_dir"], record["recipe_path"]
@@ -6860,7 +7009,16 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 job["elapsed"] = max(0, time.time() - job.get("started", time.time()))
             self._accept_progress(job, state.pop("telemetry", None))
             job["record"].update(state)
-            if job["status"].lower() in {"completed", "complete"}:
+            if job.get("stage") == "postprocess" and self._job_terminal(job["status"]):
+                if state.get("reconstruction_stage"):
+                    completed_volumes[run_dir] = state["reconstruction_stage"]
+                message = state.get("result_error")
+                if state.get("export_path"):
+                    message = f"Exported postprocessed volume to {state['export_path']}"
+                if message:
+                    job["log"].append(message)
+                    self.log(message)
+            elif job["status"].lower() in {"completed", "complete"}:
                 if job.get("stage") == "prepare":
                     try:
                         current = self._recipe()
@@ -6888,8 +7046,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if updates:
             self.session["execution_jobs"] = deepcopy(self.jobs)
             self.mark_dirty()
-        if self._real_run_dir in completed_volumes:
-            self._pending_volume = self._real_run_dir, completed_volumes[self._real_run_dir]
+        if self._real_run_dir in completed_volumes and not (
+            self._pending_volume and self._pending_volume[2]
+        ):
+            self._pending_volume = self._real_run_dir, completed_volumes[self._real_run_dir], False
         if self._live_task is None and prepared_dirs:
             self.open_checkpoint(prepared_dirs[-1], preserve_settings=True)
         else:
@@ -6899,10 +7059,13 @@ class LiveWorkspaceWindow(WorkspaceWindow):
     def _open_pending_volume(self):
         if self._live_task is not None or self._closing or self._pending_volume is None:
             return
-        folder, stage = self._pending_volume
+        folder, stage, open_in_viewer = self._pending_volume
         self._pending_volume = None
         if folder == self._real_run_dir and self.mode == "Tomography":
-            self.open_checkpoint(folder, preserve_settings=True, reconstruction_stage=stage)
+            if open_in_viewer:
+                self._open_volume_in_viewer(stage)
+            else:
+                self.open_checkpoint(folder, preserve_settings=True, reconstruction_stage=stage)
 
     @staticmethod
     def _read_job_progress(record):
@@ -7028,6 +7191,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                         raise ValueError("Cannot confirm the failed node. Check Slurm before submitting again.")
                     record["node_list"] = current["node_list"]
                 options = retry_resources(record, job["status"], resources)
+            if until == "postprocess":
+                from .postprocessing_jobs import submit_plan
+
+                plan = json.loads(Path(record["recipe_path"]).read_text(encoding="utf-8"))
+                return submit_plan(record["run_dir"], plan, options, **mail_options)
             if automatic:
                 claim_auto_retry(record)
             attempt = launch(record["recipe_path"], record["run_dir"], options, **kwargs)
@@ -7049,7 +7217,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             stage = (
                 "preparation"
                 if record.get("until") == "prepare" or job.get("stage") == "prepare"
-                else "reconstruction"
+                else "postprocessing" if job.get("stage") == "postprocess" else "reconstruction"
             )
             self.live_status.setText(
                 f"Resumed {stage} using its original recipe and reusable checkpoints"
@@ -7133,63 +7301,101 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         layout.addWidget(button("Close", dialog.close))
         dialog.show()
 
-    def _select_volume_checkpoint(self, handle, *, indices=None):
+    def _select_volume_checkpoint(self, handle, *, indices=None, section="view"):
         if handle is not self._dataset:
             self.volume_panel.set_volume(None)
             self._release_volume()
         self._dataset = handle
         self.session["selected_reconstruction_stage"] = handle.reconstruction_stage
         self._update_volume_view(handle, indices=indices)
-        self.set_stage("Results", "Tomography")
+        self.postprocessing.section = section
+        self.set_stage(self.postprocessing.stage_for(section), "Tomography")
         self._rebuild_tree()
         self.mark_dirty()
         self.live_status.setText(f"Opened volume checkpoint · {handle.reconstruction_stage}")
 
-    def _save_volume_filter(self, panel):
-        from .volume_postprocessing import save_volume_postprocessing
+    def _run_postprocessing(self, source, steps, target, resources, *, step=None, export=None):
+        from .postprocessing_jobs import run_plan, submit_plan
 
-        source = panel.handle
-        if source is not self._dataset or self._live_task is not None or not panel.save_button.isEnabled():
+        run_dir = str(source.run_dir)
+        if source is not self._dataset or self._live_task is not None or self._run_in_progress(run_dir):
             return
-        settings = panel.settings()
-        indices = (panel.slice_index, *self.volume_panel.native_indices()[1:])
-
-        def save(progress, cancel):
-            name = save_volume_postprocessing(source, settings, progress=progress, cancel_event=cancel)
-            return self._backend().open_dataset(source.run_dir, reconstruction_stage=name)
-
-        def saved(handle):
-            self.postprocessing.section = "compare"
-            self._select_volume_checkpoint(handle, indices=indices)
-
-        self._start_operation("Filtering reconstructed volume…", save, saved, show_activity=False)
-
-    def _save_volume_crop(self, panel):
-        source = panel.handle
-        if source is not self._dataset or self._live_task is not None or not panel.save_button.isEnabled():
+        try:
+            mail = self._slurm_email_options() if target == "Cluster" else {}
+        except ValueError as exc:
+            self.live_status.setText(str(exc))
             return
-        indices = panel.viewer.native_indices()
-        bounds = panel.bounds()
+        from .working_volume import current_identity
 
-        def saved(handle):
-            relative = [index - start for index, (start, _) in zip(indices, bounds)]
-            positions = [
-                index if 0 <= index < length else length // 2
-                for index, length in zip(relative, handle.volume.shape)
-            ]
-            self.postprocessing.section = "compare"
-            self._select_volume_checkpoint(handle, indices=positions)
-            self.live_status.setText(
-                "Cropped volume saved · " + " × ".join(map(str, handle.volume.shape)) + " voxels"
-            )
+        stage = source.reconstruction_stage
+        plan = {"source_stage": stage, "steps": deepcopy(steps), "source_identity": source.volume_identity}
+        if target == "Cluster":
+            if export is not None:
+                plan["export"] = {
+                    "destination": str(export.destination.expanduser().resolve()),
+                    "format_name": export.format_name,
+                    "compression": export.compression,
+                }
+            for key in ("filter", "rings"):
+                if key in plan["steps"]:
+                    settings = plan["steps"][key]
+                    settings["memory_gb"] = resources["memory_gb"]
+                    if settings["method"] == "bm4d":
+                        settings["cpus"] = resources["cpus"]
+        indices = (self.postprocessing._panels["crop"].viewer.native_indices()
+                   if "crop" in steps else self.volume_panel.native_indices())
+
+        if step in ("filter", "rings"):
+            indices = (self.postprocessing._panels[step].slice_index, *indices[1:])
+
+        def launch(progress, cancel):
+            plan["working_identity"] = current_identity(source)
+            if source.store.manifest(stage)["identity"] != plan["source_identity"]:
+                raise ValueError("The selected volume has changed. Reopen it before processing.")
+            if target == "Cluster":
+                return submit_plan(run_dir, plan, resources, **mail)
+            from neutron_imaging_tools.resources import resource_context
+
+            with resource_context(self._backend().local_resources(resources)):
+                name = run_plan(run_dir, plan, progress, cancel)
+            return self._backend().open_dataset(run_dir, reconstruction_stage=name)
+
+        def finished(result):
+            if target == "Cluster":
+                log = [f"Frozen plan: {result['recipe_path']}", f"Run directory: {run_dir}"]
+                if "export" in plan:
+                    log.append(f"Export when complete: {plan['export']['destination']}")
+                self.jobs.append(dict(
+                    name="Postprocessing", stage="postprocess", target=target, status=result["status"],
+                    progress=0, elapsed=0, started=time.time(), settings=plan, record=result,
+                    log=log,
+                ))
+                self.session["execution_jobs"] = deepcopy(self.jobs)
+                self._refresh_jobs()
+                self.job_table.selectRow(len(self.jobs) - 1)
+                self.live_status.setText(f"Submitted postprocessing job {result['job_id']}")
+                self.mark_dirty()
+                return
+            positions = indices
+            if "crop" in steps:
+                positions = [
+                    i - lo if lo <= i < hi else (hi - lo) // 2
+                    for i, (lo, hi) in zip(indices, steps["crop"])
+                ]
+            section = {"crop": "filter", "filter": "rings"}.get(step, "compare")
+            self._select_volume_checkpoint(result, indices=positions, section=section)
+            self.live_status.setText("Postprocessed volume updated · " + " × ".join(map(str, result.volume.shape)) + " voxels")
 
         self._start_operation(
-            "Saving cropped volume…",
-            lambda progress, cancel: self._backend().crop_reconstruction(
-                source, bounds, progress=progress, cancel_event=cancel,
-            ),
-            saved, show_activity=False,
+            "Submitting postprocessing…" if target == "Cluster" else "Postprocessing volume…",
+            launch, finished, cancellable=target == "Local", show_activity=target == "Cluster",
         )
+
+    def _process_volume_step(self, panel, step):
+        if panel.handle is not self._dataset or not panel.save_button.isEnabled():
+            return
+        value = panel.bounds() if step == "crop" else panel.settings()
+        self._run_postprocessing(panel.handle, {step: value}, "Local", self._resources(), step=step)
 
     def export_volume_slice(self):
         if self._live_task is not None:
@@ -7299,32 +7505,44 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         finally:
             dialog.deleteLater()
 
+    def _choose_volume_export(self, handle, *, output_layout=None):
+        from .volume_export_dialog import VolumeExportDialog
+
+        destination = Path(self.output_edit.text()) / "reconstructed-volume.ome.tif"
+        suffix = "-postprocessed-volume.ome.tif" if output_layout is not None else "-volume.ome.tif"
+        if self._volume_export_root is not None:
+            destination = self._volume_export_root / f"{self._project_file_stem()}{suffix}"
+        elif output_layout is not None:
+            destination = destination.with_name("postprocessed-volume.ome.tif")
+        dialog = VolumeExportDialog(
+            handle, index=self.volume_panel.native_indices()[0], destination=destination,
+            output_layout=output_layout, parent=self,
+        )
+        try:
+            if dialog.exec_() == QtWidgets.QDialog.Accepted:
+                return dialog.options()
+        finally:
+            dialog.deleteLater()
+
     def export_volume_stack(self):
         from .exporting import protect_input_files
-        from .volume_export import save_volume_hdf5, save_volume_tiff
-        from .volume_export_dialog import VolumeExportDialog
+        from .volume_export import save_volume_export
 
         handle = self._dataset
         if handle is None or handle.volume is None or self._live_task is not None:
             return
-        dialog = VolumeExportDialog(
-            handle, index=self.volume_panel.native_indices()[0],
-            destination=Path(self.output_edit.text()) / "reconstructed-volume.ome.tif", parent=self,
-        )
-        if dialog.exec_() != QtWidgets.QDialog.Accepted:
-            dialog.deleteLater()
+        export = self._choose_volume_export(handle)
+        if export is None:
             return
-        export = dialog.options()
-        dialog.deleteLater()
         destination = export.destination
         source_groups = [tuple(paths) for paths in self.session["sources"].values()]
 
         def export_stack(progress, cancel):
             protect_input_files((destination,), source_groups)
-            options = {"compression": export.compression, "progress": progress, "cancel_event": cancel}
-            if export.format_name == "hdf5":
-                return save_volume_hdf5(handle, destination, **options)
-            return save_volume_tiff(handle, destination, ome=export.format_name == "ome-tiff", **options)
+            return save_volume_export(
+                handle, destination, format_name=export.format_name, compression=export.compression,
+                progress=progress, cancel_event=cancel,
+            )
 
         self._start_operation(
             "Exporting reconstructed volume…", export_stack,
@@ -7501,6 +7719,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if self._live_ready:
             self._auto_retries.clear()
             self.jobs = deepcopy(session.get("execution_jobs", [])) if not demo else []
+            if self._project_root is not None and not demo:
+                self.output_edit.setText(str(self._new_run_directory()))
             self._load_live_options()
             self.include_subfolders.setChecked(bool(session.get("source_directories", {}).get("recursive")))
             previous_updating = self._updating
@@ -7517,6 +7737,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
     def closeEvent(self, event):
         super().closeEvent(event)
         if event.isAccepted():
+            self.postprocessing.clear()
             # Native preview pairs can keep source TIFFs mapped on Windows.
             self.radiography_process.clear_stage_results()
             self._radiography_step_state = None
@@ -7531,9 +7752,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             # Windows locks an archive until the reader releases the handle.
             store.close()
 
+    def _shutdown_pools(self):
+        return (*super()._shutdown_pools(), *self.postprocessing.shutdown_pools())
+
     def _stop_background_tasks(self):
         super()._stop_background_tasks()
-        self.postprocessing.clear()
+        self.postprocessing.stop()
         if self._live_task is not None:
             self._live_task.cancel.set()
         if self._poll_task is not None:

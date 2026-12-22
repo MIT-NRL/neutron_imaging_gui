@@ -23,7 +23,7 @@ requirements:
   run:
     - python >=3.10
     - matplotlib
-    - neutron-imaging-tools >=0.2.9
+    - neutron-imaging-tools >=0.2.10
     - numba
     - h5py
     - zarr >=3,<4

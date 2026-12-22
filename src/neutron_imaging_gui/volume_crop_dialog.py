@@ -4,6 +4,7 @@ from math import prod
 
 from qtpy import QtCore, QtWidgets
 
+from .workspace import button
 from .workspace_geometry import VolumePanel
 
 
@@ -15,7 +16,7 @@ class VolumeCropEditor(QtWidgets.QWidget):
     # Horizontal and vertical dimensions of the axial, sagittal and coronal views.
     VIEW_AXES = ((2, 1), (1, 0), (2, 0))
 
-    def __init__(self, handle, demo, indices, parent=None):
+    def __init__(self, handle, demo, indices, parent=None, *, embedded=False):
         super().__init__(parent)
         self.handle = handle
         self.shape = handle.volume.shape
@@ -28,9 +29,13 @@ class VolumeCropEditor(QtWidgets.QWidget):
             "Indices are local to this volume. Stop excludes that voxel."
         )
         instructions.setWordWrap(True)
-        layout.addWidget(instructions)
+        self.controls = QtWidgets.QGroupBox("Crop bounds", self)
+        controls = QtWidgets.QVBoxLayout(self.controls)
+        controls.addWidget(instructions)
         fields = QtWidgets.QGridLayout()
-        layout.addLayout(fields)
+        controls.addLayout(fields)
+        if not embedded:
+            layout.addWidget(self.controls)
         fields.addWidget(QtWidgets.QLabel("Start"), 0, 1)
         fields.addWidget(QtWidgets.QLabel("Stop"), 0, 2)
         self.fields = []
@@ -48,11 +53,13 @@ class VolumeCropEditor(QtWidgets.QWidget):
             fields.addWidget(stop, i + 1, 2)
             self.fields.append((start, stop))
         reset = QtWidgets.QPushButton("Reset to full volume")
-        reset.clicked.connect(lambda: self._set_bounds(self.full_bounds))
-        fields.addWidget(reset, 1, 3, QtCore.Qt.AlignLeft)
+        reset.clicked.connect(lambda: self.set_bounds(self.full_bounds))
+        controls.addWidget(reset)
         self.summary = QtWidgets.QLabel()
-        fields.addWidget(self.summary, 2, 3, 2, 1)
-        fields.setColumnStretch(3, 1)
+        self.summary.setWordWrap(True)
+        self.summary.setProperty("muted", True)
+        if not embedded:
+            controls.addWidget(self.summary)
         self.viewer = VolumePanel(demo, allow_tilt=False)
         layout.addWidget(self.viewer, 1)
         self.viewer.set_volume(
@@ -69,19 +76,29 @@ class VolumeCropEditor(QtWidgets.QWidget):
             canvas.roi.addScaleHandle((0, 0), (1, 1))
             canvas.roi.setToolTip("Drag the box or resize it by a corner.")
             canvas.roi.sigRegionChangeFinished.connect(lambda _roi, view=i: self._box_changed(view))
-        self.buttons = QtWidgets.QDialogButtonBox()
-        self.save_button = self.buttons.addButton(
-            "Save volume crop", QtWidgets.QDialogButtonBox.AcceptRole
-        )
-        self.buttons.accepted.connect(self.saveRequested)
-        layout.addWidget(self.buttons)
+        if embedded:
+            self.preview_button = button("Preview", self.preview, symbol="play",
+                                         tip="Show the three slices through the center of the crop box.")
+            self.save_button = button("Process all", primary=True,
+                                      tip="Update the working volume with this box and continue to Denoise.")
+            self.save_button.clicked.connect(self.saveRequested)
+        else:
+            self.buttons = QtWidgets.QDialogButtonBox()
+            self.save_button = self.buttons.addButton(
+                "Save volume crop", QtWidgets.QDialogButtonBox.AcceptRole
+            )
+            self.buttons.accepted.connect(self.saveRequested)
+            layout.addWidget(self.buttons)
         self.viewer.sliceDisplayed.connect(self._refresh_box)
         self._refresh_box()
+
+    def preview(self):
+        self.viewer.set_indices(*((lo + hi) // 2 for lo, hi in self.bounds()))
 
     def bounds(self):
         return [[start.value(), stop.value()] for start, stop in self.fields]
 
-    def _set_bounds(self, bounds):
+    def set_bounds(self, bounds):
         for (start, stop), (lo, hi) in zip(self.fields, bounds):
             with QtCore.QSignalBlocker(start), QtCore.QSignalBlocker(stop):
                 start.setValue(lo)
@@ -102,7 +119,7 @@ class VolumeCropEditor(QtWidgets.QWidget):
         bounds = self.bounds()
         bounds[horizontal] = [x, x + width]
         bounds[vertical] = [y, y + height]
-        self._set_bounds(bounds)
+        self.set_bounds(bounds)
 
     def _refresh_box(self, view=None):
         bounds = self.bounds()

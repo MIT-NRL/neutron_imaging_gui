@@ -1,3 +1,4 @@
+import json
 import os
 from concurrent.futures import CancelledError
 from threading import Event
@@ -6,6 +7,7 @@ import unittest
 
 import numpy as np
 import pytest
+import tifffile
 from qtpy import QtTest, QtWidgets
 from scipy import ndimage
 
@@ -18,6 +20,7 @@ from neutron_imaging_gui.volume_postprocessing import (
     postprocessing_capabilities,
     preview_volume_postprocessing,
     save_volume_postprocessing,
+    save_volume_steps,
 )
 from neutron_imaging_tools.workflow import StageStore
 
@@ -75,6 +78,61 @@ def test_gaussian_checkpoint_reuses_settings_and_preserves_source_and_crop(tmp_p
     assert len(progress) == 3
 
 
+def test_cluster_export_retries_without_reprocessing_a_saved_crop(tmp_path, monkeypatch):
+    from neutron_imaging_gui import postprocessing_jobs
+
+    class Volume(np.ndarray):
+        pass
+
+    volume = np.arange(2 * 10 * 12, dtype=np.float32).reshape(2, 10, 12).view(Volume)
+    volume.store = SimpleNamespace(close=lambda: None)
+    handle = SimpleNamespace(
+        run_dir=tmp_path, recipe={}, reconstruction_stage="volume-working-example", volume=volume,
+        volume_spacing_mm=(2, 1, 1), volume_index_origin=(0, 2, 4),
+        volume_world_origin_mm=None, volume_metadata={}, volume_identity="processed",
+    )
+
+    def open_volume(_run, *, reconstruction_stage):
+        assert reconstruction_stage == handle.reconstruction_stage
+        return handle
+
+    monkeypatch.setattr(postprocessing_jobs, "open_dataset", open_volume)
+    monkeypatch.setattr(postprocessing_jobs, "run_plan", lambda *_: handle.reconstruction_stage)
+    monkeypatch.setattr(postprocessing_jobs, "StageStore", lambda _: SimpleNamespace(
+        manifest=lambda _stage: {"identity": handle.volume_identity}
+    ))
+    attempt = tmp_path / "attempts" / "postprocess-example"
+    attempt.mkdir(parents=True)
+    recipe = attempt / "plan.json"
+    output = tmp_path / "finished.tif"
+    output.write_bytes(b"another job wrote this file")
+    recipe.write_text(json.dumps({
+        "source_stage": "volume-crop-example",
+        "source_identity": "crop",
+        "working_identity": None,
+        "steps": {"filter": {"method": "gaussian", "parameters": {"sigma": 1.25}}},
+        "export": {"destination": str(output), "format_name": "tiff", "compression": None},
+    }))
+    result_path = attempt / "result.json"
+    with pytest.raises(FileExistsError):
+        postprocessing_jobs.run_attempt(recipe)
+    saved = json.loads(result_path.read_text())
+    assert "export_error" in saved
+    assert output.read_bytes() == b"another job wrote this file"
+
+    def unexpected_processing(*_args, **_kwargs):
+        pytest.fail("Export should reuse the saved checkpoint")
+
+    monkeypatch.setattr(postprocessing_jobs, "run_plan", unexpected_processing)
+    output.unlink()
+    postprocessing_jobs.run_attempt(recipe)
+    result = json.loads(result_path.read_text())
+    assert result["volume_identity"] == saved["volume_identity"]
+    assert result["export_path"] == str(output)
+    assert "export_error" not in result
+    np.testing.assert_array_equal(tifffile.imread(output), volume)
+
+
 def test_radial_correction_reduces_ring_and_preserves_unsupported_corners():
     y, x = np.indices((96, 96), dtype=np.float32)
     radius = np.hypot(y - 46.5, x - 44.5)
@@ -87,6 +145,29 @@ def test_radial_correction_reduces_ring_and_preserves_unsupported_corners():
     assert np.mean(np.abs(filtered[band] - base[band])) < 0.55 * np.mean(ring[band])
     np.testing.assert_array_equal(filtered[radius > 44.5], image[radius > 44.5])
     np.testing.assert_allclose(image, base + ring)
+
+
+def test_batch_crops_then_filters_in_one_checkpoint(tmp_path):
+    data = np.random.default_rng(18).normal(size=(8, 36, 40)).astype(np.float32)
+    handle = _volume_handle(tmp_path, original=data)
+    params = dict(width=5, strength=0.5, center_y=14.5, center_x=15.5)
+    steps = {
+        "rings": {"method": "ring", "parameters": params},
+        "filter": {"method": "gaussian", "parameters": {"sigma": 1.25}},
+        "crop": [[2, 7], [3, 33], [4, 36]],
+    }
+    name = save_volume_steps(handle, steps)
+    assert save_volume_steps(handle, steps) == name
+    assert {s["name"] for s in handle.store.list_stages()} == {name, handle.reconstruction_stage}
+    saved = handle.store.open_stage(name, parent=handle.reconstruction_stage, verify_data=True)
+    expected = ndimage.gaussian_filter(data[2:7, 3:33, 4:36], (0, 1.25, 1.25))
+    ring = _plane_filter(expected.shape[1:], (1, 1), "ring", params)
+    np.testing.assert_allclose(saved["volume"][:], np.stack([ring(image) for image in expected]))
+    metadata = saved.attrs["metadata"]
+    assert metadata["index_origin"] == [2, 3, 4]
+    assert metadata["world_origin_mm"] == [4, 3, 4]
+    assert metadata["volume_postprocessing"]["steps"] == steps
+    np.testing.assert_array_equal(handle.volume[:], data)
 
 
 def test_canceled_postprocessing_leaves_source_and_no_partial_stage(tmp_path):
@@ -183,6 +264,54 @@ class VolumePostprocessingDialogTests(unittest.TestCase):
             dialog.save_button.click()
             self.assertEqual(dialog.result(), QtWidgets.QDialog.Accepted)
 
+    def test_bm4d_panel_cancel_and_preview_selected_full_slice(self):
+        from unittest.mock import patch
+
+        if not postprocessing_capabilities()["bm4d"]["available"]:
+            self.skipTest("Optional BM4D is not installed")
+        data = np.arange(7 * 8 * 1201, dtype=np.float32).reshape(7, 8, 1201)
+        handle = SimpleNamespace(volume=data, volume_metadata={}, volume_index_origin=(0, 0, 0),
+                                 volume_spacing_mm=(1, 1, 1), reconstruction_stage="reconstruction")
+        panel = VolumeFilterPanel(handle, methods=("median", "bm4d"))
+        self.addCleanup(panel.deleteLater)
+        self.addCleanup(panel.stop)
+        panel.show()
+        panel.method.setCurrentIndex(panel.method.findData("bm4d"))
+        panel.z.setValue(5)
+        self.assertTrue(self._until(lambda: panel.canvases[0].image is not None))
+        np.testing.assert_array_equal(panel.canvases[0].image, data[5])
+
+        def wait_for_cancel(block, params, settings, cancel):
+            cancel.wait(3)
+            raise CancelledError
+
+        target = "neutron_imaging_gui.volume_bm4d.filter_region"
+        with patch(target, wait_for_cancel):
+            panel.preview_button.click()
+            self.assertTrue(self._until(lambda: "block 1 of" in panel.status.text()))
+            self.assertEqual(panel.preview_button.text(), "Cancel preview")
+            panel.preview_button.click()
+            self.assertTrue(self._until(lambda: panel._task is None))
+            self.assertIsNone(panel.preview_image)
+        with patch(target, lambda block, *_: block + 1):
+            panel.preview_button.click()
+            self.assertTrue(self._until(panel.analyze_button.isEnabled), panel.status.text())
+        for canvas, image in zip(panel.canvases, (data[5], data[5] + 1, np.ones_like(data[5]))):
+            np.testing.assert_array_equal(canvas.image, image)
+
+        panel.center_preview.setChecked(True)
+        self.assertTrue(self._until(lambda: panel._task is None and panel.canvases[0].image is not None))
+        np.testing.assert_array_equal(panel.canvases[0].image, data[5, :, 552:648])
+        with patch(target, lambda block, *_: block + 1):
+            panel.preview_button.click()
+            self.assertTrue(self._until(panel.save_button.isEnabled))
+        np.testing.assert_array_equal(panel.preview_image, data[5, :, 552:648] + 1)
+        self.assertNotIn("center_preview", panel.settings())
+        self.assertFalse(panel.analyze_button.isEnabled())
+        panel.center_preview.setChecked(False)
+        self.assertTrue(self._until(lambda: panel.canvases[0].image is not None))
+        np.testing.assert_array_equal(panel.canvases[0].image, data[5])
+
     def test_source_loaded_before_preview_and_kept_on_edit(self):
         import tempfile
         from pathlib import Path
@@ -227,3 +356,265 @@ def test_volume_filter_checks_budget_before_reading(monkeypatch):
     settings = {"method": "gaussian", "parameters": {"sigma": 1}, "memory_gb": 1}
     with pytest.raises(MemoryError, match="remaining application budget"):
         preview_volume_postprocessing(handle, 0, settings)
+
+
+def test_bm4d_denoises_3d_phantom_and_reuses_one_volume(tmp_path):
+    if not postprocessing_capabilities()["bm4d"]["available"]:
+        pytest.skip("Optional BM4D is not installed")
+    z, y, x = np.indices((16, 18, 20))
+    clean = np.where((z - 8)**2 + (y - 9)**2 + (x - 10)**2 < 36, .12, -.02)
+    noisy = (clean + np.random.default_rng(2).normal(0, .012, clean.shape)).astype("f")
+    handle = _volume_handle(tmp_path, original=noisy)
+    settings = {"method": "bm4d", "cpus": 2}
+    before, preview, stride = preview_volume_postprocessing(handle, 8, settings)
+    np.testing.assert_array_equal(before, noisy[8])
+    assert stride == 1
+    name = save_volume_postprocessing(handle, settings)
+    result = handle.store.open_stage(name, parent=handle.reconstruction_stage, verify_data=True)
+    denoised = result["volume"][:]
+    assert np.mean((denoised - clean)**2) < np.mean((noisy - clean)**2)
+    np.testing.assert_allclose(denoised[8], preview, atol=2e-6)
+    assert denoised.dtype == noisy.dtype
+    assert result.attrs["metadata"]["volume_postprocessing"]["method"] == "bm4d"
+    assert save_volume_postprocessing(handle, settings) == name
+    assert len(handle.store.list_stages()) == 2
+    np.testing.assert_array_equal(handle.volume[:], noisy)
+
+
+@pytest.mark.parametrize("index", [0, 15, 30])
+def test_bm4d_preview_full_selected_plane_with_neighboring_slices(index, monkeypatch):
+    from neutron_imaging_gui import volume_bm4d
+
+    data = np.arange(31 * 55 * 79, dtype=np.float32).reshape(31, 55, 79)
+    blocks = []
+    messages = []
+
+    def smooth(block, params, settings, cancel):
+        blocks.append(block.shape)
+        return ndimage.uniform_filter(block, 3)
+
+    monkeypatch.setattr(volume_bm4d, "filter_region", smooth)
+    before, after, stride = preview_volume_postprocessing(
+        SimpleNamespace(volume=data), index, {"method": "bm4d"},
+        progress=lambda fraction, message: messages.append(message),
+    )
+    assert stride == 1
+    np.testing.assert_array_equal(before, data[index])
+    np.testing.assert_allclose(after, ndimage.uniform_filter(data, 3)[index])
+    assert len(blocks) == 4
+    assert all(shape[0] == (25 if index == 15 else 13) for shape in blocks)
+    assert "4 of 4" in messages[-1]
+
+
+def test_bm4d_overlapping_tiles_respect_crop_and_ring_order(tmp_path, monkeypatch):
+    from neutron_imaging_gui import volume_bm4d
+    from neutron_imaging_gui import volume_postprocessing as post
+
+    monkeypatch.setattr(post, "find_spec", lambda module: True)
+    data = np.random.default_rng(100).normal(size=(32, 64, 68)).astype("f")
+    handle = _volume_handle(tmp_path, original=data)
+    calls = []
+
+    def smooth(tile, sigma, settings, cancel):
+        calls.append(tile.shape)
+        return ndimage.uniform_filter(tile, size=3)
+
+    monkeypatch.setattr(volume_bm4d, "_native", smooth)
+    params = dict(width=5, strength=0.5, center_y=28, center_x=29)
+    steps = {
+        "crop": [[2, 30], [3, 60], [4, 63]],
+        "filter": {"method": "bm4d", "parameters": {"sigma": .02, "strength": 1.2}},
+        "rings": {"method": "ring", "parameters": params},
+    }
+    saved = save_volume_steps(handle, steps)
+    volume = handle.store.open_stage(saved, verify_data=True)["volume"][:]
+    expected = ndimage.uniform_filter(data[2:30, 3:60, 4:63], size=3)
+    ring = _plane_filter(expected.shape[1:], (1, 1), "ring", params)
+    np.testing.assert_allclose(volume, np.stack([ring(image) for image in expected]), atol=2e-6)
+    assert len(calls) == 8
+    assert len(handle.store.list_stages()) == 2
+
+
+def test_bm4d_requires_volume_and_checks_memory_before_reading(monkeypatch):
+    from neutron_imaging_tools import preparation_memory
+    from neutron_imaging_gui.workspace_model import DENOISE_CODES
+
+    assert "bm4d" not in DENOISE_CODES.values()
+    settings = {"method": "bm4d", "memory_gb": 1}
+    handle = SimpleNamespace(volume=SimpleNamespace(shape=(1, 16, 16), dtype=np.float32))
+    with pytest.raises(ValueError, match="3D volume"):
+        preview_volume_postprocessing(handle, 0, settings)
+    handle.volume.shape = (16, 16, 16)
+    monkeypatch.setattr(preparation_memory, "preparation_available_bytes", lambda gb: 0)
+    with pytest.raises(MemoryError, match="BM4D"):
+        preview_volume_postprocessing(handle, 0, settings)
+
+
+def test_bm4d_cancellation_keeps_input_and_no_partial_volume(tmp_path, monkeypatch):
+    from neutron_imaging_gui import volume_bm4d
+    from neutron_imaging_gui import volume_postprocessing as post
+
+    monkeypatch.setattr(post, "find_spec", lambda module: True)
+    data = np.random.default_rng(78).normal(size=(14, 20, 22)).astype("f")
+    handle = _volume_handle(tmp_path, original=data)
+    cancel = Event()
+
+    def interrupted(*args):
+        cancel.set()
+        raise CancelledError()
+
+    monkeypatch.setattr(volume_bm4d, "_native", interrupted)
+    with pytest.raises(CancelledError):
+        save_volume_postprocessing(handle, {"method": "bm4d"}, cancel_event=cancel)
+    assert {p.name for p in handle.store.root.iterdir()} == {handle.reconstruction_stage}
+    np.testing.assert_array_equal(handle.volume[:], data)
+
+
+def _fake_bm4d_processes(monkeypatch, script):
+    import subprocess
+    import sys
+
+    original = subprocess.Popen
+    processes = []
+
+    def launch(cmd, **kwargs):
+        worker = original([sys.executable, "-c", script], **kwargs)
+        processes.append(worker)
+        return worker
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    return processes
+
+
+def test_bm4d_slow_reader_receives_entire_preview(monkeypatch):
+    # Delay longer than the poll interval, then echo multiple frames with
+    # different dimensions, each larger than a normal pipe buffer.
+    processes = _fake_bm4d_processes(monkeypatch, """
+import struct, sys, time
+header = struct.Struct("=3Id")
+time.sleep(.4)
+while block := sys.stdin.buffer.read(header.size):
+    z, y, x, sigma = header.unpack(block)
+    sys.stdout.buffer.write(sys.stdin.buffer.read(z*y*x*4))
+    sys.stdout.buffer.flush()
+""")
+    data = np.random.default_rng(3).normal(size=(25, 48, 130)).astype("f")
+    before, after, _ = preview_volume_postprocessing(
+        SimpleNamespace(volume=data), 12, {"method": "bm4d", "cpus": 1}, cancel_event=Event())
+    np.testing.assert_allclose(before, after, atol=1e-6)
+    assert len(processes) == 1 and processes[0].returncode == 0
+
+
+def test_bm4d_cancel_during_blocked_transfer_reaps_workers(monkeypatch):
+    from threading import Timer
+    from neutron_imaging_tools import resources
+
+    monkeypatch.setattr(resources, "detect_local_limits", lambda: dict(cpus=2, memory_bytes=4 << 30))
+    processes = _fake_bm4d_processes(monkeypatch, "import time; time.sleep(10)")
+    cancel = Event()
+    timer = Timer(.6, cancel.set)
+    data = np.random.default_rng(0).normal(size=(25, 48, 130)).astype("f")
+    timer.start()
+    try:
+        with pytest.raises(CancelledError):
+            preview_volume_postprocessing(SimpleNamespace(volume=data), 12,
+                                          {"method": "bm4d", "cpus": 2}, cancel_event=cancel)
+    finally:
+        timer.cancel()
+    assert len(processes) == 2
+    assert all(p.returncode is not None and p.returncode != 0 for p in processes)
+
+
+def test_bm4d_worker_crash_stops_job(monkeypatch):
+    processes = _fake_bm4d_processes(monkeypatch, "import sys; sys.exit(3)")
+    data = np.random.default_rng(11).normal(size=(8, 12, 14)).astype("f")
+    with pytest.raises(RuntimeError, match="BM4D worker"):
+        preview_volume_postprocessing(SimpleNamespace(volume=data), 4, {"method": "bm4d"})
+    assert processes[0].returncode is not None
+
+
+def test_bm4d_worker_budget_and_grid(monkeypatch):
+    from neutron_imaging_tools import preparation_memory, resources
+    from neutron_imaging_gui.volume_bm4d import Workers, CORE, LARGE_CORE
+
+    monkeypatch.setattr(resources, "detect_local_limits", lambda: dict(cpus=6, memory_bytes=16 << 30))
+    monkeypatch.setattr(preparation_memory, "preparation_available_bytes", lambda gb: gb << 30)
+    def plan(cpus, gb):
+        return Workers(dict(cpus=cpus, memory_gb=gb), (96, 512, 512), np.float32)
+
+    small = plan(8, 1)
+    assert small.core == CORE and len(small.slots) == 1
+    large = plan(8, 12)
+    assert large.core == LARGE_CORE and len(large.slots) == 6
+    assert sum(w.threads for w in plan(3, 6).slots) <= 3
+    assert sum(w.threads for w in large.slots) <= 6
+
+
+def test_bm4d_large_tiles_parallel_reassembly_and_identity(tmp_path, monkeypatch):
+    from threading import Barrier
+    from neutron_imaging_tools import preparation_memory, resources
+    from neutron_imaging_gui import volume_bm4d, volume_postprocessing
+
+    monkeypatch.setattr(resources, "detect_local_limits", lambda: dict(cpus=2, memory_bytes=16 << 30))
+    monkeypatch.setattr(preparation_memory, "preparation_available_bytes", lambda gb: gb << 30)
+    monkeypatch.setattr(volume_postprocessing, "find_spec", lambda module: True)
+    data = np.random.default_rng(1).normal(size=(28, 104, 112)).astype("f")
+    handle = _volume_handle(tmp_path, original=data)
+    barrier = Barrier(2, timeout=5)
+    seen = set()
+
+    def smooth(block, params, worker, cancel):
+        seen.add(worker)
+        barrier.wait()
+        return ndimage.uniform_filter(block, 3)
+
+    monkeypatch.setattr(volume_bm4d, "filter_region", smooth)
+    settings = dict(method="bm4d", cpus=2, memory_gb=8)
+    name = save_volume_postprocessing(handle, settings)
+    assert len(seen) == 2
+    saved = handle.store.open_stage(name, verify_data=True)
+    assert saved.attrs["metadata"]["volume_postprocessing"]["bm4d"]["core_zyx"] == [24, 96, 96]
+    np.testing.assert_allclose(saved["volume"][:], ndimage.uniform_filter(data, 3))
+    assert save_volume_postprocessing(handle, dict(settings, cpus=1)) == name
+    monkeypatch.setattr(volume_bm4d, "filter_region", lambda block, *_: block)
+    assert save_volume_postprocessing(handle, dict(method="bm4d", cpus=2)) != name
+
+
+def test_working_volume_replaces_only_on_success_and_replays_crops(tmp_path, monkeypatch):
+    from neutron_imaging_gui import working_volume as work
+
+    data = np.arange(10 * 15 * 17, dtype="f").reshape(10, 15, 17)
+    base = _volume_handle(tmp_path, original=data)
+    groups = [
+        {"crop": [[1, 9], [2, 14], [1, 15]]},
+        {"filter": {"method": "gaussian", "parameters": {"sigma": 1.0}}},
+        {"crop": [[2, 7], [1, 10], [3, 13]]},
+    ]
+    def run(groups, expected=None, cancel=None, progress=lambda *_: None):
+        return work.process_working(base, groups, progress, cancel, expected=expected)
+
+    name = run(groups)
+    saved = base.store.open_stage(name, parent=base.reconstruction_stage, verify_data=True)
+    expected = ndimage.gaussian_filter(data[1:9, 2:14, 1:15], (0, 1, 1))[2:7, 1:10, 3:13]
+    np.testing.assert_allclose(saved["volume"][:], expected)
+    meta = saved.attrs["metadata"]
+    assert meta["volume_crop"]["bounds"] == [[3, 8], [3, 12], [4, 14]]
+    assert meta["index_origin"] == [3, 3, 4]
+    assert [item["steps"] for item in meta["volume_workflow"]["history"]] == groups
+    saved.store.close()
+    identity = work.current_identity(base)
+    with pytest.raises(ValueError, match="changed"):
+        run(groups, "stale")
+    stop = Event()
+    with pytest.raises((CancelledError, InterruptedError)):
+        run(groups, identity, stop, lambda *_: stop.set())
+    assert work.current_identity(base) == identity
+    def fail_publish(*_):
+        raise OSError("Cannot publish")
+    monkeypatch.setattr(work.os, "replace", fail_publish)
+    with pytest.raises(OSError, match="Cannot publish"):
+        run(groups[:1], identity)
+    assert work.current_identity(base) == identity
+    assert not list(base.store.root.glob(".postprocess-*"))
+    np.testing.assert_allclose(base.store.open_stage(name, verify_data=True)["volume"][:], expected)
+    np.testing.assert_array_equal(base.volume[:], data)

@@ -4,6 +4,21 @@ Notable user-facing changes are recorded here. This project is still evolving,
 so early releases summarize major capabilities rather than every interface
 adjustment.
 
+## 0.5.0 · 22 December 2026
+
+- Run crop, denoise and ring removal as a local or Slurm batch. Keep a
+  postprocessed volume per source and preserve named versions with Save as.
+  Add optional volumetric BM4D denoising.
+- Open completed postprocessing results from Jobs / Activity and review
+  recorded settings in the viewer's History tab.
+- Export TIFF, OME-TIFF or HDF5 after a Slurm postprocessing job completes.
+  Configure local project and volume export folders per environment.
+- Inspect checkpoint sizes, clear preparation caches and recover interrupted
+  Slurm reconstructions. Show completed slabs while a job runs and exclude
+  queue time from elapsed runtime.
+- Require Neutron Imaging Tools 0.2.10 or later for checkpoint retention and
+  Slurm recovery.
+
 ## 0.4.2 · 18 December 2026
 
 - Review prepared projections and sinograms and open completed local volumes.

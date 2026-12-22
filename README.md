@@ -28,6 +28,10 @@ available in the `tomopy` environment:
 conda run --no-capture-output -n tomopy python run_gui.py
 ```
 
+Set `NIG_PROJECT_ROOT` and `NIG_VOLUME_EXPORT_ROOT` in the launch environment
+to choose where new projects and volume exports default. Conda environment
+variables can hold these paths for a single environment.
+
 The workspace starts empty and runs processing when requested. Radiography
 can merge and filter sample TIFFs alone, normalize with white fields, or apply
 both white and dark corrections. **Merged counts only** skips normalization even
@@ -60,9 +64,25 @@ alongside −log(T). If stripe removal is enabled, process **Stripes** before
 previewing attenuation. Inspect the prepared scan in **Review**, then choose
 **Continue to Geometry**.
 
-In **Postprocessing**, Denoise and Ring Removal display the selected volume's
-input slice. Preview the filter to compare its output and signed difference.
-Save a derived volume to apply the filter across the stack.
+**Run** opens completed volumes in **Recon Viewer**. Choose **X/Y/Z slices**,
+**Compare**, **Analyze**, or **Export** without running any additional processing.
+
+For optional processing, open **Postprocessing → Overview** and select Crop,
+Denoise, and Ring Removal as needed.
+Use **Open** to adjust a step and **Add to plan** to return. Choose **Local**
+and **Process all steps**, or **Cluster** and **Submit all steps to cluster**.
+Crop limits all later processing to the selected box. The batch saves one final
+volume and keeps the original reconstruction. **Reprocess** restores the plan.
+
+For individual steps, **Process all** runs on the entire selected volume.
+Crop opens Denoise with the cropped volume. Denoise opens Ring Removal
+with the filtered volume. **Skip** advances without changing the data.
+Each successful operation replaces the **Postprocessed volume** for that reconstruction.
+The original stays available. Use **Save as…** to preserve a named version
+before trying another operation. In **Overview**, choose an operation in
+**Processing history** and select **Reprocess** to rebuild its input and edit
+its settings. In **Recon Viewer → History**, review the saved steps and settings.
+
 [Selected-row iPod comparison](docs/research/ipod-stripe-preview.md)
 Choose **Local / Cluster** in **Preprocessing**, and use **View → Resource budget…** for shared
 CPU/memory/GPU settings. Previews use this CPU budget for independent views
@@ -233,23 +253,32 @@ chunks are listed by slice range and stored under the displayed
 `checkpoints/chunk-<id>-<first slice>` directories. Choose **View saved slices**
 to inspect them. **Resume selected job** uses the original settings and
 reuses valid completed chunks. The interrupted chunk restarts.
-Completed reconstructions, crops, and filtered volumes each save as a single
+Each completed reconstruction and its postprocessed volume use one file apiece, a
 `.zarr.zip` with independently readable compressed chunks. Preparation caches
 and resumable reconstruction slabs use sharded Zarr directories. Workspaces
 can open saved volumes in either format.
 
-In **Postprocessing → View**, the axial, coronal, and sagittal views share percentile or raw
+In **Recon Viewer → X/Y/Z slices**, the axial, coronal, and sagittal views share percentile or raw
 display levels, gamma, and colormap. The axial slider moves Z, the coronal slider
 moves Y, and the sagittal slider moves X. Hover over a slider to highlight its
 crosshair lines in the other views. The lines follow the drag, and releasing the
 slider loads the slice in the background. **Drag crosshairs** also lets you move
 the lines directly. **Tilt about X** resamples the views when the volume fits the
-interactive read budget. **Denoise** offers Gaussian, median, CPU BM3D, and total
-variation filters. **Ring Removal** corrects radial rings in the reconstructed
-slices. **Preview slice** shows the source, filtered slice, and signed difference
-with linked zoom. **Save derived volume** applies the filter one axial slice at a
-time and adds a checkpoint under **Reconstructions**. **Crop** saves a Z/Y/X box,
-and **Compare** aligns the overlapping axial slices of saved volumes.
+interactive read budget.
+
+**Postprocessing → Denoise** offers Gaussian, median, CPU BM3D, total
+variation and optional **BM4D · CPU · 3D volume**. BM3D uses the ORNL 2D
+filter independently on each axial slice. BM4D filters overlapping 3D
+regions of reconstructed data. For non-commercial use, install the
+[BM4D package](https://pypi.org/project/bm4d/) with
+`python -m pip install -e '.[volume-denoise]'` in the processing environment.
+See [BM4D settings and preview limits](docs/real-workflows.md#volumetric-bm4d).
+
+**Ring Removal** corrects radial rings in the reconstructed slices.
+**Preview** shows the source, filtered slice, and signed difference with
+linked zoom. **Process all** updates the **Postprocessed volume** under **Reconstructions**
+and opens **Recon Viewer → Compare**, which aligns overlapping axial slices
+of the postprocessed volume and the original.
 In **Analyze**, choose **Axial (Z)**, **Coronal (Y)**, **Sagittal (X)**, or
 **Oblique** to select the analysis plane. Use **Use viewer crosshair** to start
 from the point marked in the volume viewer. Oblique X and Y tilt controls rotate

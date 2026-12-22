@@ -132,6 +132,35 @@ def discover_cluster_resources(*, timeout=6):
     return parse_sinfo_output(result.stdout)
 
 
+class PartitionCombo(QtWidgets.QComboBox):
+    """Keep typed partitions and the blank scheduler default across refreshes."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setEditable(True)
+        self.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+        self.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.setAccessibleName("Slurm partition")
+
+    def set_inventory(self, inventory):
+        partition = self.currentText()
+        with QtCore.QSignalBlocker(self), QtCore.QSignalBlocker(self.lineEdit()):
+            self.clear()
+            self.addItems(inventory.partitions)
+            self.select_partition(partition)
+        note = "Select or enter a Slurm partition. Leave blank for the scheduler default."
+        if inventory.error:
+            note += f" {inventory.error}"
+        self.setToolTip(note)
+
+    def select_partition(self, partition):
+        name = partition or ""
+        self.setCurrentIndex(self.findText(name))
+        self.setEditText(name)
+
+
 class ClusterResourceControls(QtCore.QObject):
     """Editable partition and persistent multi-select GPU controls for a form."""
 
@@ -141,13 +170,7 @@ class ClusterResourceControls(QtCore.QObject):
         super().__init__(parent)
         self._inventory = ClusterResources()
         self._selected = set()
-        self.partition = QtWidgets.QComboBox(parent)
-        self.partition.setEditable(True)
-        self.partition.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
-        self.partition.setSizeAdjustPolicy(
-            QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon
-        )
-        self.partition.setAccessibleName("Slurm partition")
+        self.partition = PartitionCombo(parent)
         self.gpu_menu = QtWidgets.QToolButton(parent)
         self.gpu_menu.setPopupMode(QtWidgets.QToolButton.InstantPopup)
         self.gpu_menu.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
@@ -164,28 +187,15 @@ class ClusterResourceControls(QtCore.QObject):
         return tuple(sorted(self._selected, key=str.casefold))
 
     def set_inventory(self, inventory):
-        partition = self.partition_name()
         self._inventory = inventory
-        with QtCore.QSignalBlocker(self.partition):
-            self.partition.clear()
-            self.partition.addItems(inventory.partitions)
-            self._set_partition(partition)
-        note = "Select or enter a Slurm partition. Leave blank for the scheduler default."
-        if inventory.error:
-            note += f" {inventory.error}"
-        self.partition.setToolTip(note)
+        self.partition.set_inventory(inventory)
         self._rebuild_menu()
 
     def set_selection(self, partition, gpu_types=()):
         self._selected = set(gpu_types)
         with QtCore.QSignalBlocker(self.partition):
-            self._set_partition(partition)
+            self.partition.select_partition(partition)
         self._rebuild_menu()
-
-    def _set_partition(self, partition):
-        name = partition or ""
-        self.partition.setCurrentIndex(self.partition.findText(name))
-        self.partition.setEditText(name)
 
     def _partition_changed(self, _):
         self._rebuild_menu()

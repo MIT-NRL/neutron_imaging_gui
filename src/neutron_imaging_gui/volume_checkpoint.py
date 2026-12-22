@@ -12,6 +12,8 @@ from neutron_imaging_tools.workflow_runner import _cancel, _run_lock
 
 CROP_STAGE_PREFIX = "volume-crop-"
 POSTPROCESS_STAGE_PREFIX = "volume-postprocessed-"
+WORKING_PREFIX = POSTPROCESS_STAGE_PREFIX + "working-"
+SAVED_PREFIX = POSTPROCESS_STAGE_PREFIX + "saved-"
 
 
 def is_volume_stage(name):
@@ -68,7 +70,27 @@ def crop_bounds(bounds, shape):
     return result
 
 
-def save_volume_crop(handle, bounds, *, progress=None, cancel_event=None):
+def crop_metadata(handle, bounds):
+    """Preserve the native coordinate grid for both cropped and filtered outputs."""
+    source_stage = handle.reconstruction_stage
+    spacing = handle.volume_spacing_mm
+    index_origin = handle.volume_index_origin
+    world_origin = handle.volume_world_origin_mm
+    if world_origin is None:
+        world_origin = [index * pitch for index, pitch in zip(index_origin, spacing)]
+    starts = [start for start, _ in bounds]
+    return {
+        **handle.volume_metadata,
+        "volume_crop": {"source_stage": source_stage, "bounds": bounds},
+        "voxel_spacing_mm": list(spacing),
+        "index_origin": [index + start for index, start in zip(index_origin, starts)],
+        "world_origin_mm": [
+            position + start * pitch for position, start, pitch in zip(world_origin, starts, spacing)
+        ],
+    }
+
+
+def save_volume_crop(handle, bounds, *, progress=None, cancel_event=None, output=None):
     """Write a cropped volume from the selected reconstruction in bounded shards."""
     if handle.volume is None:
         raise ValueError("Open a reconstructed volume before cropping.")
@@ -76,34 +98,23 @@ def save_volume_crop(handle, bounds, *, progress=None, cancel_event=None):
     store = handle.store
     with _run_lock(handle.run_dir):
         _cancel(cancel_event)
-        manifest = store.manifest(source_stage)
-        volume = volume_read_array(store.open_stage(source_stage)["volume"])
+        volume = handle.volume if output else volume_read_array(store.open_stage(source_stage)["volume"])
         bounds = crop_bounds(bounds, volume.shape)
         shape = tuple(stop - start for start, stop in bounds)
         if shape == volume.shape:
             raise ValueError("Choose a box smaller than the source volume.")
-        spacing = handle.volume_spacing_mm
-        index_origin = handle.volume_index_origin
-        world_origin = handle.volume_world_origin_mm
-        if world_origin is None:
-            world_origin = [index * pitch for index, pitch in zip(index_origin, spacing)]
-        starts = [start for start, _ in bounds]
-        metadata = {
-            **handle.volume_metadata,
-            "volume_crop": {"source_stage": source_stage, "bounds": bounds},
-            "voxel_spacing_mm": list(spacing),
-            "index_origin": [index + start for index, start in zip(index_origin, starts)],
-            "world_origin_mm": [
-                position + start * pitch for position, start, pitch in zip(world_origin, starts, spacing)
-            ],
-        }
-        identity = canonical_json({"source": manifest["identity"], "bounds": bounds})
-        name = CROP_STAGE_PREFIX + hashlib.sha256(identity.encode()).hexdigest()[:16]
-        if store.stage_path(name).exists():
-            store.open_stage(name, expected_metadata=metadata, parent=source_stage, verify_data=True)
-            if progress is not None:
-                progress(1, "Reopened saved volume crop")
-            return name
+        metadata = crop_metadata(handle, bounds)
+        if output:
+            store, name, source_stage = output.prepare(metadata, {"crop": bounds})
+        else:
+            manifest = store.manifest(source_stage)
+            identity = canonical_json({"source": manifest["identity"], "bounds": bounds})
+            name = CROP_STAGE_PREFIX + hashlib.sha256(identity.encode()).hexdigest()[:16]
+            if store.stage_path(name).exists():
+                store.open_stage(name, expected_metadata=metadata, parent=source_stage, verify_data=True)
+                if progress is not None:
+                    progress(1, "Reopened saved volume crop")
+                return name
 
         nz, ny, nx = shape
         spec = volume_checkpoint_spec(shape, volume.dtype)

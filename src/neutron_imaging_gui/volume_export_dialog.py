@@ -107,14 +107,17 @@ class VolumeExportDialog(QtWidgets.QDialog):
     """Choose export settings with a lazy axial preview and estimated size."""
 
     def __init__(self, handle, *, index=0, initial_format="ome-tiff", initial_compression=None,
-                 destination=None, parent=None):
+                 destination=None, output_layout=None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Export reconstructed volume")
+        self._deferred = output_layout is not None
+        self.setWindowTitle("Export when postprocessing completes" if self._deferred
+                            else "Export reconstructed volume")
         self.resize(920, 560)
         self._handle = handle
         volume = handle.volume
         self._index = min(volume.shape[0] - 1, max(0, int(index)))
-        self._raw_bytes = math.prod(volume.shape) * np.dtype(volume.dtype).itemsize
+        shape, dtype = output_layout or (volume.shape, volume.dtype)
+        self._raw_bytes = math.prod(shape) * np.dtype(dtype).itemsize
         self._sample = None
         self._preview_failed = False
         self._ratios = {}
@@ -149,9 +152,9 @@ class VolumeExportDialog(QtWidgets.QDialog):
 
         information = QtWidgets.QGroupBox("Volume details")
         detail = QtWidgets.QFormLayout(information)
-        nz, ny, nx = volume.shape
+        nz, ny, nx = shape
         detail.addRow("Dimensions", QtWidgets.QLabel(f"X {nx:,} × Y {ny:,} × Z {nz:,}"))
-        detail.addRow("Data type", QtWidgets.QLabel(str(np.dtype(volume.dtype))))
+        detail.addRow("Data type", QtWidgets.QLabel(str(np.dtype(dtype))))
         dz, dy, dx = (1000 * value for value in handle.volume_spacing_mm)
         spacing = QtWidgets.QLabel(f"X {dx:.8g} · Y {dy:.8g} · Z {dz:.8g} µm")
         spacing.setWordWrap(True)
@@ -166,7 +169,7 @@ class VolumeExportDialog(QtWidgets.QDialog):
 
         preview_panel = QtWidgets.QVBoxLayout()
         body.addLayout(preview_panel, 2)
-        self.preview = ImageCanvas("Axial preview")
+        self.preview = ImageCanvas("Axial input preview" if self._deferred else "Axial preview")
         self.preview.view_box.setAspectLocked(True, ratio=dx / dy)
         preview_panel.addWidget(self.preview, 1)
         self.preview_note = QtWidgets.QLabel("Loading axial preview…")
@@ -178,7 +181,8 @@ class VolumeExportDialog(QtWidgets.QDialog):
         root.addWidget(self.message)
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save
                                              | QtWidgets.QDialogButtonBox.Cancel)
-        buttons.button(QtWidgets.QDialogButtonBox.Save).setText("Export")
+        buttons.button(QtWidgets.QDialogButtonBox.Save).setText(
+            "Use export settings" if self._deferred else "Export")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
@@ -248,7 +252,8 @@ class VolumeExportDialog(QtWidgets.QDialog):
                 self.preview.set_image(image, reset=True)
                 index = self._index + self._handle.volume_index_origin[0]
                 extent = " · central region" if cropped else ""
-                self.preview_note.setText(f"Axial Z {index:g}{extent} · export includes all slices")
+                suffix = "input before processing" if self._deferred else "export includes all slices"
+                self.preview_note.setText(f"Axial Z {index:g}{extent} · {suffix}")
         else:
             self._ratios[key] = result if not error else False
         self._update_size()
@@ -258,6 +263,9 @@ class VolumeExportDialog(QtWidgets.QDialog):
         raw = format_export_bytes(self._raw_bytes)
         if codec is None:
             self.size_label.setText(f"{raw} of voxels, plus file headers")
+            return
+        if self._deferred:
+            self.size_label.setText(f"{raw} before compression. Compressed size depends on the result.")
             return
         if codec not in self._ratios and self._sample is not None:
             self._ratios[codec] = None
@@ -290,11 +298,15 @@ class VolumeExportDialog(QtWidgets.QDialog):
         except (OSError, RuntimeError, ValueError) as exc:
             self.message.setText(str(exc))
             return
-        if path.exists() and QtWidgets.QMessageBox.question(
-            self, "Replace existing file?", str(path),
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No,
-        ) != QtWidgets.QMessageBox.Yes:
-            return
+        if path.exists():
+            if self._deferred:
+                self.message.setText("Choose a new filename for the queued export.")
+                return
+            if QtWidgets.QMessageBox.question(
+                self, "Replace existing file?", str(path),
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No,
+            ) != QtWidgets.QMessageBox.Yes:
+                return
         super().accept()
 
     def done(self, result):

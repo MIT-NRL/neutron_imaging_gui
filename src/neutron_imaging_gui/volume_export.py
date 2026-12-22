@@ -76,9 +76,11 @@ def _slabs(volume, depth, cancel_event):
 
 
 @contextmanager
-def _export_file(handle, destination, cancel_event):
+def _export_file(handle, destination, cancel_event, *, overwrite):
     protect_volume_export(destination, handle)
     _cancel(cancel_event)
+    if not overwrite and destination.exists():
+        raise FileExistsError(f"Export destination already exists: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(prefix=".volume-export-", suffix=destination.suffix,
                                      dir=destination.parent, delete=False) as stream:
@@ -87,7 +89,10 @@ def _export_file(handle, destination, cancel_event):
         yield temporary
         _cancel(cancel_event)
         protect_volume_export(destination, handle)
-        os.replace(temporary, destination)
+        if overwrite:
+            os.replace(temporary, destination)
+        else:
+            os.link(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -107,7 +112,7 @@ def _ome_metadata(metadata):
 
 
 def save_volume_tiff(handle, path, *, compression=None, ome=False, progress=None,
-                     cancel_event=None):
+                     cancel_event=None, overwrite=True):
     """Write one multi-page lossless TIFF, optionally with OME-XML voxel sizes."""
     volume = _export_volume(handle)
     destination = Path(path).expanduser().resolve()
@@ -133,7 +138,7 @@ def save_volume_tiff(handle, path, *, compression=None, ome=False, progress=None
     if compression == "lzw":
         payload_bytes = (payload_bytes * 8 + 4) // 5
     bigtiff = payload_bytes + nz * 4096 >= 2**32 - 2**25
-    with _export_file(handle, destination, cancel_event) as temporary:
+    with _export_file(handle, destination, cancel_event, overwrite=overwrite) as temporary:
         tifffile.imwrite(temporary, data=planes(), shape=(nz, ny, nx), dtype=dtype,
                          photometric="minisblack", bigtiff=bigtiff, ome=ome,
                          compression=compression, metadata=metadata,
@@ -141,7 +146,7 @@ def save_volume_tiff(handle, path, *, compression=None, ome=False, progress=None
     return destination
 
 
-def save_volume_hdf5(handle, path, *, compression=None, progress=None, cancel_event=None):
+def save_volume_hdf5(handle, path, *, compression=None, progress=None, cancel_event=None, overwrite=True):
     """Write a chunked /volume HDF5 dataset with physical spacing and provenance."""
     volume = _export_volume(handle)
     if compression not in (None, "gzip", "lzf"):
@@ -158,7 +163,7 @@ def save_volume_hdf5(handle, path, *, compression=None, progress=None, cancel_ev
     options = {"compression": compression, "shuffle": compression is not None}
     if compression == "gzip":
         options["compression_opts"] = 4
-    with _export_file(handle, destination, cancel_event) as temporary:
+    with _export_file(handle, destination, cancel_event, overwrite=overwrite) as temporary:
         with h5py.File(temporary, "w") as output:
             dataset = output.create_dataset(
                 "volume", shape=volume.shape, dtype=volume.dtype,
@@ -175,3 +180,11 @@ def save_volume_hdf5(handle, path, *, compression=None, progress=None, cancel_ev
                 if progress is not None:
                     progress(0.98 * end / nz, f"Exported {end}/{nz} slices")
     return destination
+
+
+def save_volume_export(handle, path, *, format_name, **options):
+    if format_name == "hdf5":
+        return save_volume_hdf5(handle, path, **options)
+    if format_name in ("ome-tiff", "tiff"):
+        return save_volume_tiff(handle, path, ome=format_name == "ome-tiff", **options)
+    raise ValueError(f"Unsupported volume export format: {format_name!r}.")

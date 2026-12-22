@@ -16,6 +16,7 @@ from typing import Any
 
 import numpy as np
 
+TOMOGRAPHY_STAGES = ("Dataset", "Prepare", "Geometry", "Trials", "Run", "Postprocess", "Results")
 SESSION_SCHEMA = "neutron-imaging-gui/workspace-session-v1"
 GPU_VO_LABEL = "Vo · combined (GPU)"
 STRIPE_METHODS = (
@@ -326,7 +327,7 @@ def _validate_session(session: Any) -> dict[str, Any]:
             raise ValueError(f"sources.{role} must be a list of file paths")
     stages = {
         "Radiography": RADIOGRAPHY_STAGES,
-        "Tomography": ("Dataset", "Prepare", "Geometry", "Trials", "Run", "Results"),
+        "Tomography": TOMOGRAPHY_STAGES,
     }
     choice(session["mode"], tuple(stages), "mode")
     for mode, options in stages.items():

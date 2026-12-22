@@ -124,7 +124,8 @@ requires a new ROI if dose correction is enabled.
 
 **Process all steps** runs preparation locally through attenuation. For one
 Slurm job, set **Prepare on** to **Cluster** and select a shared disk cache.
-Review the partition, walltime, CPUs and memory before choosing **Submit all
+Select a partition or type its name. Leave it blank for the scheduler default.
+Review walltime, CPUs, GPUs and memory before choosing **Submit all
 steps to cluster**. The job stops before geometry and reconstruction.
 Completed steps can be reused. Track the submission in **Jobs / Activity**.
 
@@ -318,28 +319,137 @@ Volume voxel sampling follows the loaded detector pitch in this implementation.
 
 ### Reconstructed-volume postprocessing
 
-Open **Tomography → Postprocessing** once a reconstruction is available.
+Completed reconstructions open directly in **Tomography → Recon Viewer**.
+Use **Postprocessing** only when you want to process a volume. Choose
+**Skip to Recon Viewer** in Overview to inspect the current input unchanged.
 
-- **View** shows linked axial, sagittal, and coronal slices. **Tilt about X**
-  resamples the display within its read budget. Processing and export use the
-  saved voxel grid.
-- **Denoise** offers Gaussian, median, CPU BM3D, and total variation. For BM3D
+In **Overview**, check the steps to run together. **Open** enables a step and
+opens its settings. Use **Add to plan** to return without saving a volume.
+Individual previews use the selected input. The batch reads the selected box
+first, then runs Denoise and Ring Removal in order if checked. The ring center
+in the editor uses the input coordinates. Overview shows its position within
+the crop. Leave enough space around the center for ring correction.
+
+The batch writes one final postprocessed volume. The size estimate is for the selected
+output before compression. No intermediate crops or filtered stacks are saved.
+A batch appears as one entry in the processing history.
+
+- For **Local**, review the CPU and memory budget under **Resources…** and
+  choose **Process all steps**. The final checkpoint opens in **Compare**.
+- For **Cluster**, select or type a CPU partition and set CPUs, memory,
+  account, walltime and Python executable. **Refresh partitions** queries Slurm.
+  **Email notifications** shares its address and on/off setting with preprocessing
+  and reconstruction. Choose **Submit all steps to cluster**. The compute node
+  needs access to the run directory, both packages and their dependencies.
+  The job requests no GPUs. If Slurm rejects the submission, the attempt
+  folder contains the error and requested resources in `submission-error.json`.
+  Enable **Export volume when complete** to choose a format, compression and
+  destination in the volume export dialog before submitting. A queued export
+  requires a new filename. If export fails, the processed checkpoint stays
+  available through **Jobs / Activity → Open postprocessed result**.
+  Track, cancel, or resume the job under
+  **Jobs / Activity**. The submitted plan keeps the selected input checkpoint
+  and settings even if you edit the controls while it waits. A queued job stops
+  if its input or the postprocessed result changes before it starts.
+
+The individual tabs also work independently. Like Preprocessing, the right
+column keeps **Preview**, **Process all**, and **Skip** below the settings,
+with **Resources…** underneath.
+
+- **Crop** links a Z/Y/X box across the orthogonal views. Start is included
+  and stop is excluded. **Preview** centers all three views on the box.
+  **Process all** writes the entire box and opens **Denoise** on the cropped
+  volume. Spacing stays unchanged and the origin shifts to the first included voxel.
+- **Denoise** offers Gaussian, median, CPU BM3D, total variation and optional BM4D.
+  BM3D works independently on each axial slice. For BM3D
   and total variation, use the per-slice noise estimate or enter a manual
   value in reconstruction units. **Ring Removal** estimates a radial
   correction around the rotation center. Preview the source, result, and
-  signed difference on an axial slice before saving a derived checkpoint.
-- **Crop** links a Z/Y/X box across the orthogonal views. Start is included
-  and stop is excluded. **Save volume crop** writes a lossless checkpoint
-  with the original spacing and the origin shifted to the first included voxel.
-- **Compare** defaults to the immediate source of a derived volume. Choose
+  signed difference on an axial slice. **Process all** applies the current
+  filter to the entire volume. Denoise opens **Ring Removal** with the
+  filtered result. Ring Removal opens **Recon Viewer → Compare**.
+  **Skip** advances without changing the volume. To repeat an operation or
+  change the order, open its tab and process the current postprocessed volume.
+
+#### Postprocessed volume and history
+
+Each original reconstruction has one persistent **Postprocessed volume** under
+**Reconstructions**. Processing from the original starts a fresh history
+in the same working slot. Processing from a named version continues that
+version's history in the working slot. The original, named versions and
+previously saved standalone checkpoints are preserved.
+
+- **Save as…** preserves the current working result under a name you choose.
+  The named version shares the archive until the postprocessed volume changes.
+  Use this before starting another branch or reprocessing a step you may
+  want to keep. A workspace points to the selected volume, so a workspace
+  saved with the postprocessed volume selected follows its latest version.
+- **Recon Viewer → History** shows the applied operations and settings.
+  To edit an earlier operation, select it under **Overview → Processing history**
+  and choose **Reprocess**. The first operation reopens
+  the original. For a later operation the GUI rebuilds the preceding steps
+  into the postprocessed volume, then restores the selected settings for editing.
+  Later operations do not automatically rerun. Rebuilding BM4D can take time.
+- The previous postprocessed archive remains available until its replacement has
+  been written and verified. Allow temporary disk space for both during a
+  step. Rebuilding several earlier steps can require two temporary volumes
+  alongside the current postprocessed archive. Failure or cancellation before
+  replacement leaves the previous result available.
+
+#### Volumetric BM4D
+
+Choose **Postprocessing → Denoise → BM4D · CPU · 3D volume** for reconstructed
+volumes only. Install the optional `volume-denoise` extra in the GUI and
+worker environments. The [BM4D package](https://pypi.org/project/bm4d/) is
+for non-commercial use only. BM4D needs finite voxel values and at least
+five voxels on each axis after cropping.
+
+- **Preview** shows the selected axial slice at native resolution. Check
+  **Quick preview · center 96 × 96** to tune settings on the center of a
+  large slice. Both modes use up to 12 neighboring slices on each side.
+  Uncheck Quick preview and preview again to analyze or export a full slice.
+  **Process all** always uses the full selected volume, even after a quick
+  preview. Use **Cancel preview** to stop the workers.
+- The sidebar reports block progress. When the bottom progress bar is free,
+  it shows activity until the first block finishes, then the percentage of
+  completed blocks. Hover for a time estimate after several blocks finish.
+- **Estimate per 3D block** estimates Gaussian noise from the median absolute
+  3D Haar detail coefficient. Alternatively enter a positive noise standard
+  deviation in reconstruction units. Strength multiplies the estimated or
+  manual sigma. Start at 1.0 and inspect the signed difference for lost detail.
+- **Process all** and Overview batches process 24 slices at a time. BM4D
+  chooses 48 × 48 or 96 × 96 cores based on available RAM, CPU limits and
+  the number of blocks. Each core uses up to 12 extra voxels on each face
+  for context. Only the core is written. Checkpoint metadata records the
+  chosen dimensions. Different block sizes can produce slightly different
+  results. The history records the block size for reprocessing.
+  Small dimensions are reflect-padded to 16 for the native filter. Local
+  noise estimates and block edges can differ from the preview and from
+  filtering the whole volume in one call. BM4D uses voxel coordinates without
+  resampling anisotropic spacing. Crop first to reduce CPU time.
+- The batch can apply ring correction after BM4D while saving a single
+  checkpoint. Independent CPU workers process blocks in parallel and stay
+  open across batches of slices within a job. Workers share the CPU budget.
+  The memory check estimates native usage, which may vary with the input.
+
+### Recon Viewer
+
+- **X/Y/Z slices** shows linked axial, sagittal, and coronal slices. **Tilt about X**
+  resamples the display within its read budget. Processing and export use the
+  saved voxel grid.
+- **Compare** defaults to the retained input of a postprocessed volume. Choose
   another checkpoint from the same run to compare its overlapping slices on a
   common physical grid. The views share intensity levels and zoom.
+  **Reprocess** opens the last step's original input with its saved settings,
+  even if you changed the comparison reference. Use **Save as…** before
+  reprocessing to keep the current result.
+  **Continue** opens the next tool with the saved result.
 - **Analyze** computes axial ROI profiles and mean or sum projections across
   a selected Z range. **Export** writes the native axial TIFF or a volume
   TIFF stack. The analysis tab also exports profiles and figures.
 
-The project tree keeps the source and each saved derivative. A saved workspace
-reopens the selected volume, its viewer settings, and the Postprocessing tab.
+The project tree lists the source, working result and named versions. A saved workspace
+reopens the selected volume, its viewer settings, and the active tab.
 
 ## Checkpoint storage
 

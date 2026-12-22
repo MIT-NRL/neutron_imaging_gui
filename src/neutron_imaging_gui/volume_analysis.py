@@ -121,7 +121,8 @@ class _SliceRead(QtCore.QRunnable):
 
 
 class _VolumeAnalysis:
-    def _build_analysis(self, handle, indices, *, display, preview, async_slices, crosshair):
+    def _build_analysis(self, handle, indices, *, display, preview, async_slices, crosshair, pool=None):
+        self._pool = pool or QtCore.QThreadPool.globalInstance()
         self.handle = handle
         self.volume = handle.volume if preview is None else preview[0][None, :, :]
         self.z_offset = 0 if preview is None else indices[0]
@@ -361,7 +362,7 @@ class _VolumeAnalysis:
             return
         self._slice_task = _SliceRead(self.volume, self.handle.volume_spacing_mm, self._slice_request)
         self._slice_task.signals.finished.connect(self._slice_finished, QtCore.Qt.QueuedConnection)
-        QtCore.QThreadPool.globalInstance().start(self._slice_task)
+        self._pool.start(self._slice_task)
 
     def _slice_finished(self, image, error):
         request = self._slice_task.request
@@ -469,7 +470,7 @@ class _VolumeAnalysis:
         self.progress.show()
         self.project.setText("Cancel projection")
         self.status.setText("Reading the selected ROI across Z…")
-        QtCore.QThreadPool.globalInstance().start(self._task)
+        self._pool.start(self._task)
 
     def _projection_finished(self, result, error):
         request = self._task.request
@@ -730,9 +731,9 @@ class _VolumeAnalysis:
 class VolumeAnalysisPanel(QtWidgets.QWidget, _VolumeAnalysis):
     """Embedded sections, ROI profiles, and Z projections for a source checkpoint."""
 
-    def __init__(self, handle, indices=(0, 0, 0), parent=None, *, display=None, preview=None, crosshair=None):
+    def __init__(self, handle, indices=(0, 0, 0), parent=None, *, display=None, preview=None, crosshair=None, pool=None):
         super().__init__(parent)
-        self._build_analysis(handle, indices, display=display, preview=preview, async_slices=True, crosshair=crosshair)
+        self._build_analysis(handle, indices, display=display, preview=preview, async_slices=True, crosshair=crosshair, pool=pool)
         self.layout().setContentsMargins(0, 0, 0, 0)
 
     def stop(self):

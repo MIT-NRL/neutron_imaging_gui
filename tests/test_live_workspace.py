@@ -57,6 +57,112 @@ class LiveWorkspaceTests(unittest.TestCase):
         gc.collect()
         self.temp.cleanup()
 
+    def test_local_storage_defaults_apply_to_new_projects_and_volume_exports(self):
+        from neutron_imaging_gui.workspace_model import load_session
+
+        projects = self.root / "scratch" / "Reconstructions"
+        exports = self.root / "pool" / "Reconstructions"
+        projects.mkdir(parents=True)
+        exports.mkdir(parents=True)
+        self.window.close()
+        with mock.patch.dict(os.environ, {
+            "NIG_PROJECT_ROOT": str(projects),
+            "NIG_VOLUME_EXPORT_ROOT": str(exports),
+        }):
+            self.window = LiveWorkspaceWindow(empty=True)
+        w = self.window
+        w._poll_timer.stop()
+        first_run = Path(w.output_edit.text())
+        self.assertEqual(first_run.parent, projects)
+        w.new_workspace()
+        run = Path(w.output_edit.text())
+        self.assertEqual(run.parent, projects)
+        self.assertNotEqual(run, first_run)
+
+        def choose_workspace(_parent, _title, suggestion, _filters):
+            self.assertEqual(Path(suggestion).parent, projects)
+            return suggestion, ""
+
+        with mock.patch.object(QtWidgets.QFileDialog, "getSaveFileName", side_effect=choose_workspace):
+            self.assertTrue(w.save_workspace())
+        self.assertEqual(load_session(w.session_path)["loading_options"]["output_dir"], str(run))
+
+        legacy = self.root / "existing-run"
+        w.output_edit.setText(str(legacy))
+        self.assertTrue(w.save_workspace())
+        self.assertTrue(w.open_session_path(w.session_path))
+        self.assertEqual(w.output_edit.text(), str(legacy))
+
+        handle = mock.Mock()
+        with mock.patch.object(w, "_dataset", handle), mock.patch(
+            "neutron_imaging_gui.volume_export_dialog.VolumeExportDialog"
+        ) as dialog:
+            dialog.return_value.exec_.return_value = QtWidgets.QDialog.Rejected
+            w.export_volume_stack()
+        self.assertEqual(dialog.call_args.kwargs["destination"], exports / "untitled-dataset-volume.ome.tif")
+
+    def test_postprocessed_volume_opens_by_job_receipt_and_shows_its_history(self):
+        from types import SimpleNamespace
+
+        w = self.window
+        run = str(self.root / "run")
+        attempt = self.root / "attempt"
+        attempt.mkdir()
+        result_stage = "volume-postprocessed-working-example"
+        (attempt / "result.json").write_text(json.dumps({"reconstruction_stage": result_stage}))
+        result = SimpleNamespace(
+            reconstruction_stage=result_stage, volume=np.ones((4, 10, 12), dtype=np.float32),
+            pixel_size_mm=0.1, volume_spacing_mm=(0.1, 0.1, 0.1), volume_index_origin=(0, 2, 3),
+            volume_world_origin_mm=None, volume_metadata={
+                "volume_workflow": {"history": [{"steps": {
+                    "crop": [[0, 4], [2, 12], [3, 15]],
+                    "filter": {"method": "bm3d_cpu", "parameters": {"sigma": None, "strength": 1.0}},
+                }}]},
+                "volume_postprocessing": {"method": "bm3d_cpu"},
+            },
+        )
+        original = SimpleNamespace(reconstruction_stage="reconstruction-original")
+        w.session["mode"] = "Tomography"
+        w._real_run_dir = run
+        w.jobs = [{"name": "Postprocessing", "stage": "postprocess", "status": "COMPLETED",
+                   "record": {"run_dir": run, "recipe_path": str(attempt / "plan.json")}}]
+        w.job_table.setRowCount(1)
+        backend = mock.Mock()
+        backend.open_dataset.return_value = result
+
+        def start(_label, operation, selected, **_kwargs):
+            selected(operation(None, None))
+
+        with mock.patch.object(w, "_backend", return_value=backend), \
+                mock.patch.object(w, "_start_operation", side_effect=start), \
+                mock.patch.object(w, "_dataset", original), \
+                mock.patch.object(w, "_select_volume_checkpoint") as selected:
+            w.job_table.setCurrentCell(0, 0)
+            w._job_selected(0, 0)
+            self.assertTrue(w.open_postprocessed_result_button.isEnabled())
+            w.open_postprocessed_result_button.click()
+            backend.open_dataset.assert_called_once_with(run, reconstruction_stage=result_stage)
+            selected.assert_called_once_with(result)
+
+            # The editable result may have been replaced under the same stage name.
+            w._dataset = result
+            item = QtWidgets.QTreeWidgetItem(["Postprocessed volume"])
+            item.setData(0, QtCore.Qt.UserRole, ("reconstruction_stage", result_stage))
+            with mock.patch.object(w, "_live_task", object()):
+                w._project_selected(item, 0)
+                self.assertEqual(backend.open_dataset.call_count, 1)
+            w._open_pending_volume()
+            self.assertEqual(backend.open_dataset.call_count, 2)
+
+        w._update_volume_view(result)
+        w.postprocessing.sync(result, active=False, busy=False)
+        self.assertIn("Postprocessed volume", w.volume_panel.notice.text())
+        self.assertIn("4 × 10 × 12", w.volume_panel.notice.text())
+        history = w.postprocessing.history_text.toPlainText()
+        self.assertIn("Crop (start:stop) · Z 0:4, Y 2:12, X 3:15", history)
+        self.assertIn("BM3D", history)
+        self.assertIn("strength = 1.0", history)
+
     def test_portable_trial_reopens_verified_data_as_ram(self):
         from neutron_imaging_gui.portable_trial import export_trial, import_trial
         self.dataset()
@@ -406,7 +512,7 @@ class LiveWorkspaceTests(unittest.TestCase):
         volume = np.ones((3, 6, 6), np.float32)
         w._dataset.store.write_stage(stage, {"volume": volume}, {"units": "inverse_mm"},
                                      parent="attenuation-prepared")
-        w._pending_volume = w._real_run_dir, stage
+        w._pending_volume = w._real_run_dir, stage, False
         w._start_operation("Busy", lambda p, c: None, lambda value: None)
         w._open_pending_volume()
         self.assertIsNotNone(w._pending_volume)
@@ -1040,13 +1146,27 @@ class LiveWorkspaceTests(unittest.TestCase):
         docks.continue_buttons["Run"].click()
         self.assertEqual(w.stage, "Results")
         self.assertFalse(w.postprocessing.tabBar().isHidden())
+        self.assertEqual(w.postprocessing.section, "view")
         self.assertIs(w.postprocessing.currentWidget(), w.volume_panel)
         self.assertEqual(w.volume_panel.tilt.accessibleName(), "Volume display tilt about X")
         self.assertTrue(w.inspector_column.isHidden())
-        self.assertEqual(
-            [w.postprocessing.tabText(index) for index in range(w.postprocessing.count())],
-            ["View", "Denoise", "Ring Removal", "Crop", "Compare", "Analyze", "Export"],
-        )
+
+        def visible_tabs():
+            return [w.postprocessing.tabText(i) for i in range(w.postprocessing.count())
+                    if w.postprocessing.isTabVisible(i)]
+
+        self.assertEqual(visible_tabs(), ["X/Y/Z slices", "Compare", "Analyze", "Export"])
+        viewer_index = w.stage_bar.currentIndex()
+        self.assertEqual(w.stage_bar.tabText(viewer_index), "Recon Viewer")
+        self.assertEqual(w.stage_bar.tabText(viewer_index - 1), "Postprocessing")
+        w.stage_bar.setCurrentIndex(viewer_index - 1)
+        self.assertEqual(w.postprocessing.section, "overview")
+        self.assertEqual(visible_tabs(), ["Overview", "Crop", "Denoise", "Ring Removal"])
+        w.postprocessing.open_section("filter")
+        w.stage_bar.setCurrentIndex(viewer_index)
+        self.assertIs(w.postprocessing.currentWidget(), w.volume_panel)
+        w.stage_bar.setCurrentIndex(viewer_index - 1)
+        self.assertEqual(w.postprocessing.section, "filter")
         w.set_stage("Prepare", "Tomography")
         self.assertTrue(w.prepare_review.dock.isVisibleTo(w))
         self.assertFalse(any(page.isVisibleTo(w) for page in docks.pages.values()))
@@ -2114,7 +2234,10 @@ class LiveWorkspaceTests(unittest.TestCase):
 
     def test_cluster_preparation_freezes_stage_and_opens_completed_branch(self):
         self.dataset()
+        from neutron_imaging_gui.cluster_resources import parse_sinfo_output
+        self.window._cluster_discovered_result(parse_sinfo_output("normal*|(null)"), None)
         self.window.prepare_target_combo.setCurrentText("Cluster")
+        self.window.prepare_partition.setCurrentIndex(0)
         self.window.gpu_spin.setValue(2)
         self.window.prepare_gpu_spin.setValue(1)
         branch = self.root / "cluster-prepared"
@@ -2167,6 +2290,7 @@ class LiveWorkspaceTests(unittest.TestCase):
             w.prepare_button.click()
             self.wait_for_task()
             self.assertEqual(launch.call_args.kwargs["mail_user"], "test@example.org")
+            self.assertEqual(launch.call_args.args[2]["partition"], "normal")
             self.assertEqual(launch.call_args.args[2]["cpus"], 24)
             self.assertEqual(launch.call_args.args[2]["memory_gb"], 64)
             frozen = json.loads(Path(launch.call_args.args[0]).read_text())
@@ -4291,10 +4415,14 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertTrue(editor.save_button.isEnabled())
         editor.save_button.click()
         self.wait_for_task()
+        self.assertEqual(w.stage, "Postprocess")
+        self.assertEqual(w.postprocessing.section, "filter", w.live_status.text())
+        self.assertIs(w.postprocessing._panels["filter"].handle, w._dataset)
+        w.postprocessing.open_section("compare")
         self.wait_for_volume_slices()
         cropped = original[2:6, 3:9, 2:9]
         stage = w._dataset.reconstruction_stage
-        self.assertTrue(stage.startswith("volume-crop-"), w.live_status.text())
+        self.assertTrue(stage.startswith("volume-postprocessed-working-"), w.live_status.text())
         self.assertEqual(w.volume_panel.indices, (2, 3, 5))
         np.testing.assert_array_equal(w.volume_panel.canvases[0].image, cropped[2])
         self.assertEqual(w.postprocessing.section, "compare")
@@ -4368,15 +4496,20 @@ class LiveWorkspaceTests(unittest.TestCase):
         denoise.save_button.click()
         self.wait_for_task()
         filtered = w._dataset.reconstruction_stage
-        self.assertTrue(filtered.startswith("volume-postprocessed-"), w.live_status.text())
-        self.assertEqual(w._dataset.volume_metadata["volume_postprocessing"]["source_stage"], stage)
+        self.assertEqual(w.postprocessing.section, "rings", w.live_status.text())
+        self.assertEqual(filtered, stage)
+        self.assertEqual(w._dataset.volume_metadata["volume_postprocessing"]["source_stage"], source)
         np.testing.assert_allclose(w._dataset.volume[:], gaussian_filter(cropped, (0, 1, 1)))
-        np.testing.assert_array_equal(w._dataset.store.open_stage(stage)["volume"][:], cropped)
+        self.assertEqual(len(w._dataset.volume_metadata["volume_workflow"]["history"]), 2)
+        self.assertEqual([s["name"] for s in w._dataset.store.list_stages() if "volume" in s["arrays"]],
+                         sorted([source, stage]))
         w.session_path = self.root / "filtered-workspace.json"
         self.assertTrue(w.save_workspace())
         self.assertTrue(w.open_session_path(w.session_path))
         self.wait_for_task()
         self.assertEqual(w._dataset.reconstruction_stage, filtered)
+        self.assertEqual(w.postprocessing.section, "rings")
+        self.assertEqual(w.stage, "Postprocess")
         self.assertIn("Filtered cropped reconstruction · Gaussian", w.volume_panel.notice.text())
         self.assertEqual(w._dataset.volume_index_origin, (5, 3, 2))
         np.testing.assert_allclose(w._dataset.volume[:], gaussian_filter(cropped, (0, 1, 1)))
@@ -4392,6 +4525,388 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.window._dataset.reconstruction_stage, filtered)
         self.assertEqual(self.window.stage, "Results")
         self.assertEqual(self.window.postprocessing.section, "export")
+
+    def _postprocessing_input(self):
+        self.dataset()
+        w = self.window
+        source = "reconstruction-reprocess"
+        original = np.arange(7 * 12 * 14, dtype=np.float32).reshape(7, 12, 14)
+        w._dataset.store.write_stage(
+            source, {"volume": original}, {
+                "geometry": {"center": 15.5, "roll_deg": 0},
+                "reconstruction": {"backend": "leap", "method": "FBP", "z_range": [0, 7]},
+                "voxel_spacing_mm": [.2, .12, .1],
+            }, parent="attenuation-prepared",
+        )
+        w.open_checkpoint(w._real_run_dir)
+        self.wait_for_task()
+        w.set_stage("Results", "Tomography")
+        return original, source
+
+    def test_postprocessing_steps_use_one_working_volume_through_compare(self):
+        from scipy.ndimage import gaussian_filter
+        from neutron_imaging_gui.volume_postprocessing import _plane_filter
+
+        original, source = self._postprocessing_input()
+        w = self.window
+        tools = w.postprocessing
+        tools.open_section("crop")
+        crop = tools._panels["crop"]
+        crop.set_bounds([[1, 6], [1, 11], [1, 13]])
+        crop.save_button.click()
+        self.wait_for_task()
+        working = w._dataset.reconstruction_stage
+        expected = original[1:6, 1:11, 1:13]
+        for step, target in (("filter", "rings"), ("rings", "compare")):
+            self.assertEqual(tools.section, step, w.live_status.text())
+            panel = tools._panels[step]
+            panel.preview_button.click()
+            self.wait_for_widget(panel.save_button.isEnabled, panel.status)
+            np.testing.assert_allclose(panel.canvases[0].image, expected[panel.slice_index])
+            if step == "filter":
+                expected = gaussian_filter(expected, (0, 1, 1))
+            else:
+                self.assertIn("Compare", panel.skip_button.toolTip())
+                ring = _plane_filter(expected.shape[1:], w._dataset.volume_spacing_mm[1:], "ring",
+                                     panel.settings()["parameters"])
+                expected = np.stack([ring(plane) for plane in expected])
+            panel.save_button.click()
+            self.wait_for_task()
+            self.assertEqual(tools.section, target, w.live_status.text())
+            self.assertEqual(w._dataset.reconstruction_stage, working)
+            np.testing.assert_allclose(w._dataset.volume[:], expected)
+        self.assertEqual(w.stage, "Results")
+        store = w._dataset.store
+        self.assertEqual({s["name"] for s in store.list_stages() if "volume" in s["arrays"]}, {source, working})
+        np.testing.assert_array_equal(store.open_stage(source)["volume"][:], original)
+        history = w._dataset.volume_metadata["volume_workflow"]["history"]
+        self.assertEqual([list(item["steps"]) for item in history], [["crop"], ["filter"], ["rings"]])
+
+    def test_close_postprocessing_cancels_preview_and_waits_without_blocking_qt(self):
+        self._postprocessing_input()
+        w = self.window
+        w.setAttribute(QtCore.Qt.WA_DeleteOnClose, False)
+        w.show()
+        w.set_stage("Postprocess", "Tomography")
+        w.postprocessing.open_section("crop")
+        w.postprocessing.open_section("filter")
+        panel = w.postprocessing._panels["filter"]
+        entered, release = threading.Event(), threading.Event()
+
+        def delayed(*args, cancel_event, **kwargs):
+            entered.set()
+            release.wait(5)
+            raise RuntimeError("Preview stopped")
+
+        with mock.patch("neutron_imaging_gui.volume_postprocessing.preview_volume_postprocessing", delayed), \
+                mock.patch.object(w, "_confirm_discard", return_value=True) as confirm:
+            panel.preview_button.click()
+            try:
+                self.wait_for_widget(entered.is_set, panel.status)
+                task = panel._task
+                self.assertFalse(w.close())
+                self.assertTrue(task.cancel.is_set())
+                self.assertFalse(release.is_set())
+                self.assertIsNotNone(w._dataset)
+                self.assertTrue(w._close_retry.isActive())
+            finally:
+                release.set()
+            self.wait_for_widget(lambda: not w.isVisible(), w.live_status)
+            confirm.assert_called_once()
+        self.assertIsNone(w._dataset)
+        self.assertFalse(w.postprocessing._panels)
+
+    def test_postprocessing_actions_share_preprocessing_dock(self):
+        self._postprocessing_input()
+        w = self.window
+        w.resize(1200, 760)
+        w.show()
+        tools = w.postprocessing
+        tools.open_section("overview")
+        self.assertTrue(w.inspector_dock.isAncestorOf(tools._panels["overview"].run_button))
+        for key in ("crop", "filter", "rings"):
+            tools.open_section(key)
+            self.app.processEvents()
+            panel = tools._panels[key]
+            self.assertTrue(w.inspector.isAncestorOf(panel.controls))
+            self.assertTrue(panel.controls.isVisible())
+            row = (panel.preview_button, panel.save_button, panel.skip_button)
+            for control in row:
+                self.assertTrue(w.inspector_dock.isAncestorOf(control))
+                self.assertTrue(control.isVisible())
+                self.assertTrue(w.rect().contains(control.mapTo(w, control.rect().center())))
+            self.assertEqual(len({control.y() for control in row}), 1)
+            self.assertLess(row[0].x(), row[1].x())
+            self.assertLess(row[1].x(), row[2].x())
+            panel.add_button.click()
+            self.assertTrue(tools._panels["overview"].enabled_steps[key].isChecked())
+            self.assertFalse(panel.save_button.isVisible())
+        tools.open_section("view")
+        self.assertTrue(w.inspector_column.isHidden())
+        w.set_stage("Prepare", "Tomography")
+        self.assertTrue(w.prepare_review.dock.isVisible())
+        self.assertFalse(tools._panels["overview"].run_button.isVisible())
+
+    def test_bm4d_preview_reports_completed_blocks_to_status_bar(self):
+        from neutron_imaging_gui.volume_postprocessing import postprocessing_capabilities
+
+        if not postprocessing_capabilities()["bm4d"]["available"]:
+            self.skipTest("Optional BM4D is not installed")
+        data, _ = self._postprocessing_input()
+        w = self.window
+        w.set_stage("Postprocess", "Tomography")
+        w.postprocessing.open_section("filter")
+        panel = w.postprocessing._panels["filter"]
+        panel.method.setCurrentIndex(panel.method.findData("bm4d"))
+        advance, finish = threading.Event(), threading.Event()
+
+        def preview(handle, index, settings, *, progress, cancel_event):
+            progress(0., "BM4D preview · block 1 of 4")
+            advance.wait(10)
+            progress(.25, "BM4D preview · block 2 of 4")
+            finish.wait(10)
+            return data[index], data[index], 1
+
+        bar = w.live_progress
+        with mock.patch("neutron_imaging_gui.volume_postprocessing.preview_volume_postprocessing", preview):
+            try:
+                panel.preview_button.click()
+                self.wait_for_widget(lambda: "block 1" in w.live_status.text(), panel.status)
+                self.assertEqual(bar.maximum(), 0)
+                advance.set()
+                self.wait_for_widget(lambda: "block 2" in w.live_status.text(), panel.status)
+                self.assertEqual(bar.value() / bar.maximum(), .25)
+                self.assertIn("Estimating", bar.toolTip())
+            finally:
+                advance.set()
+                finish.set()
+            self.wait_for_widget(lambda: panel.preview_image is not None, panel.status)
+        self.assertEqual(bar.value(), bar.maximum())
+        self.assertEqual(bar.format(), "%p%")
+        w._showing_job = object()
+        try:
+            w._show_preview_progress(.5, "BM4D preview · block 3 of 4")
+            self.assertEqual(bar.value(), bar.maximum())
+        finally:
+            w._showing_job = None
+
+    def test_bm4d_only_in_volume_denoise_and_cluster_script(self):
+        import subprocess
+        from neutron_imaging_gui.volume_postprocessing import postprocessing_capabilities
+        from neutron_imaging_gui.postprocessing_jobs import submit_plan
+
+        if not postprocessing_capabilities()["bm4d"]["available"]:
+            self.skipTest("Optional BM4D is not installed")
+        _, source = self._postprocessing_input()
+        w = self.window
+        w.set_stage("Postprocess", "Tomography")
+        overview = w.postprocessing._panels["overview"]
+        overview.edit("filter")
+        panel = w.postprocessing._panels["filter"]
+        panel.method.setCurrentIndex(panel.method.findData("bm4d"))
+        self.assertTrue(panel.bm4d_note.isVisibleTo(w))
+        panel.auto_noise.setChecked(False)
+        panel.noise.setValue(0.4)
+        panel.bm3d_strength.setValue(1.2)
+        panel.add_button.click()
+        overview.edit("crop")
+        crop = w.postprocessing._panels["crop"]
+        crop.set_bounds([[0, 3], [1, 11], [1, 13]])
+        crop.add_button.click()
+        self.assertFalse(overview.run_button.isEnabled())
+        self.assertIn("3D volume", overview.status.text())
+        overview.edit("crop")
+        crop.set_bounds([[1, 6], [1, 11], [1, 13]])
+        crop.add_button.click()
+        self.assertTrue(overview.run_button.isEnabled(), overview.status.text())
+        plan = dict(steps=overview.steps, source_stage=source,
+                    source_identity=w._dataset.store.manifest(source)["identity"])
+        with mock.patch("neutron_imaging_gui.postprocessing_jobs.subprocess.run",
+                        return_value=mock.Mock(returncode=0, stdout="12345")):
+            record = submit_plan(w._real_run_dir, plan, w._resources())
+        subprocess.run(["bash", record["script_path"]], check=True, timeout=90)
+        stage = json.loads(Path(record["recipe_path"]).with_name("result.json").read_text())["reconstruction_stage"]
+        saved = w._dataset.store.open_stage(stage, verify_data=True)
+        self.assertEqual(saved["volume"].shape, (5, 10, 12))
+        operation = saved.attrs["metadata"]["volume_postprocessing"]
+        self.assertEqual(operation["steps"]["filter"], {
+            "method": "bm4d", "parameters": {"sigma": .4, "strength": 1.2}})
+        self.assertIn("bm4d", operation)
+        panel.method.setCurrentIndex(0)
+        overview.restore_steps(operation["steps"])
+        self.assertEqual(panel.method.currentData(), "bm4d")
+        self.assertEqual(panel.settings()["parameters"], {"sigma": .4, "strength": 1.2})
+
+    def test_rejected_postprocessing_submission_keeps_scheduler_message(self):
+        from neutron_imaging_gui.postprocessing_jobs import submit_plan
+
+        plan = {"working_identity": None, "steps": {}}
+        rejected = mock.Mock(returncode=1, stderr="Invalid account for test@example.org")
+        with mock.patch("neutron_imaging_gui.postprocessing_jobs.subprocess.run", return_value=rejected):
+            with self.assertRaisesRegex(RuntimeError, "Invalid account"):
+                submit_plan(self.root, plan, self.window._resources(), mail_user="test@example.org")
+        details, = self.root.glob("attempts/postprocess-*/submission-error.json")
+        self.assertNotIn("test@example.org", details.read_text())
+        self.assertEqual(json.loads(details.read_text())["resources"]["gpus"], 0)
+
+    def test_postprocessing_overview_runs_selected_steps_and_submits_frozen_plan(self):
+        from scipy.ndimage import gaussian_filter
+        import subprocess
+
+        original, source = self._postprocessing_input()
+        w = self.window
+        tools = w.postprocessing
+        w.set_stage("Run", "Tomography")
+        w.stage_docks.continue_buttons["Run"].click()
+        self.assertEqual(tools.section, "view")
+        w.set_stage("Postprocess", "Tomography")
+        self.assertEqual(tools.section, "overview")
+        overview = tools._panels["overview"]
+        self.assertFalse(overview.run_button.isEnabled())
+        overview.edit("filter")
+        tools._panels["filter"].sigma.setValue(1.5)
+        tools.open_section("overview")
+        overview.edit("crop")
+        tools.open_section("overview")
+        self.assertFalse(overview.run_button.isEnabled())
+        tools.open_section("crop")
+        tools._panels["crop"].set_bounds([[2, 6], [3, 9], [2, 9]])
+        tools.open_section("overview")
+        self.assertTrue(overview.run_button.isEnabled(), overview.status.text())
+        overview.run_button.click()
+        self.wait_for_task()
+        self.assertEqual(tools.section, "compare", w.live_status.text())
+        cropped = w._dataset.reconstruction_stage
+        np.testing.assert_allclose(w._dataset.volume[:], gaussian_filter(original[2:6, 3:9, 2:9], (0, 1.5, 1.5)))
+        self.assertEqual(w._dataset.volume_metadata["volume_crop"]["source_stage"], source)
+        self.assertEqual(w._dataset.volume_metadata["volume_postprocessing"]["source_stage"], source)
+        self.assertFalse(any(entry["name"].startswith("volume-crop-") for entry in w._dataset.store.list_stages()))
+        tools._panels["compare"].reprocess_button.click()
+        self.wait_for_task()
+        self.assertEqual(w._dataset.reconstruction_stage, source)
+        self.assertEqual(tools.section, "overview")
+        overview = tools._panels["overview"]
+        self.assertEqual(overview.steps["crop"], [[2, 6], [3, 9], [2, 9]])
+        self.assertEqual(overview.steps["filter"]["parameters"], {"sigma": 1.5})
+        overview.run_button.click()
+        self.wait_for_task()
+        self.assertEqual(w._dataset.reconstruction_stage, cropped)
+        tools.open_section("overview")
+        overview = tools._panels["overview"]
+        overview.enabled_steps["rings"].setChecked(True)
+        self.assertFalse(overview.run_button.isEnabled())
+        self.assertIn("radial coverage", overview.status.text())
+        tools.open_section("rings")
+        tools._panels["rings"].center_x.setValue(3)
+        tools.open_section("overview")
+        from neutron_imaging_gui.cluster_resources import parse_sinfo_output
+        w._cluster_discovered = False
+        with mock.patch("neutron_imaging_gui.live_workspace.discover_cluster_resources",
+                        return_value=parse_sinfo_output("normal*|(null)")):
+            overview.target.setCurrentText("Cluster")
+            self.wait_for_widget(lambda: w._cluster_task is None, w.live_status)
+        self.assertEqual(overview.partition.itemText(0), "normal")
+        overview.partition.setCurrentIndex(0)
+        overview.cpu_spin.setValue(3)
+        overview.memory_spin.setValue(13)
+        overview.email_check.setChecked(True)
+        overview.email_edit.setText("test@example.org")
+        self.assertEqual(overview.run_button.text(), "Submit all steps to cluster")
+        from neutron_imaging_gui.volume_export_dialog import VolumeExportDialog
+
+        exported = self.root / "finished-volume.ome.tif"
+        overview.export_when_complete.setChecked(True)
+        with mock.patch.object(VolumeExportDialog, "exec_", self.export_to(exported, "ome-tiff", "deflate")), \
+                mock.patch("neutron_imaging_gui.postprocessing_jobs.subprocess.run",
+                        return_value=mock.Mock(returncode=0, stdout="12345;test")) as submit:
+            overview.run_button.click()
+            self.wait_for_task()
+        self.assertTrue(w.jobs, w.live_status.text())
+        for arg in ("sbatch", "--partition=normal", "--cpus-per-task=3", "--mem=13G",
+                    "--mail-user=test@example.org", "--mail-type=BEGIN,END,FAIL"):
+            self.assertIn(arg, submit.call_args.args[0])
+        record = w.jobs[-1]["record"]
+        self.assertEqual(record["job_id"], "12345")
+        self.assertEqual(record["resources"]["gpus"], 0)
+        recipe = Path(record["recipe_path"])
+        self.assertNotIn("test@example.org", recipe.read_text())
+        self.assertEqual(json.loads(recipe.read_text())["steps"]["rings"]["memory_gb"], 13)
+        self.assertEqual(json.loads(recipe.read_text())["source_stage"], cropped)
+        self.assertEqual(json.loads(recipe.read_text())["export"], {
+            "destination": str(exported), "format_name": "ome-tiff", "compression": "deflate",
+        })
+        subprocess.run(["bash", record["script_path"]], check=True, timeout=90)
+        self.assertEqual(json.loads(recipe.with_name("result.json").read_text())["export_path"], str(exported))
+        self.assertEqual(w._read_job_progress(record)["fraction"], 1)
+        with mock.patch("neutron_imaging_tools.execution.poll_slurm", return_value={"state": "COMPLETED"}):
+            w._poll_jobs()
+            self.wait_for_widget(lambda: w._poll_task is None, w.live_status)
+            self.wait_for_task()
+        self.assertEqual(w._dataset.volume_metadata["volume_postprocessing"]["source_stage"], source)
+        self.assertEqual(w._dataset.reconstruction_stage, cropped)
+        self.assertEqual(len(w._dataset.volume_metadata["volume_workflow"]["history"]), 2)
+        self.assertEqual(w._dataset.volume_metadata["volume_postprocessing"]["method"], "ring")
+        np.testing.assert_array_equal(tifffile.imread(exported), w._dataset.volume[:])
+
+    def test_postprocessing_reprocess_uses_saved_input_and_settings(self):
+        from scipy.ndimage import gaussian_filter
+
+        original, source = self._postprocessing_input()
+        w = self.window
+        tools = w.postprocessing
+        tools.open_section("filter")
+        panel = tools._panels["filter"]
+        self.assertEqual(panel.preview_button.text(), "Preview")
+        self.assertEqual(panel.save_button.text(), "Process all")
+        panel.sigma.setValue(1.5)
+        panel.preview_button.click()
+        self.wait_for_widget(panel.save_button.isEnabled, panel.status)
+        panel.save_button.click()
+        self.wait_for_task()
+        first = w._dataset.reconstruction_stage
+        self.assertEqual(tools.section, "rings", w.live_status.text())
+        with mock.patch.object(QtWidgets.QInputDialog, "getText", return_value=("Trial 1", True)):
+            tools.save_as()
+            self.wait_for_task()
+        tools.open_section("compare")
+        tools._panels["compare"].reprocess_button.click()
+        self.wait_for_task()
+        self.assertEqual(w._dataset.reconstruction_stage, source)
+        panel = tools._panels["filter"]
+        self.assertEqual(panel.sigma.value(), 1.5)
+        self.assertFalse(panel.save_button.isEnabled())
+        panel.sigma.setValue(2)
+        panel.preview_button.click()
+        self.wait_for_widget(panel.save_button.isEnabled, panel.status)
+        panel.save_button.click()
+        self.wait_for_task()
+        second = w._dataset.reconstruction_stage
+        np.testing.assert_allclose(w._dataset.volume[:], gaussian_filter(original, (0, 2, 2)))
+        self.assertEqual(first, second)
+        saved = w._backend().open_dataset(w._real_run_dir, reconstruction_stage="volume-postprocessed-saved-Trial 1")
+        np.testing.assert_allclose(saved.volume[:], gaussian_filter(original, (0, 1.5, 1.5)))
+        saved.volume.store.close()
+        tools.open_section("compare")
+        tools._panels["compare"].next_button.click()
+        tools._panels["rings"].skip_button.click()
+        self.assertEqual(tools.section, "compare")
+        tools.open_section("crop")
+        crop = tools._panels["crop"]
+        bounds = [[2, 6], [3, 9], [2, 9]]
+        crop.set_bounds(bounds)
+        crop.preview_button.click()
+        self.assertEqual(crop.viewer.native_indices(), (4, 6, 5))
+        crop.save_button.click()
+        self.wait_for_task()
+        self.assertEqual(tools.section, "filter")
+        tools.open_section("overview")
+        overview = tools._panels["overview"]
+        self.assertEqual(overview.history.count(), 2)
+        overview.reprocess_button.click()
+        self.wait_for_task()
+        self.assertEqual(w._dataset.reconstruction_stage, second)
+        self.assertEqual(tools._panels["crop"].bounds(), bounds)
+        np.testing.assert_allclose(w._dataset.volume[:], gaussian_filter(original, (0, 2, 2)))
 
     def test_project_checkpoint_sizes_and_geometry_cache_deletion(self):
         self.dataset()

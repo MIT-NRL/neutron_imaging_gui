@@ -86,7 +86,7 @@ class StageDocks:
                     "Dataset": "Review references and preprocessing settings.",
                     "Geometry": "Compare reconstruction settings on selected rows.",
                     "Trials": "Open Run with its current reconstruction settings.",
-                    "Run": "Inspect and filter the reconstructed volume.",
+                    "Run": "View the reconstruction directly. Postprocessing is optional.",
                 }[stage])
                 page.layout().addWidget(step, alignment=QtCore.Qt.AlignRight)
                 self.continue_buttons[stage] = step
@@ -122,6 +122,8 @@ class StageDocks:
             review.tabs.setCurrentIndex(review.tab_index["overview"])
         elif target == "Trials":
             self.window._select_tuning_setup()
+        elif target == "Results" and self.window.postprocessing.handle is not None:
+            self.window.postprocessing.open_section("view")
         self.window.set_stage(target, "Tomography")
 
     def show_geometry_state(self):
@@ -224,7 +226,7 @@ class StageDocks:
         for page in self.radiography_pages.values():
             page.hide()
         if active is None:
-            w.inspector_dock.setVisible(w.stage == "Prepare")
+            w.inspector_dock.setVisible(w.stage == "Prepare" or w.postprocessing.has_sidebar)
             return
         w.inspector_dock.setVisible(True)
         if not real:
@@ -260,11 +262,11 @@ class StageDocks:
                     if w._run_in_progress(w._real_run_dir) else
                     "A volume is ready to view." if volume else
                     "Finish preparation in Preprocessing first." if not current else
-                    "Run a reconstruction to create a volume for Postprocessing.", volume),
+                    "Run a reconstruction to open it in Recon Viewer.", volume),
         }[active]
         self.status[active].setText(text)
         if active == "Run":
-            last = next((job for job in reversed(w.jobs) if job.get("stage") != "prepare"
+            last = next((job for job in reversed(w.jobs) if job.get("stage") not in ("prepare", "postprocess")
                          and job.get("record", {}).get("run_dir") == w._real_run_dir), None)
             if last and not w._run_in_progress(w._real_run_dir):
                 error = last["record"].get("result_error")

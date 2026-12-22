@@ -87,3 +87,29 @@ def test_volume_dialog_previews_slice_and_returns_protected_destination(tmp_path
     finally:
         dialog.deleteLater()
         app.processEvents()
+
+
+def test_queued_volume_options_show_cropped_shape_and_require_new_filename(tmp_path):
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    handle = SimpleNamespace(
+        volume=_Volume(), volume_index_origin=(0, 0, 0), volume_spacing_mm=(0.2, 0.1, 0.05),
+        run_dir=tmp_path, recipe=None,
+    )
+    destination = tmp_path / "existing.ome.tif"
+    destination.touch()
+    dialog = volume_export_dialog.VolumeExportDialog(
+        handle, destination=destination, output_layout=((4, 12, 14), np.float64),
+    )
+    try:
+        assert "X 14 × Y 12 × Z 4" in [item.text() for item in dialog.findChildren(QtWidgets.QLabel)]
+        dialog.accept()
+        assert "new filename" in dialog.message.text()
+        assert dialog.result() != QtWidgets.QDialog.Accepted
+        destination = tmp_path / "postprocessed.ome.tif"
+        dialog.path_edit.setText(str(destination))
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.Accepted
+        assert dialog.options().destination == destination
+    finally:
+        dialog.deleteLater()
+        app.processEvents()

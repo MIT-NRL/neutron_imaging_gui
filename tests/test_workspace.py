@@ -170,7 +170,8 @@ class WorkspaceTests(unittest.TestCase):
         w = self.window
         for stage, title, page in (
             ("Prepare", "Preprocessing", w.preprocess_page),
-            ("Results", "Postprocessing", w.volume_panel),
+            ("Postprocess", "Postprocessing", w.volume_panel),
+            ("Results", "Recon Viewer", w.volume_panel),
         ):
             with self.subTest(stage=stage):
                 w.session["stages"]["Tomography"] = stage

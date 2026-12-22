@@ -111,6 +111,20 @@ def test_large_volume_requests_bigtiff_without_materializing_it(tmp_path, monkey
     assert options[0]["shape"] == handle.volume.shape
 
 
+def test_queued_export_does_not_replace_file_created_during_export(tmp_path):
+    handle = _handle(tmp_path, _TrackedVolume(np.ones((3, 5, 6), np.float32)))
+    output = tmp_path / "finished.tif"
+
+    def progress(*_):
+        if not output.exists():
+            output.write_bytes(b"another export won the destination")
+
+    with pytest.raises(FileExistsError):
+        save_volume_tiff(handle, output, progress=progress, overwrite=False)
+    assert output.read_bytes() == b"another export won the destination"
+    assert not list(tmp_path.glob(".volume-export-*"))
+
+
 @pytest.mark.parametrize("compression", ["lzw", "deflate"])
 def test_compressed_ome_tiff_embeds_xyz_voxel_sizes(tmp_path, compression):
     if compression == "lzw":

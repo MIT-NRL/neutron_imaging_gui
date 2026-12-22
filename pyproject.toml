@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neutron-imaging-gui"
-version = "0.4.2"
+version = "0.5.0"
 description = "Interactive neutron-imaging data reduction workflow."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -18,7 +18,7 @@ dependencies = [
     "qtpy",
     "threadpoolctl",
     "tifffile",
-    "neutron-imaging-tools[workflow]>=0.2.9",
+    "neutron-imaging-tools[workflow]>=0.2.10",
 ]
 
 [project.optional-dependencies]
@@ -27,6 +27,7 @@ desktop = ["PyQt5>=5.15"]
 tomography = ["tomopy", "numba", "h5py"]
 stripe-gpu = ["neutron-imaging-tools[stripe-gpu]"]
 denoise-gpu = ["neutron-imaging-tools[denoise-gpu]"]
+volume-denoise = ["bm4d>=4.2.5,<5"]
 volume-export = ["h5py", "imagecodecs"]
 
 [project.scripts]

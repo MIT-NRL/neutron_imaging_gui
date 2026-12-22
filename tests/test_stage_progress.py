@@ -95,3 +95,11 @@ def test_hover_refreshes_estimate(bar, app):
         assert "Estimated completion" in QtWidgets.QToolTip.text()
     finally:
         QtWidgets.QToolTip.hideText()
+
+
+def test_bm4d_uses_completed_fraction_instead_of_current_block(bar):
+    widget, clock = bar
+    widget.report("BM4D preview · block 2 of 10", fraction=.1)
+    clock.now = 60
+    widget.report("BM4D preview · block 3 of 10", fraction=.2)
+    assert "about 8 min" in widget.toolTip()

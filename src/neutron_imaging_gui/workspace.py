@@ -18,7 +18,7 @@ from . import __version__, package_version, theme
 from .stage_progress import StageProgressBar
 from .processing import discover_tiffs
 from .workspace_model import (
-    DENOISE_METHODS, RADIOGRAPHY_STAGES, STRIPE_METHODS, DemoData, canonical_radiography_stage,
+    DENOISE_METHODS, RADIOGRAPHY_STAGES, STRIPE_METHODS, TOMOGRAPHY_STAGES, DemoData, canonical_radiography_stage,
     default_session, load_session, save_session, workspace_file_revision,
 )
 from .workspace_widgets import (
@@ -34,13 +34,13 @@ from .workspace_geometry import GeometryPanel, VolumePanel
 
 STAGES = {
     "Radiography": RADIOGRAPHY_STAGES,
-    "Tomography": ("Dataset", "Prepare", "Geometry", "Trials", "Run", "Results"),
+    "Tomography": TOMOGRAPHY_STAGES,
 }
 
 
 def stage_tab_title(stage):
     """Display the stage name without changing its saved workspace key."""
-    return {"Prepare": "Preprocessing", "Results": "Postprocessing"}.get(stage, stage)
+    return {"Prepare": "Preprocessing", "Postprocess": "Postprocessing", "Results": "Recon Viewer"}.get(stage, stage)
 
 
 def label(text, *, muted=False):
@@ -1077,9 +1077,11 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         else:
             page = self.volume_page
             inspector = self.run_inspector if stage == "Run" else self.results_inspector
-            heading = (
-                "Reconstruction workspace" if stage == "Run" else "Reconstruction postprocessing"
-            )
+            heading = {
+                "Run": "Reconstruction workspace",
+                "Postprocess": "Reconstruction postprocessing",
+                "Results": "Reconstruction viewer",
+            }[stage]
         self.views.setCurrentWidget(page)
         self.inspectors.setCurrentWidget(inspector)
         self.page_heading.setText(heading)
@@ -2037,7 +2039,7 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
             job["log"].append("Demo completed; the viewer displays the original synthetic volume.")
             self._active_job = None
             self._job_timer.stop()
-            self.log("Demo job complete. The synthetic volume is available in Postprocessing.")
+            self.log("Demo job complete. The synthetic volume is available in Recon Viewer.")
         self._refresh_jobs()
 
     def stop_demo_job(self):
@@ -2184,13 +2186,16 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         self._apply_session()
         self._refresh_jobs()
 
+    def _workspace_save_destination(self):
+        return self._source_directory("projections") / "workspace.json"
+
     def save_workspace(self, _checked=False, *, save_as=False):
         path = self.session_path
         if path is None or save_as:
             selected, _ = QtWidgets.QFileDialog.getSaveFileName(
                 self,
                 "Save workspace settings",
-                str(self._source_directory("projections") / "workspace.json"),
+                str(self._workspace_save_destination()),
                 "Workspace (*.json)",
             )
             if not selected:
@@ -2516,21 +2521,37 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         self._job_timer.stop()
         self.volume_panel.set_available(False)
 
+    def _shutdown_pools(self):
+        return (self._load_pool, self.volume_panel._slice_pool)
+
     def closeEvent(self, event):
-        if not self._confirm_discard():
-            event.ignore()
-            return
-        # A legacy native job may veto closure; do not leave a hidden process behind.
-        for window in list(self._classic_windows):
-            if not window.close():
+        if not self._closing:
+            if not self._confirm_discard():
                 event.ignore()
                 return
-        self._closing = True
-        self._autosave_timer.stop()
-        self._remove_recovery_copy()
-        self._load_token += 1
-        self._stop_background_tasks()
-        self._load_pool.clear()
-        self._load_pool.waitForDone()
+            # A legacy native job may veto closure; do not leave a hidden process behind.
+            for window in list(self._classic_windows):
+                if not window.close():
+                    event.ignore()
+                    return
+            self._closing = True
+            self._autosave_timer.stop()
+            self._remove_recovery_copy()
+            self._load_token += 1
+            self._stop_background_tasks()
+            self._load_pool.clear()
+            self._close_retry = QtCore.QTimer(self)
+            self._close_retry.setSingleShot(True)
+            self._close_retry.timeout.connect(self.close)
+
+        # Keep Qt dispatching worker completions while a read or native call
+        # winds down. Keep the window and its stores alive until the last read.
+        if any(pool.activeThreadCount() for pool in self._shutdown_pools()):
+            event.ignore()
+            self.setEnabled(False)
+            self.statusBar().showMessage("Closing… Waiting for background work to stop.")
+            self._close_retry.start(50)
+            return
+        self._close_retry.stop()
         self._workspace_settings.setValue("workspace/main_splitter", self.main_splitter.saveState())
         event.accept()

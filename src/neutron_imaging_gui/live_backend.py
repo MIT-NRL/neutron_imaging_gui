@@ -31,7 +31,7 @@ from neutron_imaging_tools.workflow_runner import (
 )
 
 
-from .volume_checkpoint import (CROP_STAGE_PREFIX, POSTPROCESS_STAGE_PREFIX, crop_bounds,
+from .volume_checkpoint import (CROP_STAGE_PREFIX, POSTPROCESS_STAGE_PREFIX, WORKING_PREFIX, SAVED_PREFIX, crop_bounds,
                                 is_volume_stage, save_volume_crop)
 from .workspace_model import DENOISE_CODES, GPU_VO_LABEL
 
@@ -717,8 +717,16 @@ class DatasetHandle:
             ):
                 raise ValueError("Derived volume does not match its source checkpoint")
             shape = tuple(source["arrays"].get("volume", {}).get("shape", ()))
-            if cropped:
-                bounds = crop_bounds(operation.get("bounds"), shape)
+            workflow = current["metadata"].get("volume_workflow")
+            if workflow and current["name"].startswith((WORKING_PREFIX, SAVED_PREFIX)):
+                if workflow["source_stage"] != source_name:
+                    raise ValueError("Working volume has inconsistent source metadata.")
+                for entry in workflow["history"]:
+                    if "crop" in entry["steps"]:
+                        box = crop_bounds(entry["steps"]["crop"], shape)
+                        shape = tuple(stop - start for start, stop in box)
+            elif cropped or "crop" in operation.get("steps", {}):
+                bounds = crop_bounds(operation["bounds"] if cropped else operation["steps"]["crop"], shape)
                 shape = tuple(stop - start for start, stop in bounds)
             group = self.store.open_stage(current["name"], parent=source["name"])
             if group["volume"].shape != shape:
@@ -739,6 +747,7 @@ class DatasetHandle:
         if len(self.volume.shape) != 3 or min(self.volume.shape) < 1:
             raise ValueError("Reconstructed volume must have nonempty z,y,x dimensions")
 
+        self.volume_identity = selected["identity"]
         self.reconstruction_stage = selected["name"]
         self.volume_metadata = dict(selected["metadata"])
         fallback_geo = self.volume_metadata.get("geometry", {})

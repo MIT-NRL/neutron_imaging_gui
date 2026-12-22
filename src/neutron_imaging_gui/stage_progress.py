@@ -37,6 +37,9 @@ class StageProgressBar(QtWidgets.QProgressBar):
         match = _COUNT.match(message)
         if match:
             stage, done, total = match["stage"], int(match["done"]), int(match["total"])
+        elif fraction is not None and message.startswith("BM4D preview"):
+            # The message names the next block. The fraction counts finished blocks.
+            stage, done, total = "BM4D preview", fraction, 1
         elif fraction is not None and message.startswith(("Slices ", "Reconstructed slices ")):
             # Full reconstruction reports a cumulative fraction through the last
             # slab. Estimate its slope only after entering the slice loop.
