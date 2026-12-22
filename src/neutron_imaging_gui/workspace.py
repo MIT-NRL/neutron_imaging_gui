@@ -2074,12 +2074,15 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         self.job_table.blockSignals(True)
         self.job_table.setRowCount(len(self.jobs))
         for i, job in enumerate(self.jobs):
+            minutes, seconds = divmod(int(job["elapsed"]), 60)
+            elapsed = (f"{minutes // 60}:{minutes % 60:02}:{seconds:02}" if minutes >= 60
+                       else f"{minutes:02}:{seconds:02}")
             values = (
                 job["name"],
                 job["target"],
                 job["status"],
                 "",
-                f"{int(job['elapsed']) // 60:02}:{int(job['elapsed']) % 60:02}",
+                elapsed,
             )
             for col, value in enumerate(values):
                 item = QtWidgets.QTableWidgetItem(value)

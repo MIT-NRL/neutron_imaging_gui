@@ -2113,6 +2113,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.promote_button.setEnabled(not busy and self._can_use_saved_trial(self.trial_table.currentRow()))
         self.jobs_toggle.setText(f"Jobs / Activity · {len(self.jobs)} job(s)")
         self.job_table.setHorizontalHeaderLabels(["Job", "Target", "State", "Progress", "Elapsed"])
+        self.job_table.horizontalHeaderItem(4).setToolTip(
+            "Run time for this attempt. Slurm queue time is excluded."
+        )
         self.resume_button.setText("Resume selected job")
         self.resume_button.setToolTip("Resume with the original settings. Completed checkpoints are reused. "
                                       "An interrupted chunk starts again. Slurm reconstruction retries "
@@ -6194,7 +6197,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         # Prefer the actual timestamps or scheduler duration over time-to-poll.
         for job in self.jobs:
             record = job.get("record", {})
-            if record.get("elapsed_seconds") is not None:
+            if record.get("kind") == "slurm":
+                # Older projects stored wall time since submission, including
+                # queue waits. Only display time reported by Slurm.
+                queued = job["status"].upper() in {"SUBMITTED", "PENDING", "HELD"}
+                job["elapsed"] = 0 if queued else (record.get("elapsed_seconds") or 0)
+            elif record.get("elapsed_seconds") is not None:
                 job["elapsed"] = record["elapsed_seconds"]
             elif record.get("started") and record.get("finished"):
                 try:
@@ -6848,7 +6856,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                 continue
             job["status"] = state.get("state", state.get("status", "UNKNOWN"))
             job_ended |= self._job_terminal(job["status"])
-            job["elapsed"] = max(0, time.time() - job.get("started", time.time()))
+            if job["record"].get("kind") != "slurm":
+                job["elapsed"] = max(0, time.time() - job.get("started", time.time()))
             self._accept_progress(job, state.pop("telemetry", None))
             job["record"].update(state)
             if job["status"].lower() in {"completed", "complete"}:

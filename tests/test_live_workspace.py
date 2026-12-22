@@ -4038,9 +4038,19 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(viewer.row.value(), 3)
         np.testing.assert_allclose(viewer.canvas.image, np.full((5, 6), 2.25))
         viewer.close()
-        self.window.jobs[0]["record"].update(elapsed_seconds=18)
+        self.window.jobs[0]["started"] = time.time() - 11 * 3600
+        self.window.jobs[0]["elapsed"] = 11 * 3600
         self.window._refresh_jobs()
-        self.assertEqual(self.window.job_table.item(0, 4).text(), "00:18")
+        self.assertEqual(self.window.job_table.item(0, 4).text(), "00:00")
+        with mock.patch("neutron_imaging_tools.execution.poll_slurm", side_effect=[
+            {"state": "RUNNING", "elapsed_seconds": 3990},
+            {"state": "PENDING", "elapsed_seconds": 0},
+            {"state": "RUNNING", "elapsed_seconds": 18},
+        ]):
+            for expected in ("1:06:30", "00:00", "00:18"):
+                self.window._poll_jobs()
+                self.wait_for_task()
+                self.assertEqual(self.window.job_table.item(0, 4).text(), expected)
         self.window.set_stage("Run", "Tomography")
         self.window.session_path = self.root / "cluster.json"
         self.assertTrue(self.window.save_workspace())
@@ -4086,6 +4096,7 @@ class LiveWorkspaceTests(unittest.TestCase):
             self.wait_for_task()
             self.assertEqual(len(w.jobs), 1)
             self.assertEqual(w.jobs[0]["status"], "PENDING")
+            self.assertEqual(w.job_table.item(0, 4).text(), "00:00")
             self.assertIn("33893024", w.job_table.item(0, 0).text())
             self.assertEqual(w.job_table.currentRow(), 0)
             w._poll_jobs()
