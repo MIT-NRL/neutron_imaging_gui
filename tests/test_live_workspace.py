@@ -3938,6 +3938,9 @@ class LiveWorkspaceTests(unittest.TestCase):
             self.assertFalse(w._retry_interrupted_job())
 
     def test_cluster_submission_and_polling_are_explicit_and_persisted(self):
+        # This test drives the progress reader explicitly. A timer read of
+        # the previous snapshot could otherwise race the second update.
+        self.window._progress_timer.stop()
         self.dataset()
         progress_path = self.root / "job-progress.json"
         stage = "chunk-job-fixture"
@@ -4667,7 +4670,17 @@ class LiveWorkspaceTests(unittest.TestCase):
             self.assertIn("131.3 GiB estimated", w.chunk_summary.text())
             self.assertGreater(w._slab_suggestion, small)
             w.memory_spin.setValue(8)
-            self.assertLess(w._slab_suggestion, small)
+            self.assertIsNone(w._slab_suggestion)
+            self.assertIn("Startup allowance", w.slab_plan_note.text())
+            w.method_combo.setCurrentText("RWLS")
+            w.chunk_spin.setValue(32)
+            self.assertIn("5× FBP", w.slab_plan_note.text())
+            self.assertIn("extra GPU staging", w.slab_plan_note.text())
+            self.assertGreater(w._ram_suggestion, 32)
+            w.apply_ram_suggestion.click()
+            self.assertEqual(w._resources()["memory_gb"], w._ram_suggestion)
+            self.assertEqual(w._slab_suggestion, 32)
+            w.memory_spin.setValue(8)
             w.cluster_vram_spin.setValue(12)
             w.cluster_resources._checks["l40s"].click()
             self.assertIn("12.0 GiB cluster budget", w.chunk_summary.text())

@@ -8,6 +8,8 @@ import numpy as np
 
 
 GIB = 1024**3
+RAM_FRACTION = 0.85
+ITERATIVE_SLAB_FACTOR = 5
 
 
 def rough_duration(seconds):
@@ -78,10 +80,17 @@ class SlabPlan:
     detector_rows: int
     blocks: int
     suggested_slices: int | None
+    startup_bytes: int
+    slab_bytes: int
+    staging_bytes: int
+
+    @property
+    def recommended_gib(self):
+        return math.ceil(self.ram_bytes / (RAM_FRACTION * GIB))
 
 
 def plan_reconstruction(shape, *, depth, slices, padding, method, model_roll, pixel_aspect,
-                        ram_bytes, vram_bytes=None, seconds_per_slice=0.0):
+                        ram_bytes, vram_bytes=None, seconds_per_slice=0.0, gpus=1):
     """Estimate peak process/device working sets and a restartable core slab.
 
     shape includes the detector crop, binning and any valid-support deskew crop.
@@ -98,19 +107,32 @@ def plan_reconstruction(shape, *, depth, slices, padding, method, model_roll, pi
     extra_rows = math.ceil(math.sqrt(2) * width * pixel_aspect * sine) + 6
     iterative = method.upper() != "FBP"
 
+    # Both large ORCD runs approached 32 GiB before refinement. Budget for
+    # that observed high-water mark, tapering on smaller stacks. Four stack
+    # equivalents are a planning heuristic, not copies made by LEAP. Keep
+    # the existing attenuation allowance for very shallow scans.
+    plane = 4 * height * width
+    startup = max(12 * plane, min(32 * GIB, 4 * angles * plane))
+
     def memory(core):
         padded = min(height, min(core, depth) + 2 * padding)
         rows = min(height, padded + extra_rows)
         volume = 4 * padded * width**2
         projections = 4 * angles * rows * width
-        # Host NumPy arrays include the persisted result, filter copies, cropped
-        # projections and solver temporaries. The worker may revisit attenuation.
-        host = GIB + max((6 if iterative else 3) * volume + (4 if iterative else 3) * projections,
-                         12 * height * width * 4)
+        # Preserve the FBP host allowance for copies/filtering. RWLS with
+        # SQS has six live volume arrays plus projection and arithmetic
+        # temporaries. Use the observed 5x FBP allowance across iterative
+        # methods for planning, without multiplying startup or VRAM.
+        fbp = 3 * (volume + projections)
+        slab = fbp * (ITERATIVE_SLAB_FACTOR if iterative else 1)
+        staging = max(0, gpus - 1) * (volume + projections)
+        # Startup already includes the FBP phase. Reserve the incremental
+        # solver buffers in case that memory remains resident.
+        host = GIB + max(startup, fbp) + (slab - fbp) + staging
         # Device working-set allowances cover projector/filter/FFT workspace.
         # Non-FBP methods also iterate gradient and regularization buffers.
         device = GIB // 2 + (6 if iterative else 2) * volume + (4 if iterative else 3) * projections
-        return host, device, rows
+        return host, device, rows, slab, staging
 
     # Keep practical blocks large enough to amortize halo and checkpoint I/O.
     # For long jobs cap the lost work at one 32-slice block (or a measured minute).
@@ -122,9 +144,9 @@ def plan_reconstruction(shape, *, depth, slices, padding, method, model_roll, pi
         limit = depth
     suggestion = None
     for core in range(limit, 0, -1):
-        host, device, _ = memory(core)
-        if host <= 0.85 * ram_bytes and (vram_bytes is None or device <= 0.85 * vram_bytes):
+        host, device, *_ = memory(core)
+        if host <= RAM_FRACTION * ram_bytes and (vram_bytes is None or device <= 0.85 * vram_bytes):
             suggestion = core
             break
-    host, device, rows = memory(slices)
-    return SlabPlan(host, device, rows, math.ceil(depth / slices), suggestion)
+    host, device, rows, slab, staging = memory(slices)
+    return SlabPlan(host, device, rows, math.ceil(depth / slices), suggestion, startup, slab, staging)

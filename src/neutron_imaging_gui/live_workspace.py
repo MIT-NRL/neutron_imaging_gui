@@ -34,7 +34,10 @@ from .slurm_recovery import attach_check
 from .reconstruction_jobs import (
     claim_auto_retry, known_attempts, reconstruction_attempts, retry_resources, walltime_seconds,
 )
-from .reconstruction_plan import GIB, deskew_bounds, local_gpu_free_bytes, plan_reconstruction, rough_duration
+from .reconstruction_plan import (
+    GIB, ITERATIVE_SLAB_FACTOR, RAM_FRACTION, deskew_bounds, local_gpu_free_bytes,
+    plan_reconstruction, rough_duration,
+)
 from .reconstruction_comparison import (
     ITERATIONS_TIP, PADDING_TIP, PRECONDITIONERS, PRECONDITIONER_TIP, TV_BETA_TIP, TV_DELTA_TIP, TV_TIP,
     ReconstructionComparison,
@@ -5976,9 +5979,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         depth = stop - start
         plan = plan_reconstruction(
             shape, depth=depth, slices=chunk, padding=padding, method=method, model_roll=roll,
-            pixel_aspect=aspect, ram_bytes=ram_gib * GIB, vram_bytes=gpu, seconds_per_slice=self.slab_rate_spin.value(),
+            pixel_aspect=aspect, ram_bytes=ram_gib * GIB, vram_bytes=gpu,
+            seconds_per_slice=self.slab_rate_spin.value(), gpus=self.gpu_spin.value(),
         )
-        self._ram_suggestion = math.ceil(plan.ram_bytes / (0.85 * GIB))
+        self._ram_suggestion = plan.recommended_gib
         self.apply_ram_suggestion.setEnabled(not local and self.memory_spin.value() != self._ram_suggestion
                                             and self._live_task is None)
         crop = self.session["reconstruction"].get("xy_crop") or [0, width, 0, width]
@@ -5990,8 +5994,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             gpu_budget = f"{gpu/GIB:.1f} GiB estimated per GPU · smallest eligible model"
         lines = [
             f"Save {depth} × {saved_y} × {saved_x} voxels · {depth * saved_y * saved_x * 4/GIB:.2f} GiB uncompressed",
-            f"Recommended RAM · {self._ram_suggestion} GiB",
-            f"Estimated peak RAM {plan.ram_bytes/GIB:.2f} GiB / {ram_gib:.2f} GiB · "
+            f"Recommended RAM · {self._ram_suggestion} GiB including {1 - RAM_FRACTION:.0%} headroom",
+            f"Startup allowance {plan.startup_bytes/GIB:.2f} GiB · "
+            f"{method} chunk {plan.slab_bytes/GIB:.2f} GiB"
+            + (f" ({ITERATIVE_SLAB_FACTOR}× FBP allowance)" if method.upper() != "FBP" else "")
+            + (f" · extra GPU staging {plan.staging_bytes/GIB:.2f} GiB" if plan.staging_bytes else ""),
+            f"Planned host RAM {plan.ram_bytes/GIB:.2f} GiB / {ram_gib:.2f} GiB · "
             f"VRAM {plan.vram_bytes/GIB:.2f} GiB on one GPU / {gpu_budget}",
             f"Resuming repeats up to {redo} unfinished slices"
             + (f" (~{redo * rate:.0f} s at this rate)." if rate else "."),
@@ -6025,11 +6033,15 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             if gpu is None:
                 lines.append("Suggestion based on RAM only. Check GPU capacity before launching.")
             self.apply_slab_suggestion.setEnabled(chunk != plan.suggested_slices and self._live_task is None)
+        elif GIB + plan.startup_bytes > RAM_FRACTION * ram_gib * GIB:
+            lines.append("Startup exceeds the RAM budget with headroom. Reduce the input size or request more RAM.")
         else:
             lines.append("Even one slice lacks planning headroom. Reduce padding or detector size, "
                          "or increase the limiting memory budget.")
         if plan.ram_bytes > ram_gib * GIB or (gpu is not None and plan.vram_bytes > gpu):
             lines.insert(0, "Warning · This chunk exceeds the estimated memory budget.")
+        elif plan.ram_bytes > RAM_FRACTION * ram_gib * GIB:
+            lines.insert(0, "Warning · The requested RAM leaves less than 15% headroom.")
         if not crop_valid:
             lines.append("Choose an output crop inside the current reconstruction grid.")
         self.slab_plan_note.setText("\n\n".join(lines))

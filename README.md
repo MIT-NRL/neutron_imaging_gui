@@ -200,6 +200,23 @@ RAM within the local budget or requested cluster RAM, GPU memory when known,
 and a suggested chunk size. **Use one chunk** selects the whole depth. Check
 the peak estimates before launching.
 
+**Use recommended RAM** reserves 15% of host memory as headroom. The LEAP
+planner budgets three copies each of the padded float32 volume and the
+detector rows needed for FBP. Iterative methods use a conservative 5×
+multiplier on this chunk allowance. This is an empirical planning rule,
+not a documented LEAP requirement. The installed LEAP 1.26 RWLS solver
+with SQS keeps six volume arrays plus projection and temporary buffers.
+See [LEAP FBP](https://leapct.readthedocs.io/en/latest/fbp.html) and
+[iterative methods](https://leapct.readthedocs.io/en/latest/iterative_reconstruction.html).
+
+Two large ORCD runs approached 32 GiB during initialization. The planner
+uses that as a startup allowance, scaled down to at most four full input
+stacks for smaller scans, with a minimum of twelve detector images. It uses
+the larger of startup and FBP, then adds the extra iterative buffers, 1 GiB
+of process overhead and one volume/projection buffer pair per additional
+GPU. These allowances are estimates. GPU memory is budgeted per device.
+Requested iterations affect runtime but do not multiply the buffer count.
+
 Tuning scales elapsed time per sampled slice to the full detector height.
 Promote a matching LEAP trial to see the full and selected depth estimates in
 **Chunking and memory**. A measured seconds-per-slice entry overrides this rate.

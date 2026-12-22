@@ -22,7 +22,7 @@ class ReconstructionPlanTests(unittest.TestCase):
 
     def test_suggestion_accounts_for_host_device_tilt_padding_and_redo(self):
         kwargs = dict(depth=320, slices=24, padding=4, method="RWLS + TV",
-                      model_roll=0, pixel_aspect=1, ram_bytes=20*GIB, vram_bytes=40*GIB)
+                      model_roll=0, pixel_aspect=1, ram_bytes=40*GIB, vram_bytes=40*GIB)
         def plan(**changes):
             return plan_reconstruction((961, 800, 1600), **{**kwargs, **changes})
 
@@ -34,9 +34,33 @@ class ReconstructionPlanTests(unittest.TestCase):
         self.assertGreater(base.ram_bytes, plan(method="FBP").ram_bytes)
         self.assertGreater(base.vram_bytes, plan(method="FBP").vram_bytes)
         self.assertLess(plan(vram_bytes=3*GIB).suggested_slices, 32)
-        self.assertLess(plan(ram_bytes=3*GIB).suggested_slices, 32)
+        self.assertLess(plan(ram_bytes=28*GIB).suggested_slices, 32)
+        self.assertIsNone(plan(ram_bytes=3*GIB).suggested_slices)
         self.assertIsNone(plan(ram_bytes=GIB).suggested_slices)
         self.assertEqual(plan(seconds_per_slice=12).suggested_slices, 5)
         self.assertEqual(plan(depth=2).suggested_slices, 2)
         self.assertEqual(plan(method="FBP").suggested_slices, 320)
         self.assertLess(plan(method="FBP", vram_bytes=4*GIB).suggested_slices, 320)
+
+    def test_large_leap_scans_allow_for_startup_and_iterative_buffers(self):
+        for angles, roll, recommended in [(487, 0.495, 54), (781, 0.75, 58)]:
+            def plan(method, gpus=1, budget=64):
+                return plan_reconstruction(
+                    (angles, 2300, 2255), depth=2300, slices=32, padding=4,
+                    method=method, model_roll=roll, pixel_aspect=1,
+                    ram_bytes=budget*GIB, vram_bytes=40*GIB, gpus=gpus,
+                )
+
+            fbp = plan("FBP")
+            self.assertGreater(fbp.recommended_gib, 32)
+            for method in ("RWLS", "RWLS + TV", "SIRT", "MLTR", "ASDPOCS"):
+                with self.subTest(angles=angles, method=method):
+                    one = plan(method)
+                    two = plan(method, gpus=2)
+                    self.assertEqual(one.slab_bytes, 5 * fbp.slab_bytes)
+                    self.assertEqual(one.startup_bytes, fbp.startup_bytes)
+                    self.assertEqual(one.recommended_gib, recommended)
+                    self.assertEqual(one.suggested_slices, 32)
+                    self.assertIsNone(plan(method, budget=32).suggested_slices)
+                    self.assertGreater(two.ram_bytes, one.ram_bytes)
+                    self.assertEqual(two.vram_bytes, one.vram_bytes)
