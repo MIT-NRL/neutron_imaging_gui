@@ -14,7 +14,7 @@ import pyqtgraph as pg
 import tifffile
 from qtpy import QtCore, QtGui, QtWidgets
 
-from . import __version__, package_version
+from . import __version__, package_version, theme
 from .stage_progress import StageProgressBar
 from .processing import discover_tiffs
 from .workspace_model import (
@@ -152,9 +152,12 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         self.session_path = None
         self._saved_workspace_revision = None
         self._recovery_path = None
-        data_home = QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.GenericDataLocation)
-        self._recovery_dir = Path(data_home) / "Neutron Imaging GUI" / "workspace-recovery"
-        self._workspace_settings = QtCore.QSettings("MIT-NRL", "Neutron Imaging GUI")
+        profile = theme.profile_directory()
+        if profile is None:
+            data_home = QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.GenericDataLocation)
+            profile = Path(data_home) / "Neutron Imaging GUI"
+        self._recovery_dir = profile / "workspace-recovery"
+        self._workspace_settings = theme.settings()
         self._autosave_error = None
         self.dirty = False
         self._updating = True
@@ -2282,14 +2285,32 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
         """Capture any additional state after the destination has been chosen."""
 
     def _recent_workspaces(self):
-        return self._workspace_settings.value("workspace/recent", [], type=list)
+        # Other windows may have saved a workspace since this one started.
+        self._workspace_settings.sync()
+        recent = self._workspace_settings.value("workspace/recent", [], type=list)
+        # Older processes can still replace all ten entries with deleted
+        # temporary files. Keep the last known named workspaces as fallbacks.
+        history = self._workspace_settings.value("workspace/recent_history", [], type=list)
+        return list(dict.fromkeys([*recent, *history]))
 
     def _remember_workspace(self, path):
         value = str(path)
         previous = self._recent_workspaces()
-        paths = [value, *(entry for entry in previous if entry != value)][:10]
-        if paths != previous:
+        paths = [value, *(entry for entry in previous if entry != value)]
+        # Avoid probing network mounts on every autosave. Only evict
+        # unavailable files when we actually need space in the menu.
+        if len(paths) > 10:
+            available, missing = [], []
+            for entry in paths[1:]:
+                try:
+                    exists = Path(entry).is_file()
+                except OSError:
+                    exists = False
+                (available if exists else missing).append(entry)
+            paths = [value, *available, *missing][:10]
+        if paths != previous or not self._workspace_settings.contains("workspace/recent_history"):
             self._workspace_settings.setValue("workspace/recent", paths)
+            self._workspace_settings.setValue("workspace/recent_history", paths)
             self._workspace_settings.sync()
 
     def _show_recent_workspaces(self):
@@ -2300,6 +2321,8 @@ class WorkspaceWindow(QtWidgets.QMainWindow):
             try:
                 if path.is_file():
                     self._add_workspace_menu_item(menu, f"{path.name} · {path.parent.name}", path)
+                    if len(menu.actions()) == 10:
+                        break
             except OSError:
                 continue
         if not menu.actions():

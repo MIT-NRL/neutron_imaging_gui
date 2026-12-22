@@ -221,6 +221,19 @@ class WorkspaceTests(unittest.TestCase):
             recovered.dirty = False
             recovered.close()
 
+    def test_recent_menu_recovers_when_legacy_entries_have_disappeared(self):
+        w = self.window
+        saved = self.root / "saved.json"
+        save_session(w.session, saved)
+        w._remember_workspace(saved)
+        w._workspace_settings.setValue("workspace/recent", [str(self.root / f"missing{i}") for i in range(10)])
+        w._show_recent_workspaces()
+        action, = w.recent_workspace_menu.actions()
+        self.assertIn(saved.name, action.text())
+        w._remember_workspace(saved)
+        self.assertEqual(w._recent_workspaces()[0], str(saved))
+        self.assertLessEqual(len(w._recent_workspaces()), 10)
+
     def test_named_autosave_and_recents_preserve_an_externally_changed_workspace(self):
         w = self.window
         w.new_workspace()

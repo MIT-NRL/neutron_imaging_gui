@@ -29,6 +29,10 @@ class LiveWorkspaceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
+        # Keep constructor-time session restores isolated under unittest too.
+        profile = mock.patch.dict(os.environ, {"NEUTRON_IMAGING_GUI_PROFILE": str(self.root / "profile")})
+        profile.start()
+        self.addCleanup(profile.stop)
         limits = mock.patch(
             "neutron_imaging_tools.resources.detect_local_limits",
             return_value={"cpus": 4, "memory_gb": 8, "memory_bytes": 8 * 1024**3},
@@ -1850,14 +1854,30 @@ class LiveWorkspaceTests(unittest.TestCase):
                 review.browser.index.setValue(0)
                 np.testing.assert_array_equal(review.browser.canvas.image, expected[stage])
 
+    def test_workspace_profile_isolates_recent_files_and_recovery(self):
+        w = self.window
+        profile = self.root / "profile"
+        self.assertEqual(Path(w._workspace_settings.fileName()), profile / "settings.ini")
+        self.assertEqual(w._recovery_dir, profile / "workspace-recovery")
+        path = self.root / "named.nig.json"
+        w.session_path = path
+        self.assertTrue(w.save_workspace())
+        self.assertEqual(w._recent_workspaces(), [str(path.resolve())])
+        with mock.patch.dict(os.environ, {"NEUTRON_IMAGING_GUI_PROFILE": str(self.root / "other")}):
+            other = LiveWorkspaceWindow(empty=True)
+            try:
+                self.assertEqual(other._recent_workspaces(), [])
+                self.assertNotEqual(other._recovery_dir, w._recovery_dir)
+                other._remember_workspace(self.root / "other.json")
+            finally:
+                other.dirty = False
+                other.close()
+        self.assertEqual(w._recent_workspaces(), [str(path.resolve())])
+
     def test_named_autosave_waits_for_processing_and_restores_result(self):
         from neutron_imaging_gui.workspace_model import load_session
 
         w = self.window
-        w._workspace_settings = QtCore.QSettings(
-            str(self.root / "workspace-settings.ini"), QtCore.QSettings.IniFormat
-        )
-        w._recovery_dir = self.root / "recovery"
         w.add_source_paths("projections", [self.write("sample_0000.tif", 60)])
         w.add_source_paths("white", [self.write("white.tif", 100)])
         w.set_stage("Process", "Radiography")

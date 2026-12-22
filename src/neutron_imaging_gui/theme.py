@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -16,7 +17,16 @@ THEME_MODE_SETTINGS_KEY = "appearance/theme_mode"
 THEME_MODES = ("light", "dark", "system")
 
 
+def profile_directory():
+    """Optional isolated profile for preferences and recovery files."""
+    directory = os.environ.get("NEUTRON_IMAGING_GUI_PROFILE")
+    return Path(directory).expanduser() if directory else None
+
+
 def settings() -> QtCore.QSettings:
+    profile = profile_directory()
+    if profile is not None:
+        return QtCore.QSettings(str(profile / "settings.ini"), QtCore.QSettings.IniFormat)
     return QtCore.QSettings(SETTINGS_ORGANIZATION, SETTINGS_APPLICATION)
 
 
