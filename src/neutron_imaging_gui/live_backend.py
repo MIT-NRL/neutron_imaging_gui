@@ -34,6 +34,7 @@ from neutron_imaging_tools.workflow_runner import (
 from .volume_checkpoint import (CROP_STAGE_PREFIX, POSTPROCESS_STAGE_PREFIX, WORKING_PREFIX, SAVED_PREFIX, crop_bounds,
                                 is_volume_stage, save_volume_crop)
 from .workspace_model import DENOISE_CODES, GPU_VO_LABEL
+from .reference_weights import reference_key
 
 
 def discover_dataset(folder, *, recursive=True, cancel_event=None):
@@ -245,6 +246,16 @@ def make_recipe(session, options):
         chunk_size=int(recon.get("chunk_size", 16)),
         pad_each=int(recon.get("pad_each", 4)),
     )
+    recipe["reconstruction"].pop("chunk_mode", None)
+    recipe["reconstruction"].pop("rwls_noise_ratio", None)
+    if recon["method"].upper().startswith("RWLS") and "rwls_noise_ratio" in recon:
+        if recon.get("rwls_reference_key") != reference_key(session["sources"], recipe["loading"]):
+            raise ValueError("References, binning or crop changed. Reset RWLS weights in Run.")
+        recipe["reconstruction"]["rwls_noise_ratio"] = recon["rwls_noise_ratio"]
+    if recon["backend"].lower() == "leap" and recon["method"].upper() != "FBP":
+        mode = recon.get("chunk_mode", "independent")
+        if mode != "independent":
+            recipe["reconstruction"]["chunk_mode"] = mode
     for key in ("preconditioner", "z_range", "xy_crop"):
         if key in recon:
             recipe["reconstruction"][key] = deepcopy(recon[key])

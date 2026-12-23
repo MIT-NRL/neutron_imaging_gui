@@ -14,6 +14,8 @@ def encode_tomography_settings(recipe):
     settings = {"schema": SCHEMA, "preparation": recipe["preparation"]}
     for section, keys in _FIELDS.items():
         settings[section] = {key: recipe[section][key] for key in keys}
+    if "chunk_mode" in recipe["reconstruction"]:
+        settings["reconstruction"]["chunk_mode"] = recipe["reconstruction"]["chunk_mode"]
     return json.dumps(settings, indent=2, allow_nan=False) + "\n"
 
 
@@ -30,11 +32,15 @@ def load_tomography_settings(path):
         raise ValueError("Incomplete preprocessing settings.")
     recipe["preparation"] = data["preparation"]
     for section, keys in _FIELDS.items():
-        if not isinstance(data[section], dict) or set(data[section]) != set(keys):
+        optional = {"chunk_mode"} if section == "reconstruction" else set()
+        if (not isinstance(data[section], dict) or not set(keys) <= set(data[section])
+                or set(data[section]) - set(keys) - optional):
             raise ValueError(f"Invalid {section} settings.")
         recipe[section].update(data[section])
     # Validate method choices without requesting a new center measurement.
     recipe["geometry"]["center"] = 0.0
     validated = validate_recipe(recipe)
     data["preparation"] = validated["preparation"]
+    if "chunk_mode" not in validated["reconstruction"]:
+        data["reconstruction"].pop("chunk_mode", None)
     return data

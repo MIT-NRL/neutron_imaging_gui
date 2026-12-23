@@ -91,11 +91,40 @@ The straight phantom also checked absolute calibration through TIFF preparation 
 
 Changing block size changes the computational neighborhood. On the 4° phantom, we reconstructed the same 24 slices using either one block or three eight-slice blocks with four slices of padding. The RMSE between those volumes was 0.00000586 mm⁻¹ for FBP and 0.00006325 mm⁻¹ for three-iteration RWLS. The largest voxel differences were 0.000168 and 0.000502 mm⁻¹, respectively. Keep the original block size and padding to resume the same numerical recipe.
 
+## Which iterative solve should I use?
+
+In **Run → Chunking and memory**, choose a strategy for LEAP RWLS, SIRT,
+MLTR or ASDPOCS. FBP keeps the existing independent path.
+
+| Iterative solve | Optimization and restart unit | Tradeoff |
+|---|---|---|
+| Independent (default) | One padded chunk | Frequent checkpoints. Neighboring chunks may disagree. |
+| Grouped | Up to four batches with padding at the group ends | Fewer joins. An interruption repeats the unfinished group. |
+| Global | The entire selected z range with available padding at its ends | No internal joins. All optimizer arrays must fit in host RAM. |
+
+Grouped and Global pass the batch size to LEAP's native GPU projector
+chunking API. Each solve initializes FBP once and keeps a single optimizer
+across projector jobs. LEAP schedules the GPU work. Small datasets may fit
+in a single job. Reducing the Global batch size does not shrink its host
+volume. Selecting a shorter z range does. A transverse output crop only
+reduces storage. Resume requires the same recipe. Update NeutronImagingTools
+on the execution host before sending new modes to a cluster.
+
+RWLS defaults to LEAP's smoothed transmission weights. To try the experimental
+reference model, select at least three matching white frames and three darks
+before preparing the dataset. Enable **Use reference noise** in Run. The GUI
+samples the selected raw frames with the current crop and binning and saves the
+noise ratio in the recipe. Recalculate after changing references or sampling.
+The approximation assumes averaging and one noise ratio across the detector.
+The portable processing preset omits this dataset-specific calibration.
+See [reference measurements](validation/reference-noise.md) and the
+[solver comparison](validation/rwls-boundaries.md).
+
 ## How large should each checkpoint be?
 
 In **Run**, choose the target and set its host memory budget. For a remote GPU, enter usable VRAM per GPU. Local planning can query the visible CUDA device. The panel estimates the host and device working sets for the selected method, detector shape, roll, padding and reconstruction depth. **Use suggested block size** copies the proposed core-slice count into the submitted recipe. With unknown remote VRAM, the suggestion is limited by host RAM alone.
 
-The planner leaves 15% headroom, includes fixed runtime allowances, and suggests at most 32 core slices per checkpoint. Enter measured seconds per core slice to target roughly one minute of recomputation per interrupted block. Short volumes can use smaller blocks to retain several restart points. Memory values are estimates and available device memory can change between planning and launch. Checkpoint *disk* usage is estimated separately in **Dataset → Estimate checkpoint storage**.
+The planner leaves 15% headroom and includes fixed runtime allowances. For independent and grouped iterative solves it normally suggests up to 32 output slices per checkpoint. Enter measured seconds per core slice to target roughly one minute of recomputation per interrupted block. Global always uses one checkpoint. Large shared solves retain the small-slab allowance for the first 32 slices and scale additional storage with the solver's working arrays. Memory values are estimates and available device memory can change between planning and launch. Checkpoint *disk* usage is estimated separately in **Dataset → Estimate checkpoint storage**.
 
 For the binned 24-slice iPod FBP job, the estimate was **1.04 GiB host / 0.52 GiB device**, with eight core slices suggested. As a planning-only comparison, feeding the planner all 961 views at the native 4,552 × 4,552 detector size, 20 GiB RAM, 44 GiB usable VRAM, +0.3994° roll and four padding slices gave **15 core slices**. At that size it estimated 16.48 GiB host RAM and 7.67 GiB VRAM for FBP, or 15.98 GiB VRAM for RWLS. The full native scan was not reconstructed in this audit.
 

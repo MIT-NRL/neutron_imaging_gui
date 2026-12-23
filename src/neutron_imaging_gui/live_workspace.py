@@ -26,6 +26,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 from .processing import (RADIOGRAPHY_OUTPUTS, ReductionConfig, discover_tiffs,
                          normalize_radiographs, run_reduction)
 from .preparation_runs import preparation_directory
+from .reference_weights import estimate_noise_ratio, reference_key
 from .radiography_settings import MERGE_METHODS, encode_settings, load_settings
 from .cluster_resources import (
     PartitionCombo,
@@ -907,16 +908,32 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._bind(self.iteration_spin, "reconstruction", "num_iter")
         form.addRow("Iterations after FBP", self.iteration_spin)
         form.addRow("Preconditioner", self.preconditioner_combo)
+        self.reference_weights = QtWidgets.QCheckBox("Use reference noise (experimental)")
+        self.reference_weights.setToolTip(
+            "Off uses LEAP transmission weights. On estimates a noise ratio from at least "
+            "three matching whites and darks each. Assumes averaged references."
+        )
+        self.reference_weights.clicked.connect(self._choose_reference_weights)
+        form.addRow("RWLS weights", self.reference_weights)
         form.addRow(self.tv_enabled)
         form.addRow("TV beta", self.tv_beta_spin)
         form.addRow("TV delta", self.tv_delta_spin)
         group, form = form_group("Chunking and memory")
         self._bind(self.chunk_spin, "reconstruction", "chunk_size")
         self._bind(self.padding_spin, "reconstruction", "pad_each")
+        self.chunk_mode_combo = QtWidgets.QComboBox()
+        for title, mode in (("Independent", "independent"), ("Grouped", "grouped"), ("Global", "global")):
+            self.chunk_mode_combo.addItem(title, mode)
+        form.addRow("Iterative solve", self.chunk_mode_combo)
+        self.chunk_mode_label = form.labelForField(self.chunk_mode_combo)
+        self.chunk_mode_note = label("", muted=True)
+        form.addRow(self.chunk_mode_note)
+        self.chunk_mode_combo.currentIndexChanged.connect(self._chunk_mode_changed)
         self.chunk_spin.setToolTip("Each completed chunk is saved. Resume repeats only unfinished or invalid chunks.")
         self.chunk_summary = label("")
         form.addRow(self.chunk_summary)
         form.addRow("Slices per chunk", self.chunk_spin)
+        self.chunk_size_label = form.labelForField(self.chunk_spin)
         form.addRow("Padding per side", self.padding_spin)
         self.cluster_vram_spin = decimal(0, 0, 1024, decimals=1, suffix=" GiB")
         self.cluster_vram_spin.setSpecialValueText("Auto")
@@ -1309,6 +1326,9 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             "None" if preconditioner == "NONE" else preconditioner
         )
         self.chunk_spin.setValue(reconstruction.get("chunk_size", 16))
+        self.chunk_mode_combo.setCurrentIndex(max(0, self.chunk_mode_combo.findData(
+            reconstruction.get("chunk_mode", "independent")
+        )))
         self.padding_spin.setValue(reconstruction.get("pad_each", 4))
         depth = reconstruction.get("z_range")
         self.full_height_check.setChecked(depth is None)
@@ -1396,6 +1416,70 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.session["reconstruction"]["preconditioner"] = value.upper()
             self._refresh_slab_plan()
             self.mark_dirty()
+
+    def _choose_reference_weights(self, enabled):
+        settings = self.session["reconstruction"]
+        if not enabled:
+            settings.pop("rwls_noise_ratio", None)
+            settings.pop("rwls_reference_key", None)
+            self.mark_dirty()
+            return
+        self.reference_weights.setChecked(False)
+        sources = {k: list(self.session["sources"][k]) for k in ("white", "dark")}
+        try:
+            loading = self._loading_options()
+        except ValueError as exc:
+            self.live_status.setText(str(exc))
+            return
+        key = reference_key(sources, loading)
+
+        def calibrated(ratio):
+            if key != reference_key(self.session["sources"], self._loading_options()):
+                raise ValueError("Reference selection changed. Recalculate the weights.")
+            settings.update(rwls_noise_ratio=ratio, rwls_reference_key=key)
+            self.live_status.setText(f"RWLS reference noise ratio {ratio:.5g}")
+            self.mark_dirty()
+
+        self._start_operation(
+            "Measuring reference noise",
+            lambda progress, cancel: estimate_noise_ratio(sources, loading, progress, cancel),
+            calibrated,
+        )
+
+    def _chunk_mode_changed(self, *_args):
+        if self._updating or not self._live_ready:
+            return
+        mode = self.chunk_mode_combo.currentData()
+        options = self.session["reconstruction"]
+        if mode == "independent":
+            options.pop("chunk_mode", None)
+        else:
+            options["chunk_mode"] = mode
+        self._sync_chunk_controls()
+        self._refresh_slab_plan()
+        self.mark_dirty()
+
+    def _sync_chunk_controls(self):
+        supported = (not self.session["demo"] and self.backend_combo.currentText() == "LEAP"
+                     and self.method_combo.currentText().upper() != "FBP")
+        options = self.session["reconstruction"]
+        mode = options.get("chunk_mode", "independent") if supported else "independent"
+        with QtCore.QSignalBlocker(self.chunk_mode_combo):
+            self.chunk_mode_combo.setCurrentIndex(max(0, self.chunk_mode_combo.findData(mode)))
+        self.chunk_mode_combo.setVisible(supported)
+        self.chunk_mode_label.setVisible(supported)
+        self.chunk_mode_note.setVisible(supported)
+        self.chunk_mode_note.setText({
+            "independent": "Lowest RAM. Each padded chunk can leave a seam.",
+            "grouped": "Solve four chunks together. Only group ends need padding.",
+            "global": "One solve across the selected depth. Highest RAM, no internal joins.",
+        }.get(mode, ""))
+        shared = mode in {"grouped", "global"}
+        self.chunk_size_label.setText("GPU projector batch (slices)" if shared else "Slices per chunk")
+        self.chunk_spin.setToolTip(
+            "Maximum z slices per GPU projector batch. The shared solve can span many batches."
+            if shared else "Each completed chunk is saved. Resume repeats only unfinished or invalid chunks."
+        )
 
     def _reconstruction_depth_changed(self, *_args):
         if self._updating:
@@ -1881,6 +1965,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
                     f"Selected depth is outside the output grid. Choose 0 ≤ first < stop ≤ {height}."
                     if height else "No valid detector area after deskewing. Revise the geometry or crop."
                 )
+        self._sync_chunk_controls()
         self._refresh_slab_plan()
         if not self._run_in_progress(self._real_run_dir):
             self.run_progress_note.clear()
@@ -2088,6 +2173,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.tv_beta_spin.setEnabled(tv_supported and self.tv_enabled.isChecked())
         self.tv_delta_spin.setEnabled(tv_supported and self.tv_enabled.isChecked())
         self.preconditioner_combo.setEnabled(self.backend_combo.currentText() == "LEAP" and method.startswith("RWLS"))
+        rwls = not self.session["demo"] and self.backend_combo.currentText() == "LEAP" and method.startswith("RWLS")
+        self.reference_weights.setVisible(rwls)
+        self.solver_form.labelForField(self.reference_weights).setVisible(rwls)
+        self.reference_weights.setEnabled(not busy)
+        self.reference_weights.setChecked("rwls_noise_ratio" in self.session["reconstruction"])
         for field in (self.iteration_spin, self.preconditioner_combo, self.tv_beta_spin, self.tv_delta_spin):
             field.setVisible(field.isEnabled())
             self.solver_form.labelForField(field).setVisible(field.isEnabled())
@@ -4717,6 +4807,11 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         if geometry.get("estimator") in estimator_labels:
             self.session["geometry"]["estimator"] = estimator_labels[geometry["estimator"]]
         reconstruction = deepcopy(recipe["reconstruction"])
+        self.session["reconstruction"].pop("chunk_mode", None)
+        self.session["reconstruction"].pop("rwls_noise_ratio", None)
+        self.session["reconstruction"].pop("rwls_reference_key", None)
+        if "rwls_noise_ratio" in reconstruction:
+            reconstruction["rwls_reference_key"] = reference_key(self.session["sources"], loading)
         reconstruction["backend"] = {"leap": "LEAP", "tomopy": "TomoPy", "tomocupy": "TomoCuPy"}[
             reconstruction["backend"].lower()
         ]
@@ -5164,13 +5259,18 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         next_draft = candidates[panel.editors.currentIndex()]
         geometry = deepcopy(self.session["geometry"])
         geometry["correction"] = self.correction_combo.currentText()
-        reconstruction = {key: value for key, value in recipe["reconstruction"].items() if key != "xy_crop"}
+        reconstruction = {key: value for key, value in recipe["reconstruction"].items()
+                          if key not in {"xy_crop", "chunk_mode"}}
         recipes = [{
             **recipe,
             "reconstruction": {
                 **reconstruction, **settings, "z_range": None, "chunk_size": len(rows),
             },
         } for settings in candidates]
+        for candidate in recipes:
+            config = candidate["reconstruction"]
+            if not config["method"].upper().startswith("RWLS"):
+                config.pop("rwls_noise_ratio", None)
         identifiers = [uuid.uuid4().hex for _ in recipes]
         preview_ids = identifiers[:2]
         pair = preview_ids if len(preview_ids) == 2 else None
@@ -5455,6 +5555,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         try:
             recipe = self._recipe()
             recipe["reconstruction"].pop("xy_crop", None)
+            recipe["reconstruction"].pop("chunk_mode", None)
             recipe["reconstruction"].update(
                 backend=self.trial_backend.currentText().lower(),
                 method=self.trial_method.currentText(),
@@ -5462,6 +5563,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             if not save and (use_fbp or has_pitch(recipe["geometry"].get("rigid_alignment"))):
                 recipe["reconstruction"].update(backend="leap", method="FBP", regularization={})
             trial_method = self.trial_method.currentText().upper()
+            if not recipe["reconstruction"]["method"].upper().startswith("RWLS"):
+                recipe["reconstruction"].pop("rwls_noise_ratio", None)
             if self.trial_backend.currentText() != "LEAP" or trial_method in {"FBP", "SIRT"}:
                 recipe["reconstruction"]["regularization"] = {}
             if center is not None:
@@ -5856,6 +5959,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.session["prepare_gpus"] = self.prepare_gpu_spin.value()
             self.session["reconstruction"].update(self._resources())
             self.session["reconstruction"]["target"] = self.target_combo.currentText()
+            if self.backend_combo.currentText() != "LEAP" or self.method_combo.currentText().upper() == "FBP":
+                self.session["reconstruction"].pop("chunk_mode", None)
             self.session["reconstruction"]["regularization"] = (
                 {"beta": self.tv_beta_spin.value(), "delta": self.tv_delta_spin.value()}
                 if self.tv_enabled.isChecked()
@@ -5958,6 +6063,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self._refresh_slab_plan()
 
     def _tuning_rate(self):
+        if self.session["reconstruction"].get("chunk_mode", "independent") != "independent":
+            return None
         trial = next((t for t in self.session["trials"] if t.get("promoted")), None)
         if not trial or trial.get("parent") != self._real_run_dir or trial.get("backend") != "LEAP":
             return None
@@ -6037,8 +6144,12 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         aspect = pitch_x / pitch_y
         method = self.method_combo.currentText()
         padding = self.padding_spin.value()
+        mode = self.session["reconstruction"].get("chunk_mode", "independent") if method.upper() != "FBP" else "independent"
+        shared = mode in {"grouped", "global"}
+        unit = "solve" if shared else "chunk"
         timing_key = (self._real_run_dir, local, shape, roll, method, self.iteration_spin.value(),
-                      self.tv_enabled.isChecked(), padding, self.partition_edit.text(), self.gpu_spin.value(), models if not local else ())
+                      self.tv_enabled.isChecked(), padding, self.partition_edit.text(), self.gpu_spin.value(),
+                      models if not local else (), mode)
         if self._slab_timing_key != timing_key:
             with QtCore.QSignalBlocker(self.slab_rate_spin):
                 self.slab_rate_spin.setValue(0)
@@ -6052,7 +6163,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         plan = plan_reconstruction(
             shape, depth=depth, slices=chunk, padding=padding, method=method, model_roll=roll,
             pixel_aspect=aspect, ram_bytes=ram_gib * GIB, vram_bytes=gpu,
-            seconds_per_slice=self.slab_rate_spin.value(), gpus=self.gpu_spin.value(),
+            seconds_per_slice=self.slab_rate_spin.value(), gpus=self.gpu_spin.value(), chunk_mode=mode,
+            regularized=self.tv_enabled.isChecked(),
         )
         self._ram_suggestion = plan.recommended_gib
         self.apply_ram_suggestion.setEnabled(not local and self.memory_spin.value() != self._ram_suggestion
@@ -6060,7 +6172,7 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         crop = self.session["reconstruction"].get("xy_crop") or [0, width, 0, width]
         crop_valid = 0 <= crop[0] < crop[1] <= width and 0 <= crop[2] < crop[3] <= width
         saved_y, saved_x = (crop[1] - crop[0], crop[3] - crop[2]) if crop_valid else (width, width)
-        redo = min(chunk, depth)
+        redo = plan.solve_slices
         gpu_budget = f"{gpu/GIB:.1f} GiB {'free locally' if local else 'cluster budget'}" if gpu else "unknown"
         if automatic and gpu:
             gpu_budget = f"{gpu/GIB:.1f} GiB estimated per GPU · smallest eligible model"
@@ -6068,8 +6180,8 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             f"Save {depth} × {saved_y} × {saved_x} voxels · {depth * saved_y * saved_x * 4/GIB:.2f} GiB uncompressed",
             f"Recommended RAM · {self._ram_suggestion} GiB including {1 - RAM_FRACTION:.0%} headroom",
             f"Startup allowance {plan.startup_bytes/GIB:.2f} GiB · "
-            f"{method} chunk {plan.slab_bytes/GIB:.2f} GiB"
-            + (f" ({ITERATIVE_SLAB_FACTOR}× FBP allowance)" if method.upper() != "FBP" else "")
+            f"{method} {unit} {plan.slab_bytes/GIB:.2f} GiB"
+            + (f" ({ITERATIVE_SLAB_FACTOR}× FBP allowance)" if method.upper() != "FBP" and not shared else "")
             + (f" · extra GPU staging {plan.staging_bytes/GIB:.2f} GiB" if plan.staging_bytes else ""),
             f"Planned host RAM {plan.ram_bytes/GIB:.2f} GiB / {ram_gib:.2f} GiB · "
             f"VRAM {plan.vram_bytes/GIB:.2f} GiB on one GPU / {gpu_budget}",
@@ -6080,8 +6192,10 @@ class LiveWorkspaceWindow(WorkspaceWindow):
         self.chunk_summary.setText(
             f"{limit} · {ram_gib:.2f} GiB\n"
             f"GPU memory · {gpu_budget}\n"
-            f"{plan.blocks} {'chunk' if plan.blocks == 1 else 'chunks'} · up to {redo} × {saved_y} × {saved_x} voxels each"
+            f"{plan.blocks} {unit}{'s' if plan.blocks != 1 else ''} · up to {redo} × {saved_y} × {saved_x} voxels each"
         )
+        if shared:
+            lines.append(f"Host RAM covers {redo} output slices plus padding. GPU batch target {min(chunk, depth)} slices.")
         if rate:
             estimate = f"Full volume ({height} slices) {rough_duration(height * rate)}"
             if depth != height:
@@ -6090,16 +6204,18 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             walltime = walltime_seconds(self.walltime_edit.text())
             if not local and walltime and depth * rate > walltime:
                 if redo * rate >= walltime:
-                    lines.insert(0, "One chunk may exceed walltime. Reduce slices per chunk or request more time.")
+                    advice = "Request more time or select smaller solves." if shared else "Reduce slices per chunk or request more time."
+                    lines.insert(0, f"One {unit} may exceed walltime. {advice}")
                 else:
                     lines.insert(0, "Estimated runtime exceeds walltime. Allow more time or enable checkpoint retries.")
             lines.append(f"Based on {source}. Hardware, chunk size and I/O can change runtime. Queue time excluded.")
         self._slab_suggestion = n = plan.suggested_slices
         if n:
-            tip = f"Suggested chunk · {n} slices ({n * saved_y * saved_x * 4 / GIB:.2f} GiB output)"
+            tip = (f"Suggested GPU batch · {n} slices" if shared else
+                   f"Suggested chunk · {n} slices ({n * saved_y * saved_x * 4 / GIB:.2f} GiB output)")
             if gpu is None:
                 tip += " (RAM only; GPU capacity unknown)"
-            if plan.suggested_slices == depth:
+            if plan.suggested_slices == depth and not shared:
                 tip += " · entire volume"
             self.chunk_summary.setText(self.chunk_summary.text() + "\n" + tip)
             if gpu is None:
@@ -6107,19 +6223,23 @@ class LiveWorkspaceWindow(WorkspaceWindow):
             self.apply_slab_suggestion.setEnabled(chunk != plan.suggested_slices and self._live_task is None)
         elif GIB + plan.startup_bytes > RAM_FRACTION * ram_gib * GIB:
             lines.append("Startup exceeds the RAM budget with headroom. Reduce the input size or request more RAM.")
+        elif mode == "global":
+            lines.append("The full solve lacks planning headroom even with a one-slice GPU batch. "
+                         "Reduce selected depth, choose grouped or independent solves, or increase memory.")
         else:
             lines.append("Even one slice lacks planning headroom. Reduce padding or detector size, "
                          "or increase the limiting memory budget.")
         if plan.ram_bytes > ram_gib * GIB or (gpu is not None and plan.vram_bytes > gpu):
-            lines.insert(0, "Warning · This chunk exceeds the estimated memory budget.")
+            lines.insert(0, f"Warning · This {unit} exceeds the estimated memory budget.")
         elif plan.ram_bytes > RAM_FRACTION * ram_gib * GIB:
             lines.insert(0, "Warning · The requested RAM leaves less than 15% headroom.")
         if not crop_valid:
             lines.append("Choose an output crop inside the current reconstruction grid.")
         self.slab_plan_note.setText("\n\n".join(lines))
-        self.use_full_depth.setVisible(plan.suggested_slices != depth)
-        self.use_full_depth.setEnabled(chunk < depth and self._live_task is None)
-        self.apply_slab_suggestion.setText("Use one chunk (suggested)" if plan.suggested_slices == depth
+        self.use_full_depth.setVisible(not shared and plan.suggested_slices != depth)
+        self.use_full_depth.setEnabled(not shared and chunk < depth and self._live_task is None)
+        self.apply_slab_suggestion.setText("Use suggested GPU batch" if shared else
+                                           "Use one chunk (suggested)" if plan.suggested_slices == depth
                                            else "Use suggested chunk size")
 
     def _use_full_depth(self):

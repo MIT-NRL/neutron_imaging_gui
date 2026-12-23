@@ -10,6 +10,7 @@ import numpy as np
 GIB = 1024**3
 RAM_FRACTION = 0.85
 ITERATIVE_SLAB_FACTOR = 5
+GROUPED_CHUNKS = 4
 
 
 def rough_duration(seconds):
@@ -83,6 +84,7 @@ class SlabPlan:
     startup_bytes: int
     slab_bytes: int
     staging_bytes: int
+    solve_slices: int
 
     @property
     def recommended_gib(self):
@@ -90,7 +92,8 @@ class SlabPlan:
 
 
 def plan_reconstruction(shape, *, depth, slices, padding, method, model_roll, pixel_aspect,
-                        ram_bytes, vram_bytes=None, seconds_per_slice=0.0, gpus=1):
+                        ram_bytes, vram_bytes=None, seconds_per_slice=0.0, gpus=1,
+                        chunk_mode="independent", regularized=False):
     """Estimate peak process/device working sets and a restartable core slab.
 
     shape includes the detector crop, binning and any valid-support deskew crop.
@@ -106,6 +109,10 @@ def plan_reconstruction(shape, *, depth, slices, padding, method, model_roll, pi
     # and LEAP's rounding of the detector-row range at each slab boundary.
     extra_rows = math.ceil(math.sqrt(2) * width * pixel_aspect * sine) + 6
     iterative = method.upper() != "FBP"
+    if not iterative:
+        chunk_mode = "independent"
+    if chunk_mode not in ("independent", "grouped", "global"):
+        raise ValueError("Choose a valid reconstruction chunk mode.")
 
     # Both large ORCD runs approached 32 GiB before refinement. Budget for
     # that observed high-water mark, tapering on smaller stacks. Four stack
@@ -114,31 +121,54 @@ def plan_reconstruction(shape, *, depth, slices, padding, method, model_roll, pi
     plane = 4 * height * width
     startup = max(12 * plane, min(32 * GIB, 4 * angles * plane))
 
-    def memory(core):
+    def solve_depth(batch):
+        if chunk_mode == "global":
+            return depth
+        return min(depth, batch * (GROUPED_CHUNKS if chunk_mode == "grouped" else 1))
+
+    def buffers(core):
         padded = min(height, min(core, depth) + 2 * padding)
         rows = min(height, padded + extra_rows)
         volume = 4 * padded * width**2
         projections = 4 * angles * rows * width
+        return volume, projections, rows
+
+    def memory(batch):
+        volume, projections, rows = buffers(solve_depth(batch))
         # Preserve the FBP host allowance for copies/filtering. RWLS with
         # SQS has six live volume arrays plus projection and arithmetic
         # temporaries. Use the observed 5x FBP allowance across iterative
         # methods for planning, without multiplying startup or VRAM.
         fbp = 3 * (volume + projections)
         slab = fbp * (ITERATIVE_SLAB_FACTOR if iterative else 1)
-        staging = max(0, gpus - 1) * (volume + projections)
+        if chunk_mode != "independent":
+            from neutron_imaging_tools.preparation_memory import shared_leap_bytes
+
+            # Keep the observed small-slab allowance for the first 32 slices.
+            # Beyond that, scale with the optimizer's actual working arrays.
+            base_v, base_p, _ = buffers(min(32, solve_depth(batch)))
+            slab = 3 * ITERATIVE_SLAB_FACTOR * (base_v + base_p) + shared_leap_bytes(
+                method, volume - base_v, projections - base_p, regularized=regularized
+            )
+        batch_volume, batch_projections, _ = buffers(batch)
+        staging = max(0, gpus - 1) * (batch_volume + batch_projections)
         # Startup already includes the FBP phase. Reserve the incremental
         # solver buffers in case that memory remains resident.
         host = GIB + max(startup, fbp) + (slab - fbp) + staging
         # Device working-set allowances cover projector/filter/FFT workspace.
         # Non-FBP methods also iterate gradient and regularization buffers.
-        device = GIB // 2 + (6 if iterative else 2) * volume + (4 if iterative else 3) * projections
+        device = (GIB // 2 + (6 if iterative else 2) * batch_volume
+                  + (4 if iterative else 3) * batch_projections)
         return host, device, rows, slab, staging
 
     # Keep practical blocks large enough to amortize halo and checkpoint I/O.
     # For long jobs cap the lost work at one 32-slice block (or a measured minute).
     limit = min(depth, 32, max(8, math.ceil(depth / 4)))
-    if seconds_per_slice > 0:
-        limit = min(limit, max(1, math.floor(60 / seconds_per_slice)))
+    if chunk_mode == "grouped":
+        limit = max(1, limit // GROUPED_CHUNKS)
+    if seconds_per_slice > 0 and chunk_mode != "global":
+        group = GROUPED_CHUNKS if chunk_mode == "grouped" else 1
+        limit = min(limit, max(1, math.floor(60 / (seconds_per_slice * group))))
     # With a known GPU budget FBP can amortize I/O over a larger slab.
     if not iterative and vram_bytes is not None and not seconds_per_slice:
         limit = depth
@@ -149,4 +179,5 @@ def plan_reconstruction(shape, *, depth, slices, padding, method, model_roll, pi
             suggestion = core
             break
     host, device, rows, slab, staging = memory(slices)
-    return SlabPlan(host, device, rows, math.ceil(depth / slices), suggestion, startup, slab, staging)
+    solve = solve_depth(slices)
+    return SlabPlan(host, device, rows, math.ceil(depth / solve), suggestion, startup, slab, staging, solve)
